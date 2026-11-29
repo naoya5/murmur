@@ -23,6 +23,7 @@ REQUIRED_SOT_IDS=(
   refine
   llm-sidecar-protocol
   runtime-host
+  rune-app-shell
 )
 
 # G2: the only file that may use the speech SDK crate.

@@ -3356,6 +3356,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "murmur-app"
+version = "0.1.4"
+dependencies = [
+ "dispatch2",
+ "libc",
+ "murmur-core",
+ "murmur-runtime",
+ "png 0.17.16",
+ "rune",
+ "rune-kit",
+ "sys-locale",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "murmur-core"
 version = "0.1.4"
 dependencies = [

@@ -1,0 +1,45 @@
+[package]
+name = "murmur-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Murmur's Rune shell: the recording pill, the menu bar tray and the login item."
+publish = false
+
+[lib]
+name = "murmur_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "murmur-app"
+path = "src/main.rs"
+
+[dependencies]
+murmur-core = { path = "../murmur-core" }
+# The backend runtime: every rule and every adapter, with no UI toolkit. The shell drives it
+# through `murmur_runtime::host::RuntimeHost` only.
+murmur-runtime = { path = "../murmur-runtime" }
+rune.workspace = true
+rune-kit.workspace = true
+
+# Assembly: the executor the runtime spawns on, logging and locale.
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+sys-locale = "0.3"
+
+# The menu bar icon is the existing template PNG, decoded to straight RGBA at start.
+png = "0.17"
+
+# The single-instance lock (an flock'd file) and, on macOS, the main-queue hop (G5: bounded).
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+
+[lints]
+workspace = true

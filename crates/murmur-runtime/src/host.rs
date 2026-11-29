@@ -7,9 +7,9 @@
 //! shell (`crates/murmur-app`). Anything that names a toolkit type would leak that toolkit into
 //! the runtime, so the shell implements this trait instead and the runtime never sees `tauri`,
 //! `wry` or `tao` (`scripts/guardrails.sh` checks the dependency tree).
-//! Where: implement it in the shell (`src-tauri/src/host.rs`); use it from `controller.rs`,
-//! `settings_apply.rs` and `history.rs`. A new notification or window operation is a new method
-//! here plus one call site in the shell.
+//! Where: implement it in a shell (`src-tauri/src/host.rs` today, `crates/murmur-app/src/host.rs`
+//! from Phase 2 on); use it from `controller.rs`, `settings_apply.rs` and `history.rs`. A new
+//! notification or window operation is a new method here plus one call site in each shell.
 
 use std::sync::Arc;
 
