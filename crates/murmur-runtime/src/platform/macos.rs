@@ -13,6 +13,8 @@ use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAud
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use serde::{Deserialize, Serialize};
 
+use crate::task;
+
 /// How long `request_microphone` waits for the user to answer the system prompt (G5).
 const MICROPHONE_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -94,7 +96,7 @@ pub async fn request_microphone() -> Permission {
         Permission::NotDetermined => {}
         other => return other,
     }
-    let waited = tauri::async_runtime::spawn_blocking(|| {
+    let waited = task::spawn_blocking(|| {
         let (tx, rx) = mpsc::channel::<bool>();
         let handler = RcBlock::new(move |granted: Bool| {
             let _ = tx.send(granted.as_bool());

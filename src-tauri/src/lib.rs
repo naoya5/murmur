@@ -1,23 +1,16 @@
-//! Murmur app shell: assembly only. It wires the pure core, the adapters and the windows together.
+//! Murmur's Tauri shell: assembly only. It wires the toolkit (windows, tray, updater, IPC) to
+//! `murmur-runtime`, which holds every rule and every adapter.
 //!
 //! Start-up order: paths -> logging -> settings -> history store (+ spool recovery) -> inference
-//! thread -> services -> windows -> controller -> hotkeys -> settings side effects -> tray.
-//! Exit: the controller stops capture (the spool is kept for recovery), the refine sidecars stop,
-//! and the inference thread frees the model before the process ends (Metal aborts if a model is
-//! still loaded).
+//! thread -> services -> windows -> host -> controller -> hotkeys -> settings side effects ->
+//! tray. Exit: the controller stops capture (the spool is kept for recovery), the refine sidecars
+//! stop, and the inference thread frees the model before the process ends (Metal aborts if a
+//! model is still loaded).
 
-mod adapters;
-mod annotation_session;
-mod app;
-mod bundles;
-mod controller;
 mod debug;
-mod history;
-mod inference;
+mod events;
+mod host;
 mod ipc;
-mod platform;
-mod refine_session;
-mod settings_apply;
 mod tray;
 mod updater;
 mod windows;
@@ -27,14 +20,18 @@ use std::time::Duration;
 
 use murmur_core::Language;
 use murmur_core::session::{Event, PillView};
+use murmur_runtime::adapters::hotkeys::{HotkeyEvent, Hotkeys};
+use murmur_runtime::adapters::store::Store;
+use murmur_runtime::adapters::{engine, settings_file};
+use murmur_runtime::app::{App, Paths};
+use murmur_runtime::controller::{ControllerHandle, Msg};
+use murmur_runtime::inference::Inference;
+use murmur_runtime::settings_apply;
 use tauri::{AppHandle, Manager, RunEvent};
 use tauri_specta::Event as _;
 
-use crate::adapters::hotkeys::{HotkeyEvent, Hotkeys};
-use crate::adapters::{engine, settings_file, store::Store};
-use crate::app::{App, Paths};
-use crate::controller::{ControllerHandle, Msg};
-use crate::inference::Inference;
+use crate::host::{Host, TauriHost, TauriMainThread};
+use crate::ipc::Navigate;
 use crate::tray::{RecentItem, TrayAction, TrayModel};
 
 /// How often the idle check runs for the "unload model after N minutes" setting.
@@ -58,7 +55,6 @@ pub fn run() {
         }));
     }
     let app = app
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
@@ -69,8 +65,9 @@ pub fn run() {
         .setup(move |app| {
             builder.mount_events(app);
             let handle = app.handle().clone();
-            let services = start(&handle)?;
+            let (services, host) = start(&handle)?;
             app.manage(services);
+            app.manage(host);
             Ok(())
         })
         .build(tauri::generate_context!());
@@ -94,8 +91,8 @@ pub fn run() {
 }
 
 /// Builds every service. An error here stops the app with a message (it cannot work without them).
-fn start(handle: &AppHandle) -> Result<Arc<App>, Box<dyn std::error::Error>> {
-    let paths = Paths::resolve(handle)?;
+fn start(handle: &AppHandle) -> Result<(Arc<App>, Host), Box<dyn std::error::Error>> {
+    let paths = Paths::resolve()?;
     init_logging(&paths);
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -110,28 +107,32 @@ fn start(handle: &AppHandle) -> Result<Arc<App>, Box<dyn std::error::Error>> {
         );
     }
     let store = Store::open(&paths.db)?;
-    history::recover_spool(&store, &paths.spool);
+    murmur_runtime::history::recover_spool(&store, &paths.spool);
 
     let inference = Inference::spawn(engine::create_engine, engine::create_vad);
     let services = Arc::new(App::new(paths, loaded.settings, store, inference));
 
     windows::setup(handle)?;
-    let controller = controller::spawn(handle.clone(), services.clone());
+    let host: Host = Arc::new(TauriHost::new(handle.clone(), services.clone()));
+    let controller = murmur_runtime::controller::spawn(host.clone(), services.clone());
     services.set_controller(controller.clone());
 
     let hotkeys = Hotkeys::new(
-        handle,
+        Arc::new(TauriMainThread::new(handle.clone())),
         hotkey_callback(controller.clone(), services.clone()),
     );
     services.set_hotkeys(hotkeys);
-    settings_apply::apply_at_start(handle, &services);
+    settings_apply::apply_at_start(&*host, &services);
 
     let tray_services = services.clone();
     let tray_handle = handle.clone();
+    let tray_host = host.clone();
     tray::create(
         handle,
         &tray_model(&services),
-        Arc::new(move |action| on_tray(&tray_handle, &tray_services, action)),
+        Arc::new(move |action| {
+            on_tray(&tray_handle, &tray_host, &tray_services, action);
+        }),
     )?;
 
     if !services.settings().onboarding_completed {
@@ -144,10 +145,10 @@ fn start(handle: &AppHandle) -> Result<Arc<App>, Box<dyn std::error::Error>> {
     });
     #[cfg(debug_assertions)]
     {
-        debug::install(handle.clone(), services.clone(), controller);
-        debug::show_initial_view(handle);
+        debug::install(host.clone(), services.clone(), controller);
+        debug::show_initial_view(handle, &host);
     }
-    Ok(services)
+    Ok((services, host))
 }
 
 fn hotkey_callback(
@@ -227,7 +228,7 @@ fn sys_locale_is_ja() -> bool {
     sys_locale::get_locale().is_some_and(|locale| locale.starts_with("ja"))
 }
 
-fn on_tray(app: &AppHandle, services: &Arc<App>, action: TrayAction) {
+fn on_tray(app: &AppHandle, host: &Host, services: &Arc<App>, action: TrayAction) {
     match action {
         TrayAction::OpenMain => windows::show_main(app),
         TrayAction::ToggleRecording => {
@@ -239,11 +240,11 @@ fn on_tray(app: &AppHandle, services: &Arc<App>, action: TrayAction) {
             }
         }
         TrayAction::SetLanguage(language) => {
-            let (app, services) = (app.clone(), services.clone());
+            let (host, services) = (host.clone(), services.clone());
             tauri::async_runtime::spawn_blocking(move || {
                 let mut settings = (*services.settings()).clone();
                 settings.language = language;
-                if let Err(error) = settings_apply::update(&app, &services, settings) {
+                if let Err(error) = settings_apply::update(&*host, &services, settings) {
                     tracing::warn!(%error, "language change from the tray failed");
                 }
             });
@@ -278,9 +279,9 @@ fn on_tray(app: &AppHandle, services: &Arc<App>, action: TrayAction) {
         }
         TrayAction::CheckUpdates => {
             windows::show_main(app);
-            let _ = ipc::Navigate {
+            let _ = (Navigate {
                 view: "settings#about".into(),
-            }
+            })
             .emit(app);
         }
         TrayAction::Quit => app.exit(0),
@@ -298,7 +299,7 @@ fn last_saved_text(services: &App) -> Option<String> {
 }
 
 fn copy_text_now(text: &str) {
-    if let Err(error) = adapters::output::copy_text(text) {
+    if let Err(error) = murmur_runtime::adapters::output::copy_text(text) {
         tracing::warn!(%error, "copy failed");
     }
 }

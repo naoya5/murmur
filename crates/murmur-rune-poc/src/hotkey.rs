@@ -1,5 +1,5 @@
-//! The global hotkey, through the `global-hotkey` crate: the same crate `adapters/hotkeys.rs` will
-//! use once the Tauri global-shortcut plugin is gone.
+//! The global hotkey, through the `global-hotkey` crate: the same crate the app registers its
+//! hotkeys with (`crates/murmur-runtime/src/adapters/hotkeys.rs`), so the PoC and the app agree.
 //!
 //! Rune also has its own registration (`App::global_shortcut`, Carbon `RegisterEventHotKey`), which
 //! needs no Accessibility permission either; the PoC keeps the crate path because it is independent

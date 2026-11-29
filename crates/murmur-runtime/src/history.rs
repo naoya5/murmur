@@ -6,20 +6,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::adapters::audio;
+use crate::adapters::store::{Store, TranscriptRow, TranscriptStatus};
+use crate::app::App;
+use crate::host::Host;
+use crate::inference::{InferenceError, TranscribeRequest};
+use crate::task;
 use murmur_core::Language;
 use murmur_core::metrics;
 use murmur_core::refine::{RefineKind, RefineStatus};
 use murmur_core::session::FailureKind;
 use murmur_core::settings::HistoryRetention;
 use murmur_core::text::{self, FormatOptions};
-use tauri::AppHandle;
-use tauri_specta::Event as _;
-
-use crate::adapters::audio;
-use crate::adapters::store::{Store, TranscriptRow, TranscriptStatus};
-use crate::app::App;
-use crate::controller::HistoryChanged;
-use crate::inference::{InferenceError, TranscribeRequest};
 
 /// What the controller knows about a finished session.
 pub struct Record {
@@ -53,10 +51,8 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn notify(app: &AppHandle) {
-    if let Err(error) = HistoryChanged.emit(app) {
-        tracing::warn!(%error, "history-changed emit failed");
-    }
+fn notify(host: &Host) {
+    host.history_changed();
 }
 
 fn remove_quietly(path: &Path) {
@@ -79,8 +75,8 @@ pub fn failure_text(failure: FailureKind) -> &'static str {
 }
 
 /// After a successful delivery: history row, day totals, spool delete, event.
-pub fn save_success(app: AppHandle, store: Arc<Store>, record: Record, spool: PathBuf) {
-    tauri::async_runtime::spawn_blocking(move || {
+pub fn save_success(host: Host, store: Arc<Store>, record: Record, spool: PathBuf) {
+    task::spawn_blocking(move || {
         let text = record.text.unwrap_or_default();
         let refine = record.refine;
         // The totals count what was spoken: a translation's Japanese, not its English.
@@ -116,13 +112,13 @@ pub fn save_success(app: AppHandle, store: Arc<Store>, record: Record, spool: Pa
             Ok(()) => remove_quietly(&spool),
             Err(error) => tracing::error!(%error, "could not save a transcript"),
         }
-        notify(&app);
+        notify(&host);
     });
 }
 
 /// After a failure: a failed row that keeps the audio for a retry.
-pub fn save_failure(app: AppHandle, store: Arc<Store>, record: Record, spool: PathBuf) {
-    tauri::async_runtime::spawn_blocking(move || {
+pub fn save_failure(host: Host, store: Arc<Store>, record: Record, spool: PathBuf) {
+    task::spawn_blocking(move || {
         let audio_path = spool.exists().then(|| spool.to_string_lossy().into_owned());
         let row = TranscriptRow {
             id: uuid::Uuid::new_v4().to_string(),
@@ -149,7 +145,7 @@ pub fn save_failure(app: AppHandle, store: Arc<Store>, record: Record, spool: Pa
         if let Err(error) = store.insert(&row) {
             tracing::error!(%error, "could not save a failed transcript");
         }
-        notify(&app);
+        notify(&host);
     });
 }
 
@@ -170,20 +166,20 @@ pub enum RetryError {
 
 /// Transcribes a failed or recovered row again from its audio file.
 pub async fn retry(
-    app: AppHandle,
+    host: Host,
     services: Arc<App>,
     id: String,
 ) -> Result<TranscriptRow, RetryError> {
     let store = services.store().clone();
     let lookup_id = id.clone();
-    let row = tauri::async_runtime::spawn_blocking(move || store.get(&lookup_id))
+    let row = task::spawn_blocking(move || store.get(&lookup_id))
         .await
         .map_err(|e| RetryError::Failed(e.to_string()))?
         .map_err(|e| RetryError::Failed(e.to_string()))?
         .ok_or(RetryError::NotFound)?;
     let audio_path = row.audio_path.clone().ok_or(RetryError::AudioMissing)?;
     let path = PathBuf::from(&audio_path);
-    let pcm = tauri::async_runtime::spawn_blocking(move || audio::read_spool(&path))
+    let pcm = task::spawn_blocking(move || audio::read_spool(&path))
         .await
         .map_err(|e| RetryError::Failed(e.to_string()))?
         .map_err(|_| RetryError::AudioMissing)?;
@@ -252,7 +248,7 @@ pub async fn retry(
     };
     let store = services.store().clone();
     let saved = updated.clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+    task::spawn_blocking(move || -> Result<(), String> {
         store
             .complete_retry(&id, &saved)
             .map_err(|e| e.to_string())?;
@@ -262,7 +258,7 @@ pub async fn retry(
     .await
     .map_err(|e| RetryError::Failed(e.to_string()))?
     .map_err(RetryError::Failed)?;
-    notify(&app);
+    notify(&host);
     Ok(updated)
 }
 

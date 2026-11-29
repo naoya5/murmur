@@ -11,17 +11,11 @@ use murmur_core::session::Event;
 use murmur_core::settings::{SettingKey, Settings, SettingsError, same_accelerator};
 use serde::Serialize;
 use specta::Type;
-use tauri::AppHandle;
-use tauri_specta::Event as _;
 
 use crate::adapters::settings_file;
 use crate::app::App;
-
-/// Settings were saved; every window re-reads what it shows.
-#[derive(Debug, Clone, Serialize, Type, tauri_specta::Event)]
-pub struct SettingsChanged {
-    pub settings: Settings,
-}
+use crate::host::RuntimeHost;
+use crate::task;
 
 #[derive(Debug, thiserror::Error, Serialize, Type)]
 #[serde(tag = "kind", content = "message", rename_all = "snake_case")]
@@ -45,7 +39,7 @@ impl From<SettingsError> for ApplyError {
 /// Validates, applies and saves new settings. A key whose side effect fails keeps its old value;
 /// the other keys still apply. Returns the settings now in effect, or the first error.
 pub fn update(
-    app: &AppHandle,
+    host: &dyn RuntimeHost,
     services: &Arc<App>,
     requested: Settings,
 ) -> Result<Settings, ApplyError> {
@@ -65,7 +59,7 @@ pub fn update(
     let mut first_error = None;
     let keys = old.diff(&next);
     for &key in &keys {
-        if let Err(error) = apply(key, &old, &mut next, app, services) {
+        if let Err(error) = apply(key, &old, &mut next, host, services) {
             tracing::warn!(?key, %error, "setting not applied");
             first_error.get_or_insert(error);
         }
@@ -111,10 +105,10 @@ pub fn update(
                 }
             }
             if keys.contains(&SettingKey::LaunchAtLogin) {
-                sync_autostart(app, old.launch_at_login);
+                sync_autostart(host, old.launch_at_login);
             }
             if keys.contains(&SettingKey::AnnotationsEnabled) {
-                set_overlay_present(app, old.annotations_enabled);
+                set_overlay_present(host, old.annotations_enabled);
             }
         },
     )?;
@@ -145,9 +139,7 @@ pub fn update(
     if keys.contains(&SettingKey::HistoryRetention) {
         let store = services.store().clone();
         let retention = next.history_retention;
-        tauri::async_runtime::spawn_blocking(move || {
-            crate::history::apply_retention(&store, retention)
-        });
+        task::spawn_blocking(move || crate::history::apply_retention(&store, retention));
     }
     if keys
         .iter()
@@ -155,14 +147,8 @@ pub fn update(
     {
         services.ensure_model_loaded(next.language);
     }
-    if let Err(error) = (SettingsChanged {
-        settings: next.clone(),
-    })
-    .emit(app)
-    {
-        tracing::warn!(%error, "settings-changed emit failed");
-    }
-    crate::refresh_tray(app, services);
+    host.settings_changed(&next);
+    host.refresh_tray();
     match first_error {
         Some(error) => Err(error),
         None => Ok(next),
@@ -251,13 +237,13 @@ fn hotkey_clash(old: &Settings, next: &Settings) -> Option<ApplyError> {
 }
 
 /// Creates or destroys the drawing layer to match the feature switch.
-fn set_overlay_present(app: &AppHandle, present: bool) {
+fn set_overlay_present(host: &dyn RuntimeHost, present: bool) {
     if present {
-        if let Err(error) = crate::windows::create_overlay(app) {
+        if let Err(error) = host.create_overlay() {
             tracing::error!(%error, "could not create the annotations drawing layer");
         }
     } else {
-        crate::windows::destroy_overlay(app);
+        host.destroy_overlay();
     }
 }
 
@@ -265,14 +251,14 @@ fn set_overlay_present(app: &AppHandle, present: bool) {
 fn spawn_bundle_cleanup(services: &Arc<App>, retention_days: u32) {
     let store = services.store().clone();
     let root = services.paths().annotations.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    task::spawn_blocking(move || {
         let now = chrono::Utc::now().timestamp_millis();
         crate::bundles::cleanup(&store, &root, retention_days, now);
     });
 }
 
 /// Side effects at startup, for keys whose state lives outside the settings file.
-pub fn apply_at_start(app: &AppHandle, services: &Arc<App>) {
+pub fn apply_at_start(host: &dyn RuntimeHost, services: &Arc<App>) {
     let settings = services.settings();
     if let Some(hotkeys) = services.hotkeys() {
         if let Err(error) = hotkeys.set_main(&settings.hotkey) {
@@ -295,17 +281,15 @@ pub fn apply_at_start(app: &AppHandle, services: &Arc<App>) {
     }
     // Off: no window, no hotkey, no permission check, no folder (spec rule for experiments).
     if settings.annotations_enabled {
-        set_overlay_present(app, true);
+        set_overlay_present(host, true);
     }
     // A no-op while the annotations folder does not exist.
     spawn_bundle_cleanup(services, settings.annotations_retention_days);
-    sync_autostart(app, settings.launch_at_login);
+    sync_autostart(host, settings.launch_at_login);
     services.ensure_model_loaded(settings.language);
     let store = services.store().clone();
     let retention = settings.history_retention;
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::history::apply_retention(&store, retention)
-    });
+    task::spawn_blocking(move || crate::history::apply_retention(&store, retention));
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
@@ -313,7 +297,7 @@ fn apply(
     key: SettingKey,
     old: &Settings,
     next: &mut Settings,
-    app: &AppHandle,
+    host: &dyn RuntimeHost,
     services: &Arc<App>,
 ) -> Result<(), ApplyError> {
     match key {
@@ -344,7 +328,7 @@ fn apply(
             Ok(())
         }
         SettingKey::LaunchAtLogin => {
-            if sync_autostart(app, next.launch_at_login) {
+            if sync_autostart(host, next.launch_at_login) {
                 Ok(())
             } else {
                 next.launch_at_login = old.launch_at_login;
@@ -383,7 +367,7 @@ fn apply(
         // recording in progress is dropped. Permissions and the folder are never touched here.
         SettingKey::AnnotationsEnabled => {
             if next.annotations_enabled {
-                set_overlay_present(app, true);
+                set_overlay_present(host, true);
                 let Some(hotkeys) = services.hotkeys() else {
                     return Ok(());
                 };
@@ -391,7 +375,7 @@ fn apply(
                     .set_annotations(Some(&next.annotations_hotkey))
                     .map_err(|error| {
                         next.annotations_enabled = false;
-                        set_overlay_present(app, false);
+                        set_overlay_present(host, false);
                         ApplyError::Hotkey(error.to_string())
                     })
             } else {
@@ -403,7 +387,7 @@ fn apply(
                 if let Some(controller) = services.controller() {
                     controller.event(Event::AnnotationsDisabled);
                 }
-                set_overlay_present(app, false);
+                set_overlay_present(host, false);
                 Ok(())
             }
         }
@@ -464,19 +448,8 @@ fn apply(
 }
 
 /// Makes the login item match `enabled`. Returns false if it could not.
-fn sync_autostart(app: &AppHandle, enabled: bool) -> bool {
-    use tauri_plugin_autostart::ManagerExt;
-    let manager = app.autolaunch();
-    let current = manager.is_enabled().unwrap_or(!enabled);
-    if current == enabled {
-        return true;
-    }
-    let result = if enabled {
-        manager.enable()
-    } else {
-        manager.disable()
-    };
-    match result {
+fn sync_autostart(host: &dyn RuntimeHost, enabled: bool) -> bool {
+    match host.set_autostart(enabled) {
         Ok(()) => true,
         Err(error) => {
             tracing::warn!(%error, enabled, "autostart change failed");

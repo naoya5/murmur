@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn ink_colour_matches_the_design_token() {
-        let css = include_str!("../../../src/styles.css");
+        let css = include_str!("../../../../src/styles.css");
         let token = css
             .lines()
             .find_map(|l| l.trim().strip_prefix("--ink-stroke:"))

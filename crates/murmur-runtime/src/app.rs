@@ -8,14 +8,18 @@ use murmur_core::catalog;
 use murmur_core::ports::ModelSpec;
 use murmur_core::session::PillView;
 use murmur_core::settings::Settings;
-use tauri::{AppHandle, Manager};
 
 use crate::adapters::hotkeys::Hotkeys;
 use crate::adapters::models::ModelStore;
 use crate::adapters::refiner::{self, Refiner};
 use crate::adapters::store::Store;
-use crate::controller::{ControllerHandle, PillState};
+use crate::controller::ControllerHandle;
+use crate::host::PillSnapshot;
 use crate::inference::Inference;
+
+/// The bundle identifier. macOS also uses it as the folder name under Application Support and
+/// Logs, so the data of this app and of every other app stay apart.
+pub const BUNDLE_ID: &str = "io.github.naoya5.murmur";
 
 /// Where Murmur keeps its data.
 #[derive(Debug, Clone)]
@@ -32,20 +36,23 @@ pub struct Paths {
 }
 
 impl Paths {
-    pub fn resolve(app: &AppHandle) -> Result<Paths, String> {
-        // Debug builds may run on a scratch data dir (fresh onboarding tests).
+    /// Resolves the paths without a UI toolkit: `~/Library/Application Support/<bundle id>` for
+    /// the data and `~/Library/Logs/<bundle id>` for the logs, which is what the Tauri shell
+    /// resolved before. Debug builds may run on a scratch data dir (`MURMUR_DATA_DIR`, fresh
+    /// onboarding tests); an isolated instance keeps its logs beside its data, so parallel runs
+    /// stay apart.
+    pub fn resolve() -> Result<Paths, String> {
         let override_dir = cfg!(debug_assertions)
             .then(|| std::env::var_os("MURMUR_DATA_DIR"))
             .flatten()
             .map(PathBuf::from);
-        // An isolated debug instance keeps its logs with its data, so parallel runs stay apart.
+        let data = match &override_dir {
+            Some(dir) => dir.clone(),
+            None => support_dir("Application Support")?,
+        };
         let logs = match &override_dir {
             Some(dir) => dir.join("logs"),
-            None => app.path().app_log_dir().map_err(|e| e.to_string())?,
-        };
-        let data = match override_dir {
-            Some(dir) => dir,
-            None => app.path().app_data_dir().map_err(|e| e.to_string())?,
+            None => support_dir("Logs")?,
         };
         let paths = Paths {
             models: data.join("models"),
@@ -63,6 +70,16 @@ impl Paths {
     }
 }
 
+/// `~/Library/<folder>/<bundle id>`: where macOS keeps one app's data (Application Support) and
+/// logs (Logs).
+fn support_dir(folder: &str) -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| "HOME is not set".to_owned())?;
+    Ok(home.join("Library").join(folder).join(BUNDLE_ID))
+}
+
 pub struct App {
     paths: Paths,
     settings: RwLock<Arc<Settings>>,
@@ -77,7 +94,7 @@ pub struct App {
     /// The last delivered text, for "copy last result" (S6). Memory only.
     last_text: Mutex<Option<String>>,
     /// What the pill shows now; the pill reads it when its page loads.
-    pill_state: Mutex<PillState>,
+    pill_state: Mutex<PillSnapshot>,
 }
 
 impl App {
@@ -92,7 +109,7 @@ impl App {
                     .map(|spec| spec.path)
             }),
         );
-        let pill_state = PillState {
+        let pill_state = PillSnapshot {
             view: PillView::Hidden,
             language: settings.language,
             refine: None,
@@ -193,13 +210,13 @@ impl App {
         self.last_text.lock().ok().and_then(|guard| guard.clone())
     }
 
-    pub fn set_pill_state(&self, state: PillState) {
+    pub fn set_pill_state(&self, state: PillSnapshot) {
         if let Ok(mut guard) = self.pill_state.lock() {
             *guard = state;
         }
     }
 
-    pub fn pill_state(&self) -> PillState {
+    pub fn pill_state(&self) -> PillSnapshot {
         match self.pill_state.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),

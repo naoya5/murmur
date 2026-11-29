@@ -26,10 +26,6 @@ use murmur_core::session::{
 };
 use murmur_core::settings::{DictionaryEntry, Settings};
 use murmur_core::text::{self, FormatOptions};
-use serde::Serialize;
-use specta::Type;
-use tauri::AppHandle;
-use tauri_specta::Event as _;
 use tokio::sync::{mpsc, watch};
 
 use crate::adapters::audio::{self, AudioConfig, AudioError, AudioEvent, CapturedAudio, Recorder};
@@ -46,12 +42,13 @@ use crate::app::App;
 use crate::bundles::{self, RecordingClock};
 use crate::debug;
 use crate::history::{self, Record, RefineRecord};
+use crate::host::{AnnotationPill, Host, InkPoint, OverlayPhase, PillSnapshot};
 use crate::inference::{
     InferenceError, InferenceOutput, RangesRequest, RegionsRequest, StreamId, StreamRequest,
     TranscribeRequest,
 };
-use crate::ipc::{InkPoint, OverlayState};
 use crate::platform::macos::{self, Permission, PrivacyPane};
+use crate::task;
 
 type ScreenDone = Option<Arc<screen::Stopped>>;
 
@@ -74,41 +71,6 @@ const REFINE_BACKSTOP_EXTRA_MS: u64 = refine::REFINER_START_TIMEOUT_MS * 2
     + refine::REFINER_LOAD_TIMEOUT_MS * 2
     + refine::REFINER_WARM_TIMEOUT_MS
     + 5_000;
-
-/// What the pill window receives after every step.
-#[derive(Debug, Clone, Serialize, Type, tauri_specta::Event)]
-pub struct PillState {
-    pub view: PillView,
-    pub language: Language,
-    /// Present while the session has a model step (the pill shows "JA -> EN" for a translation).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[specta(optional)]
-    pub refine: Option<RefineKind>,
-    /// Present while the session is a screen annotation (absent: dictation or idle).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[specta(optional)]
-    pub annotation: Option<AnnotationPill>,
-}
-
-/// The annotation part of the pill: a camera mark, the pictures kept so far, a warning when the
-/// screen capture stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
-pub struct AnnotationPill {
-    /// Candidate pictures kept so far while recording; the keyframe count once chosen.
-    pub images: u32,
-    /// The screen capture failed; the recording goes on with the pictures taken before.
-    pub screen_lost: bool,
-}
-
-/// Audio level for the pill's waveform, about 30 per second while recording.
-#[derive(Debug, Clone, Copy, Serialize, Type, tauri_specta::Event)]
-pub struct AudioLevel {
-    pub level: f32,
-}
-
-/// The history changed (insert, update, delete). The UI reloads what it shows.
-#[derive(Debug, Clone, Copy, Serialize, Type, tauri_specta::Event)]
-pub struct HistoryChanged;
 
 /// What the compose step came back with.
 pub enum ComposeResult {
@@ -272,7 +234,7 @@ struct RefineCtx {
 }
 
 pub struct Controller {
-    app: AppHandle,
+    host: Host,
     services: Arc<App>,
     machine: Machine,
     origin: Instant,
@@ -286,11 +248,11 @@ pub struct Controller {
 }
 
 /// Starts the controller loop on the async runtime and returns its handle.
-pub fn spawn(app: AppHandle, services: Arc<App>) -> ControllerHandle {
+pub fn spawn(host: Host, services: Arc<App>) -> ControllerHandle {
     let (tx, rx) = mpsc::unbounded_channel();
     let last_language = services.settings().language;
     let controller = Controller {
-        app,
+        host,
         services,
         machine: Machine::new(),
         origin: Instant::now(),
@@ -301,7 +263,7 @@ pub fn spawn(app: AppHandle, services: Arc<App>) -> ControllerHandle {
         tx: tx.clone(),
         pill_visible: false,
     };
-    tauri::async_runtime::spawn(controller.run(rx));
+    task::spawn(controller.run(rx));
     ControllerHandle { tx }
 }
 
@@ -402,7 +364,7 @@ impl Controller {
                 let shift_before = ann.shift_held;
                 let changed = ann.on_pointer(event);
                 if ann.shift_held != shift_before {
-                    crate::windows::set_overlay_interactive(&self.app, ann.shift_held);
+                    self.host.set_overlay_interactive(ann.shift_held);
                 }
                 if changed {
                     self.publish();
@@ -454,7 +416,7 @@ impl Controller {
         let Some(ctx) = self.sessions.get_mut(&session) else {
             // The session ended while the microphone was opening: close it again.
             if let Ok(recorder) = result {
-                tauri::async_runtime::spawn_blocking(move || {
+                task::spawn_blocking(move || {
                     if let Ok(audio) = recorder.stop() {
                         let _ = std::fs::remove_file(&audio.spool_path);
                     }
@@ -614,7 +576,7 @@ impl Controller {
             }
             Effect::ArmTimer { id, after_ms } => {
                 let tx = self.tx.clone();
-                tauri::async_runtime::spawn(async move {
+                task::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(after_ms)).await;
                     let _ = tx.send(Msg::Core(Event::TimerFired(id)));
                 });
@@ -675,7 +637,7 @@ impl Controller {
             RefineKind::Translate => settings.translate_enabled,
         };
         if enabled {
-            tauri::async_runtime::spawn_blocking(move || {
+            task::spawn_blocking(move || {
                 crate::refine_session::warm(plan, &glossary, &mut refiner);
             });
         }
@@ -718,10 +680,10 @@ impl Controller {
             return;
         }
         let tx = self.tx.clone();
-        tauri::async_runtime::spawn(async move {
+        task::spawn(async move {
             let job_cancel = cancel.clone();
             let loading_tx = tx.clone();
-            let job = tauri::async_runtime::spawn_blocking(move || {
+            let job = task::spawn_blocking(move || {
                 crate::refine_session::drive(
                     plan,
                     &text.0,
@@ -838,10 +800,10 @@ impl Controller {
         }
 
         let tx = self.tx.clone();
-        let app = self.app.clone();
+        let host = self.host.clone();
         let device = settings.microphone.clone();
-        tauri::async_runtime::spawn(async move {
-            let result = open_microphone(app, tx.clone(), session, device, spool_path, tap).await;
+        task::spawn(async move {
+            let result = open_microphone(host, tx.clone(), session, device, spool_path, tap).await;
             let _ = tx.send(Msg::CaptureOpened { session, result });
         });
     }
@@ -873,8 +835,8 @@ impl Controller {
             return;
         };
         let spool_path = ctx.spool_path.clone();
-        tauri::async_runtime::spawn(async move {
-            let stopped = tauri::async_runtime::spawn_blocking(move || recorder.stop()).await;
+        task::spawn(async move {
+            let stopped = task::spawn_blocking(move || recorder.stop()).await;
             let captured = match stopped {
                 Ok(Ok(CapturedAudio {
                     pcm,
@@ -927,7 +889,7 @@ impl Controller {
         let stream = ctx.stream;
         let services = self.services.clone();
         let tx = self.tx.clone();
-        tauri::async_runtime::spawn(async move {
+        task::spawn(async move {
             // Wait for the recorder to finish (bounded: stopping is a flush and a join).
             let captured: Option<Captured> = {
                 let ready =
@@ -943,7 +905,7 @@ impl Controller {
                 // Stopping failed: read back what reached the spool file.
                 Some(Captured { pcm: None, meta }) => {
                     let path = meta.spool_path.clone();
-                    tauri::async_runtime::spawn_blocking(move || audio::read_spool(&path))
+                    task::spawn_blocking(move || audio::read_spool(&path))
                         .await
                         .ok()
                         .and_then(Result::ok)
@@ -1013,8 +975,8 @@ impl Controller {
             }
         }
         let tx = self.tx.clone();
-        tauri::async_runtime::spawn(async move {
-            let job = tauri::async_runtime::spawn_blocking(move || match copy_only {
+        task::spawn(async move {
+            let job = task::spawn_blocking(move || match copy_only {
                 Some(reason) => output::copy_only(&text.0, reason),
                 None => output::deliver(&text.0, opts),
             });
@@ -1083,7 +1045,7 @@ impl Controller {
             });
         }
         history::save_success(
-            self.app.clone(),
+            self.host.clone(),
             self.services.store().clone(),
             record,
             ctx.spool_path,
@@ -1096,14 +1058,14 @@ impl Controller {
         };
         self.cancel_stream(&ctx);
         let record = Self::record(&ctx, Some(failure));
-        let app = self.app.clone();
+        let host = self.host.clone();
         let store = self.services.store().clone();
         let mut rx = ctx.audio_rx;
         let spool = ctx.spool_path;
-        tauri::async_runtime::spawn(async move {
+        task::spawn(async move {
             // The audio must be complete on disk before the row points at it.
             let _ = tokio::time::timeout(OPEN_TIMEOUT, rx.wait_for(Option::is_some)).await;
-            history::save_failure(app, store, record, spool);
+            history::save_failure(host, store, record, spool);
         });
     }
 
@@ -1117,7 +1079,7 @@ impl Controller {
         }
         let mut rx = ctx.audio_rx;
         let path = ctx.spool_path;
-        tauri::async_runtime::spawn(async move {
+        task::spawn(async move {
             // Delete only after the recorder has flushed, or the file would come back.
             let _ = tokio::time::timeout(OPEN_TIMEOUT, rx.wait_for(Option::is_some)).await;
             if let Err(error) = std::fs::remove_file(&path)
@@ -1148,7 +1110,7 @@ impl Controller {
         };
         let config = ScreenConfig {
             source: debug::screen_png_dir().map_or(ScreenSource::Display, ScreenSource::PngDir),
-            exclude_bundle_id: Some(self.app.config().identifier.clone()),
+            exclude_bundle_id: Some(self.host.bundle_id().to_owned()),
             cursor: pointer::cursor_position().unwrap_or((0.0, 0.0)),
             candidates_dir: annotation.candidates_dir.clone(),
             origin: ctx.t_hotkey,
@@ -1159,7 +1121,7 @@ impl Controller {
         ctx.screen_done = Some(watch::channel(None));
         let tx = self.tx.clone();
         let events = self.tx.clone();
-        tauri::async_runtime::spawn_blocking(move || {
+        task::spawn_blocking(move || {
             let on_event: Arc<dyn Fn(ScreenEvent) + Send + Sync> = Arc::new(move |event| {
                 let _ = events.send(Msg::Screen { session, event });
             });
@@ -1176,7 +1138,7 @@ impl Controller {
         let Some(ctx) = self.sessions.get_mut(&session) else {
             // The session ended while the capture was starting: release it.
             if let Ok((capture, _)) = result {
-                tauri::async_runtime::spawn_blocking(move || {
+                task::spawn_blocking(move || {
                     let _ = capture.stop();
                 });
             }
@@ -1276,7 +1238,7 @@ impl Controller {
         let pointer = annotation.pointer.take();
         let capture = annotation.screen.take();
         let done = ctx.screen_done.as_ref().map(|(tx, _)| tx.clone());
-        tauri::async_runtime::spawn_blocking(move || {
+        task::spawn_blocking(move || {
             if let Some(pointer) = pointer {
                 pointer.stop();
             }
@@ -1295,7 +1257,7 @@ impl Controller {
     }
 
     fn show_overlay(&mut self) {
-        crate::windows::show_overlay(&self.app);
+        self.host.show_overlay();
         self.emit_overlay_state();
     }
 
@@ -1321,20 +1283,18 @@ impl Controller {
                     || chrono::Utc::now().timestamp_millis() as f64,
                     |a| a.clock.origin_epoch_ms(),
                 );
-            OverlayState::Shown {
+            OverlayPhase::Shown {
                 recording_started_ms: started,
             }
         } else {
-            OverlayState::Hidden
+            OverlayPhase::Hidden
         };
-        if let Err(error) = state.emit(&self.app) {
-            tracing::warn!(%error, "overlay state emit failed");
-        }
+        self.host.overlay_state(state);
     }
 
     fn hide_overlay(&mut self) {
-        crate::windows::set_overlay_interactive(&self.app, false);
-        crate::windows::hide_overlay(&self.app);
+        self.host.set_overlay_interactive(false);
+        self.host.hide_overlay();
         self.emit_overlay_state();
     }
 
@@ -1360,7 +1320,7 @@ impl Controller {
         let cancel = ctx.cancel.clone();
         let services = self.services.clone();
         let tx = self.tx.clone();
-        tauri::async_runtime::spawn(async move {
+        task::spawn(async move {
             let captured: Option<Captured> = {
                 let ready =
                     tokio::time::timeout(CAPTURE_READY_TIMEOUT, audio_rx.wait_for(Option::is_some))
@@ -1374,7 +1334,7 @@ impl Controller {
                 Some(Captured { pcm: Some(pcm), .. }) => Some(pcm),
                 Some(Captured { pcm: None, meta }) => {
                     let path = meta.spool_path.clone();
-                    tauri::async_runtime::spawn_blocking(move || audio::read_spool(&path))
+                    task::spawn_blocking(move || audio::read_spool(&path))
                         .await
                         .ok()
                         .and_then(Result::ok)
@@ -1422,7 +1382,7 @@ impl Controller {
             let recent = stopped.map(|s| s.recent.clone()).unwrap_or_default();
             let total = pcm.as_ref().map_or(0, |p| p.len());
             let regions_for_plan = regions.clone();
-            let planned = tauri::async_runtime::spawn_blocking(move || {
+            let planned = task::spawn_blocking(move || {
                 ann_session::plan(input, &regions_for_plan, total, &recent)
             })
             .await;
@@ -1629,7 +1589,7 @@ impl Controller {
         let bundle_dir = annotation.bundle_dir.clone();
         let target_bundle_id = annotation.target_bundle_id.clone();
         let delay = debug::compose_delay();
-        tauri::async_runtime::spawn_blocking(move || {
+        task::spawn_blocking(move || {
             if let Some(delay) = delay {
                 std::thread::sleep(delay);
             }
@@ -1738,8 +1698,8 @@ impl Controller {
         let front = annotation.front.take();
         let t_stop = ctx.t_stop;
         let tx = self.tx.clone();
-        tauri::async_runtime::spawn(async move {
-            let job = tauri::async_runtime::spawn_blocking(move || {
+        task::spawn(async move {
+            let job = task::spawn_blocking(move || {
                 output::deliver_bundle(&pictures, &text, opts, target, front)
             });
             let outcome = match tokio::time::timeout(BUNDLE_DELIVER_TIMEOUT, job).await {
@@ -1854,17 +1814,17 @@ impl Controller {
             None
         };
         let failed_record = failure.map(|f| Self::record(&ctx, Some(f)));
-        let app = self.app.clone();
+        let host = self.host.clone();
         let store = self.services.store().clone();
         let root = self.services.paths().annotations.clone();
         let retention = self.services.settings().annotations_retention_days;
         let candidates_dir = annotation.candidates_dir;
         let spool = ctx.spool_path;
         let mut rx = ctx.audio_rx;
-        tauri::async_runtime::spawn(async move {
+        task::spawn(async move {
             // The audio must be complete on disk before a failed row points at it.
             let _ = tokio::time::timeout(OPEN_TIMEOUT, rx.wait_for(Option::is_some)).await;
-            tauri::async_runtime::spawn_blocking(move || {
+            task::spawn_blocking(move || {
                 if let Err(error) = store.insert_annotation(&row) {
                     tracing::error!(%error, "could not save the annotation row");
                 }
@@ -1878,7 +1838,7 @@ impl Controller {
                 bundles::cleanup(&store, &root, retention, now);
                 match failed_record {
                     // The words failed: the audio stays, with a history row that can retry it.
-                    Some(record) => history::save_failure(app, store, record, spool),
+                    Some(record) => history::save_failure(host, store, record, spool),
                     None => {
                         if let Err(error) = std::fs::remove_file(&spool)
                             && error.kind() != std::io::ErrorKind::NotFound
@@ -1906,7 +1866,7 @@ impl Controller {
         let screen_rx = ctx.screen_done.as_ref().map(|(_, rx)| rx.clone());
         let mut rx = ctx.audio_rx;
         let spool = ctx.spool_path;
-        tauri::async_runtime::spawn(async move {
+        task::spawn(async move {
             let _ = tokio::time::timeout(OPEN_TIMEOUT, rx.wait_for(Option::is_some)).await;
             // The screen stop (and its candidate writes) must be over before the folder goes.
             if let Some(mut screen_rx) = screen_rx {
@@ -1914,7 +1874,7 @@ impl Controller {
                     tokio::time::timeout(SCREEN_STOP_TIMEOUT, screen_rx.wait_for(Option::is_some))
                         .await;
             }
-            tauri::async_runtime::spawn_blocking(move || {
+            task::spawn_blocking(move || {
                 if let Some(annotation) = annotation {
                     if let Some(pointer) = annotation.pointer {
                         pointer.stop();
@@ -1948,7 +1908,7 @@ impl Controller {
                 screen_lost: self.machine.screen_lost(),
             }
         });
-        let state = PillState {
+        let state = PillSnapshot {
             view,
             language: self.last_language,
             refine: self.machine.active_refine(),
@@ -1956,13 +1916,11 @@ impl Controller {
         };
         self.services.set_pill_state(state.clone());
         // Only the pill page listens; the main window does not pay for the event.
-        if let Err(error) = state.emit_to(&self.app, crate::windows::PILL_LABEL) {
-            tracing::warn!(%error, "pill state emit failed");
-        }
+        self.host.pill_state(&state);
         let visible = !matches!(view, PillView::Hidden);
         if visible != self.pill_visible {
             self.pill_visible = visible;
-            crate::windows::set_pill_visible(&self.app, visible);
+            self.host.set_pill_visible(visible);
         }
     }
 
@@ -2023,7 +1981,7 @@ pub fn backstop_timeout(samples: usize, loading: bool) -> Duration {
 
 /// Checks the microphone permission (G8), then opens the device within `OPEN_TIMEOUT`.
 async fn open_microphone(
-    app: AppHandle,
+    host: Host,
     tx: mpsc::UnboundedSender<Msg>,
     session: SessionId,
     device: Option<String>,
@@ -2046,9 +2004,7 @@ async fn open_microphone(
         return Err(CaptureError::PermissionDenied);
     }
     let on_event: Box<dyn Fn(AudioEvent) + Send + Sync> = Box::new(move |event| match event {
-        AudioEvent::Level(level) => {
-            let _ = AudioLevel { level }.emit_to(&app, "pill");
-        }
+        AudioEvent::Level(level) => host.audio_level(level),
         AudioEvent::Disconnected => {
             let _ = tx.send(Msg::Core(Event::MicDisconnected { session }));
         }
@@ -2058,7 +2014,7 @@ async fn open_microphone(
         spool_path,
         tap,
     };
-    let job = tauri::async_runtime::spawn_blocking(move || Recorder::start(cfg, on_event));
+    let job = task::spawn_blocking(move || Recorder::start(cfg, on_event));
     match tokio::time::timeout(OPEN_TIMEOUT + Duration::from_millis(500), job).await {
         Ok(Ok(Ok(recorder))) => Ok(recorder),
         Ok(Ok(Err(AudioError::NoDevice))) => Err(CaptureError::NoDevice),

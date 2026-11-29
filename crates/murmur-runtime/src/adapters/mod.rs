@@ -1,6 +1,6 @@
 //! Adapters: each file wraps one external system behind a small API (guardrail G2).
-//! The assembly layer (`controller.rs`, `inference.rs`, `ipc.rs`) calls them; adapters never call
-//! each other's internals.
+//! The assembly (`controller.rs`, `inference.rs`, `app.rs`) and the shell's IPC layer call them;
+//! adapters never call each other's internals.
 
 pub mod audio;
 pub mod draw;

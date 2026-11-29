@@ -3,8 +3,8 @@
 //!       revision, file, size, SHA-256, license, attribution and capabilities.
 //! Why: one table drives downloads, verification, the Models screen, the licenses screen and the
 //!      engine. Adding a model is a change to this file only.
-//! Where: download and verify in `src-tauri/src/adapters/models.rs`; load in
-//!        `src-tauri/src/adapters/engine.rs` (speech) and `src-tauri/src/adapters/refiner.rs`
+//! Where: download and verify in `crates/murmur-runtime/src/adapters/models.rs`; load in
+//!        `crates/murmur-runtime/src/adapters/engine.rs` (speech) and `crates/murmur-runtime/src/adapters/refiner.rs`
 //!        (the LLMs of the refine step, run by the murmur-llm sidecar). Speech values are copied
 //!        from speech.cpp v0.10.0 `tools/catalog/catalog.json` and the Hugging Face API (HANDOFF
 //!        7.2). Raise the speech.cpp version and these revisions together, then run the engine

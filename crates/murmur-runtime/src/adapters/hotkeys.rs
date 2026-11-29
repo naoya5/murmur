@@ -1,16 +1,25 @@
-//! Adapter: hotkeys, on top of `tauri-plugin-global-shortcut`.
+//! Adapter: hotkeys, on top of `global-hotkey`.
 //!
 //! Registers the main hotkey, an optional alternate hotkey, the annotations hotkey and the
 //! translation hotkey (each only while its feature is on) and plain Esc. Press and release are
 //! reported separately so push-to-talk can work. The four configurable keys must differ; each
-//! setter refuses a clash with the other three. The plugin itself must be added to the Tauri
-//! builder in `lib.rs`.
+//! setter refuses a clash with the other three.
+//!
+//! The shell owns the main thread: macOS installs and removes keyboard shortcuts with Carbon on
+//! it, so the manager is created in `new` (the shell calls it during setup on the main thread)
+//! and every later register and unregister call is dispatched there through
+//! `MainThreadDispatch` and waits for it, as the Tauri global-shortcut plugin used to do. Events
+//! arrive on the main thread through one process-wide handler and are routed by hotkey id.
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use tauri::AppHandle;
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
+use global_hotkey::hotkey::{Code, HotKey};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+
+use crate::host::MainThreadDispatch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyEvent {
@@ -38,12 +47,19 @@ pub enum HotkeyError {
 
 type Callback = Arc<dyn Fn(HotkeyEvent) + Send + Sync>;
 
+/// What to report for one registered hotkey.
+#[derive(Debug, Clone, Copy)]
+struct Bindings {
+    down: HotkeyEvent,
+    up: Option<HotkeyEvent>,
+}
+
 #[derive(Default)]
 struct State {
-    main: Option<Shortcut>,
-    alternate: Option<Shortcut>,
-    annotations: Option<Shortcut>,
-    translate: Option<Shortcut>,
+    main: Option<HotKey>,
+    alternate: Option<HotKey>,
+    annotations: Option<HotKey>,
+    translate: Option<HotKey>,
     esc: bool,
     /// While suspended, nothing is registered with the system; `resume` restores it all.
     suspended: bool,
@@ -51,38 +67,87 @@ struct State {
 
 /// Cheap to share: all state is behind one mutex.
 pub struct Hotkeys {
-    app: AppHandle,
-    on_event: Callback,
+    main_thread: Arc<dyn MainThreadDispatch>,
+    /// `None` when the system manager could not be created: every setter then reports
+    /// `Register`, and the app keeps running without hotkeys.
+    manager: Option<Arc<GlobalHotKeyManager>>,
     state: Mutex<State>,
 }
 
-fn esc_shortcut() -> Shortcut {
-    Shortcut::new(None, Code::Escape)
+/// The process-wide id -> callbacks table. `global-hotkey` delivers every event to one handler,
+/// and an id is a pure function of modifiers and key, so one table serves every instance.
+static ROUTES: OnceLock<Mutex<BTreeMap<u32, Bindings>>> = OnceLock::new();
+
+fn routes() -> &'static Mutex<BTreeMap<u32, Bindings>> {
+    ROUTES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Installs the process-wide event handler once; every instance shares it.
+fn install_handler(on_event: Callback) {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+        let bindings = {
+            let table = routes()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table.get(&event.id()).copied()
+        };
+        let Some(bindings) = bindings else {
+            return;
+        };
+        match event.state() {
+            HotKeyState::Pressed => on_event(bindings.down),
+            HotKeyState::Released => {
+                if let Some(up) = bindings.up {
+                    on_event(up);
+                }
+            }
+        }
+    }));
+}
+
+fn esc_hotkey() -> HotKey {
+    HotKey::new(None, Code::Escape)
 }
 
 /// Parse and validate an accelerator such as `Alt+Space` or `Cmd+Shift+D`.
 /// A bare key is only allowed for function keys, so normal typing keeps working.
-pub fn parse_accelerator(accelerator: &str) -> Result<Shortcut, HotkeyError> {
-    let shortcut = Shortcut::from_str(accelerator)
+pub fn parse_accelerator(accelerator: &str) -> Result<HotKey, HotkeyError> {
+    let hotkey = HotKey::from_str(accelerator)
         .map_err(|e| HotkeyError::Invalid(format!("{accelerator}: {e}")))?;
     let is_function_key = {
-        let name = format!("{:?}", shortcut.key);
+        let name = format!("{:?}", hotkey.key);
         name.strip_prefix('F')
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
-    if shortcut.mods.is_empty() && !is_function_key {
+    if hotkey.mods.is_empty() && !is_function_key {
         return Err(HotkeyError::Invalid(format!(
             "{accelerator}: needs a modifier key"
         )));
     }
-    Ok(shortcut)
+    Ok(hotkey)
 }
 
 impl Hotkeys {
-    pub fn new(app: &AppHandle, on_event: Arc<dyn Fn(HotkeyEvent) + Send + Sync>) -> Hotkeys {
+    /// Must run on the shell's main thread (macOS installs the Carbon handler there).
+    pub fn new(
+        main_thread: Arc<dyn MainThreadDispatch>,
+        on_event: Arc<dyn Fn(HotkeyEvent) + Send + Sync>,
+    ) -> Hotkeys {
+        install_handler(Arc::clone(&on_event));
+        let manager = match GlobalHotKeyManager::new() {
+            Ok(manager) => Some(Arc::new(manager)),
+            Err(error) => {
+                tracing::error!(%error, "the global hotkey manager did not start");
+                None
+            }
+        };
         Hotkeys {
-            app: app.clone(),
-            on_event,
+            main_thread,
+            manager,
             state: Mutex::new(State::default()),
         }
     }
@@ -92,28 +157,60 @@ impl Hotkeys {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Runs one register or unregister call on the shell's main thread and waits for it.
+    fn on_main_thread(&self, hotkey: HotKey, register: bool) -> Result<(), HotkeyError> {
+        let Some(manager) = self.manager.clone() else {
+            return Err(HotkeyError::Register(
+                "the hotkey manager did not start".to_owned(),
+            ));
+        };
+        let outcome: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&outcome);
+        let run: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let result = if register {
+                manager.register(hotkey)
+            } else {
+                manager.unregister(hotkey)
+            }
+            .map_err(|error| error.to_string());
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
+        self.main_thread.run(run).map_err(HotkeyError::Register)?;
+        let taken = match outcome.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        match taken {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => Err(HotkeyError::Register(error)),
+            None => Err(HotkeyError::Register(
+                "the main thread did not run the shortcut call".to_owned(),
+            )),
+        }
+    }
+
     fn register(
         &self,
-        shortcut: Shortcut,
+        hotkey: HotKey,
         down: HotkeyEvent,
         up: Option<HotkeyEvent>,
     ) -> Result<(), HotkeyError> {
-        let on_event = Arc::clone(&self.on_event);
-        self.app
-            .global_shortcut()
-            .on_shortcut(shortcut, move |_app, _shortcut, event| match event.state {
-                ShortcutState::Pressed => on_event(down),
-                ShortcutState::Released => {
-                    if let Some(up) = up {
-                        on_event(up);
-                    }
-                }
-            })
-            .map_err(|e| HotkeyError::Register(e.to_string()))
+        self.on_main_thread(hotkey, true)?;
+        let mut table = routes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table.insert(hotkey.id(), Bindings { down, up });
+        Ok(())
     }
 
-    fn unregister(&self, shortcut: Shortcut) {
-        let _ = self.app.global_shortcut().unregister(shortcut);
+    fn unregister(&self, hotkey: HotKey) {
+        let _ = self.on_main_thread(hotkey, false);
+        let mut table = routes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table.remove(&hotkey.id());
     }
 
     /// Replace the main hotkey. On failure the old one stays registered.
@@ -221,9 +318,9 @@ impl Hotkeys {
         }
         if !state.suspended {
             if on {
-                self.register(esc_shortcut(), HotkeyEvent::Esc, None)?;
+                self.register(esc_hotkey(), HotkeyEvent::Esc, None)?;
             } else {
-                self.unregister(esc_shortcut());
+                self.unregister(esc_hotkey());
             }
         }
         state.esc = on;
@@ -236,10 +333,20 @@ impl Hotkeys {
         if state.suspended {
             return Ok(());
         }
-        self.app
-            .global_shortcut()
-            .unregister_all()
-            .map_err(|e| HotkeyError::Register(e.to_string()))?;
+        for hotkey in [
+            state.main,
+            state.alternate,
+            state.annotations,
+            state.translate,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.unregister(hotkey);
+        }
+        if state.esc {
+            self.unregister(esc_hotkey());
+        }
         state.suspended = true;
         Ok(())
     }
@@ -279,7 +386,7 @@ impl Hotkeys {
             ));
         }
         if state.esc {
-            note(self.register(esc_shortcut(), HotkeyEvent::Esc, None));
+            note(self.register(esc_hotkey(), HotkeyEvent::Esc, None));
         }
         first_error.map_or(Ok(()), Err)
     }

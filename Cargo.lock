@@ -2191,7 +2191,6 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "once_cell",
- "serde",
  "thiserror 2.0.21",
  "windows-sys 0.59.0",
  "x11rb",
@@ -3330,42 +3329,22 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 name = "murmur"
 version = "0.1.4"
 dependencies = [
- "arboard",
  "block2 0.6.2",
  "chrono",
- "core-graphics 0.25.0",
- "cpal",
- "dispatch2",
- "hound",
- "libc",
  "murmur-core",
+ "murmur-runtime",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
- "objc2-av-foundation",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-media",
- "objc2-core-text",
- "objc2-core-video",
  "objc2-foundation 0.3.2",
- "objc2-image-io",
- "objc2-screen-capture-kit",
- "reqwest",
- "ringbuf",
- "rubato",
- "rusqlite",
  "serde",
  "serde_json",
- "sha2",
  "specta",
  "specta-typescript",
- "speech-sys",
  "sys-locale",
  "tauri",
  "tauri-build",
  "tauri-nspanel",
  "tauri-plugin-autostart",
- "tauri-plugin-global-shortcut",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tauri-specta",
@@ -3374,7 +3353,6 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -3398,6 +3376,47 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "rune",
  "rune-kit",
+]
+
+[[package]]
+name = "murmur-runtime"
+version = "0.1.4"
+dependencies = [
+ "arboard",
+ "block2 0.6.2",
+ "chrono",
+ "core-graphics 0.25.0",
+ "cpal",
+ "dispatch2",
+ "global-hotkey",
+ "hound",
+ "libc",
+ "murmur-core",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-av-foundation",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-text",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-image-io",
+ "objc2-screen-capture-kit",
+ "reqwest",
+ "ringbuf",
+ "rubato",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "specta",
+ "speech-sys",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -6757,21 +6776,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bce56ceb0a99b8ab5eebc977ba9ffc62391b862648cb9ab76fc8bc7231b8f7e2"
 dependencies = [
  "auto-launch",
- "serde",
- "serde_json",
- "tauri",
- "tauri-plugin",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "tauri-plugin-global-shortcut"
-version = "2.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93ff17919fe09852d269bd37b1d3d2e993b9dbb514afe7acbf3346c1d3627e2d"
-dependencies = [
- "global-hotkey",
- "log",
  "serde",
  "serde_json",
  "tauri",

@@ -15,21 +15,23 @@ use murmur_core::catalog::{self, ModelEntry};
 use murmur_core::metrics::{self, Dashboard, TypingSpeeds};
 use murmur_core::session::Event;
 use murmur_core::settings::Settings;
+use murmur_runtime::adapters::audio::{self, InputDevice};
+use murmur_runtime::adapters::models::{DownloadProgress, ModelStatus};
+use murmur_runtime::adapters::output;
+use murmur_runtime::adapters::refiner::RefinerStatus;
+use murmur_runtime::adapters::store::{self, TranscriptRow};
+use murmur_runtime::app::App;
+use murmur_runtime::controller::Msg;
+use murmur_runtime::history::{self, RetryError};
+use murmur_runtime::host::{InkPoint, RuntimeHost};
+use murmur_runtime::platform::macos::{self, Permission, PrivacyPane};
+use murmur_runtime::settings_apply::{self, ApplyError};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, State, Wry};
 use tauri_specta::{Builder, Event as _, collect_commands, collect_events};
 
-use crate::adapters::audio::{self, InputDevice};
-use crate::adapters::models::{DownloadProgress, ModelStatus};
-use crate::adapters::output;
-use crate::adapters::refiner::RefinerStatus;
-use crate::adapters::store::{self, TranscriptRow};
-use crate::app::App;
-use crate::controller::{AudioLevel, HistoryChanged, PillState};
-use crate::history::{self, RetryError};
-use crate::platform::macos::{self, Permission, PrivacyPane};
-use crate::settings_apply::{self, ApplyError, SettingsChanged};
+use crate::events::{AudioLevel, HistoryChanged, OverlayState, PillState, SettingsChanged};
 use crate::updater::{self, UpdateAvailable, UpdateError, UpdateInfo};
 
 /// Command names in the order of `collect_commands!`. `build.rs` and the capabilities must
@@ -79,6 +81,9 @@ pub const PILL_COMMANDS: &[&str] = &["pill_clicked", "set_pill_width", "get_pill
 pub const OVERLAY_COMMANDS: &[&str] = &["submit_ink_stroke", "overlay_ready"];
 
 type Services<'a> = State<'a, Arc<App>>;
+
+/// The shell, as `murmur-runtime` sees it (state managed in `lib.rs`).
+type Shell<'a> = State<'a, Arc<dyn RuntimeHost>>;
 
 /// Static facts about the running app.
 #[derive(Debug, Clone, Serialize, Type)]
@@ -131,7 +136,7 @@ pub fn app_info(services: Services<'_>) -> AppInfo {
     AppInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         data_dir: services.paths().data.to_string_lossy().into_owned(),
-        speech_engine: crate::adapters::engine::ENGINE_NAME.to_owned(),
+        speech_engine: murmur_runtime::adapters::engine::ENGINE_NAME.to_owned(),
     }
 }
 
@@ -144,15 +149,18 @@ pub fn get_settings(services: Services<'_>) -> Settings {
 #[tauri::command]
 #[specta::specta]
 pub async fn update_settings(
-    app: AppHandle,
+    host: Shell<'_>,
     services: Services<'_>,
     settings: Settings,
 ) -> Result<Settings, ApplyError> {
     // Off the main thread: the file write and hotkey registration may take a moment.
+    let app_host = host.inner().clone();
     let services = services.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || settings_apply::update(&app, &services, settings))
-        .await
-        .map_err(|e| ApplyError::Save(e.to_string()))?
+    tauri::async_runtime::spawn_blocking(move || {
+        settings_apply::update(&*app_host, &services, settings)
+    })
+    .await
+    .map_err(|e| ApplyError::Save(e.to_string()))?
 }
 
 #[tauri::command]
@@ -240,11 +248,11 @@ pub async fn clear_history(app: AppHandle, services: Services<'_>) -> Result<(),
 #[tauri::command]
 #[specta::specta]
 pub async fn retry_history_item(
-    app: AppHandle,
+    host: Shell<'_>,
     services: Services<'_>,
     id: String,
 ) -> Result<TranscriptRow, RetryError> {
-    history::retry(app, services.inner().clone(), id).await
+    history::retry(host.inner().clone(), services.inner().clone(), id).await
 }
 
 #[tauri::command]
@@ -463,7 +471,7 @@ pub fn set_pill_width(app: AppHandle, width: f64) {
 #[tauri::command]
 #[specta::specta]
 pub fn get_pill_state(services: Services<'_>) -> PillState {
-    services.pill_state()
+    PillState::from(&services.pill_state())
 }
 
 /// Hosts the About and Models screens may open in the browser (license and source pages).
@@ -518,25 +526,6 @@ pub struct Navigate {
 
 // --- annotations (experimental) ---
 
-/// A point of an ink stroke, as a share of the overlay window's width and height (0 to 1). The
-/// overlay covers the recorded display exactly, so these are also shares of the display.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Type)]
-pub struct InkPoint {
-    pub x: f32,
-    pub y: f32,
-}
-
-/// Tells the drawing layer when to accept strokes. Times are epoch milliseconds (`Date.now()`),
-/// the one clock the webview and the backend share; the backend converts them to recording time.
-#[derive(Debug, Clone, Copy, Serialize, Type, tauri_specta::Event)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum OverlayState {
-    /// An annotation recording runs: show the hint, draw strokes, send each one when it ends.
-    Shown { recording_started_ms: f64 },
-    /// The recording stopped or was cancelled: clear the canvas, accept nothing.
-    Hidden,
-}
-
 /// One finished stroke from the drawing layer. `started_ms` and `ended_ms` are epoch
 /// milliseconds, as in `OverlayState::Shown`. Only the overlay window may call this.
 #[tauri::command]
@@ -548,7 +537,7 @@ pub fn submit_ink_stroke(
     ended_ms: f64,
 ) {
     if let Some(controller) = services.controller() {
-        controller.send(crate::controller::Msg::InkStroke {
+        controller.send(Msg::InkStroke {
             points,
             started_ms,
             ended_ms,
@@ -563,7 +552,7 @@ pub fn submit_ink_stroke(
 #[specta::specta]
 pub fn overlay_ready(services: Services<'_>) {
     if let Some(controller) = services.controller() {
-        controller.send(crate::controller::Msg::OverlayReady);
+        controller.send(Msg::OverlayReady);
     }
 }
 

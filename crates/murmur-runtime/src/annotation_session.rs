@@ -27,7 +27,7 @@ use crate::adapters::pointer::{PointerEvent, PointerFeed};
 use crate::adapters::screen::{DisplayInfo, Frame, ScreenCapture};
 use crate::adapters::store::AnnotationStatus;
 use crate::bundles::{self, DisplayFacts, RecordingClock};
-use crate::ipc::InkPoint;
+use crate::host::InkPoint;
 
 /// The state of one annotation session, from the hotkey to the save.
 pub struct AnnotationCtx {

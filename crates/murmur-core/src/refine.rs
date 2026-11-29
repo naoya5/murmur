@@ -11,7 +11,7 @@
 //!      every hand-written fake answer fails (`testdata/refine_calibration.json`).
 //! Where: `session.rs` calls `clean_gate` and `timeout_ms` (pure, no I/O). `Run` says which model
 //!        call comes next; the app's `src-tauri/src/refine_session.rs` makes the calls on a
-//!        blocking thread through `src-tauri/src/adapters/refiner.rs` (the `ports::TextRefiner`:
+//!        blocking thread through `crates/murmur-runtime/src/adapters/refiner.rs` (the `ports::TextRefiner`:
 //!        the murmur-llm sidecar, one process per model). Models: `catalog::refine_model`.
 //!        Tests at the end of this file.
 //!

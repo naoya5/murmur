@@ -22,12 +22,15 @@ REQUIRED_SOT_IDS=(
   annotations
   refine
   llm-sidecar-protocol
+  runtime-host
 )
 
 # G2: the only file that may use the speech SDK crate.
-SPEECH_SYS_ALLOWED="src-tauri/src/adapters/engine.rs"
+SPEECH_SYS_ALLOWED="crates/murmur-runtime/src/adapters/engine.rs"
 # G11: the only file that may use an HTTP client.
-HTTP_ALLOWED="src-tauri/src/adapters/models.rs"
+HTTP_ALLOWED="crates/murmur-runtime/src/adapters/models.rs"
+# The one manifest that may declare them (the runtime is the only crate that talks to an SDK).
+RUNTIME_MANIFEST="crates/murmur-runtime/Cargo.toml"
 
 failures=0
 fail() {
@@ -51,21 +54,32 @@ bad=$(printf '%s\n' "$core_tree" | grep -E '^(tauri|wry|tao|speech-sys|reqwest|u
 [ -z "$bad" ] || fail "murmur-core depends on forbidden crates:
 $bad"
 
+echo "== G1: murmur-runtime has no Tauri, wry or tao dependency"
+# The runtime is driven by the Tauri shell today and the Rune shell next; it must stay toolkit
+# free so both can use the same code.
+runtime_tree=$(cargo tree -p murmur-runtime -e normal --prefix none 2>&1) || {
+  fail "cargo tree -p murmur-runtime failed: $runtime_tree"
+  runtime_tree=""
+}
+bad_runtime=$(printf '%s\n' "$runtime_tree" | grep -E '^(tauri|wry|tao)([ -]|$)' || true)
+[ -z "$bad_runtime" ] || fail "murmur-runtime depends on forbidden crates:
+$bad_runtime"
+
 echo "== G2: speech_sys is used only in $SPEECH_SYS_ALLOWED"
-# Rust paths use `speech_sys`; manifests use `speech-sys` (allowed in src-tauri/Cargo.toml only).
+# Rust paths use `speech_sys`; manifests use `speech-sys` (allowed in the runtime manifest only).
 hits=$(code_files | grep '\.rs$' | grep -v -x "$SPEECH_SYS_ALLOWED" | xargs grep -n -E '\bspeech_sys\b' 2>/dev/null || true)
 [ -z "$hits" ] || fail "speech_sys used outside $SPEECH_SYS_ALLOWED:
 $hits"
-hits=$(code_files | grep '\.toml$' | grep -v -x 'src-tauri/Cargo.toml' | xargs grep -n -E '^\s*speech-sys\b' 2>/dev/null || true)
-[ -z "$hits" ] || fail "speech-sys dependency declared outside src-tauri/Cargo.toml:
+hits=$(code_files | grep '\.toml$' | grep -v -x "$RUNTIME_MANIFEST" | xargs grep -n -E '^\s*speech-sys\b' 2>/dev/null || true)
+[ -z "$hits" ] || fail "speech-sys dependency declared outside $RUNTIME_MANIFEST:
 $hits"
 
 echo "== G11: HTTP clients are used only in $HTTP_ALLOWED"
 hits=$(code_files | grep '\.rs$' | grep -v -x "$HTTP_ALLOWED" | xargs grep -n -E '\b(reqwest|ureq|hyper)\b' 2>/dev/null || true)
 [ -z "$hits" ] || fail "HTTP client used outside $HTTP_ALLOWED:
 $hits"
-hits=$(code_files | grep '\.toml$' | grep -v -x 'src-tauri/Cargo.toml' | xargs grep -n -E '^\s*(reqwest|ureq|hyper)\b' 2>/dev/null || true)
-[ -z "$hits" ] || fail "HTTP client dependency declared outside src-tauri/Cargo.toml:
+hits=$(code_files | grep '\.toml$' | grep -v -x "$RUNTIME_MANIFEST" | xargs grep -n -E '^\s*(reqwest|ureq|hyper)\b' 2>/dev/null || true)
+[ -z "$hits" ] || fail "HTTP client dependency declared outside $RUNTIME_MANIFEST:
 $hits"
 
 echo "== Style: no em dash (U+2014) in text files"

@@ -4,7 +4,13 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/murmur-core", "crates/murmur-rune-poc", "crates/speech-sys", "src-tauri"]
+members = [
+    "crates/murmur-core",
+    "crates/murmur-rune-poc",
+    "crates/murmur-runtime",
+    "crates/speech-sys",
+    "src-tauri",
+]
 
 [workspace.package]
 version = "0.1.4"

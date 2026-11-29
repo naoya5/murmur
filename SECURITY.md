@@ -31,7 +31,7 @@ keep; a way to break one of them is a vulnerability.
 
 | Property | How |
 |---|---|
-| Audio, text and screen pictures stay on the Mac | Speech recognition and the language models run locally. The only network code is in the model downloader (`src-tauri/src/adapters/models.rs`) and the updater, and `scripts/guardrails.sh` checks this on every change. |
+| Audio, text and screen pictures stay on the Mac | Speech recognition and the language models run locally. The only network code is in the model downloader (`crates/murmur-runtime/src/adapters/models.rs`) and the updater, and `scripts/guardrails.sh` checks this on every change. |
 | Downloads cannot be swapped | Each model comes from a pinned Hugging Face revision and is verified with SHA-256 before use. |
 | Updates cannot be forged | Update packages are signed. The app verifies the signature against the public key in `src-tauri/tauri.conf.json` before it installs an update. |
 | The UI cannot reach more than it needs | The web views use the CSP `default-src 'self'`. Each window gets its own Tauri capability; the annotation overlay may call only `submit_ink_stroke`. |

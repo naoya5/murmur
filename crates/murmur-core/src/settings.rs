@@ -5,8 +5,8 @@
 //!      reference implementation. `Settings::diff` destructures every field without `..`, so a
 //!      new field does not compile until it has a `SettingKey`; the app's `apply(key)` matches
 //!      `SettingKey` exhaustively, so the new key does not compile until it is applied (G3).
-//! Where: the file adapter is `src-tauri/src/adapters/settings_file.rs`; side effects are applied
-//!        in `src-tauri/src/settings_apply.rs`; the UI edits them in `src/views/Settings.tsx`.
+//! Where: the file adapter is `crates/murmur-runtime/src/adapters/settings_file.rs`; side effects are applied
+//!        in `crates/murmur-runtime/src/settings_apply.rs`; the UI edits them in `src/views/Settings.tsx`.
 
 use serde::{Deserialize, Serialize};
 use specta::Type;

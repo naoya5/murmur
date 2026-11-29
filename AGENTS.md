@@ -21,7 +21,8 @@ a pure core crate holds the rules, and one adapter per SDK or OS API does the I/
 | `crates/murmur-core` | The pure core: session state machine, settings, model catalog, text rules, metrics, refine and annotation rules. |
 | `crates/speech-sys` | FFI to [speech.cpp](https://github.com/nyosegawa/speech.cpp) (git submodule, pinned to a commit of the fork [naoya5/speech.cpp](https://github.com/naoya5/speech.cpp); `docs/ARCHITECTURE.md` says why). |
 | `crates/murmur-llm` | The LLM sidecar: llama.cpp behind JSON Lines on stdin and stdout. A separate Cargo workspace. |
-| `src-tauri/` | The app: adapters, controller, inference thread, IPC, windows, tray, updater. |
+| `crates/murmur-runtime` | The backend runtime: adapters, controller, inference thread, history, settings, annotations. No UI toolkit: the shell drives it through `host.rs`. |
+| `src-tauri/` | The Tauri shell: assembly, IPC (`ipc.rs`), windows, tray, updater, and the Tauri implementation of `murmur-runtime`'s ports. |
 | `src/` | The React UI: main window (`index.html`), recording pill (`pill.html`), annotation overlay (`overlay.html`). |
 | `scripts/` | `build-sidecar.sh`, `e2e.sh`, `guardrails.sh`, `make-signing-cert.sh`. |
 | `docs/` | `ARCHITECTURE.md`. |
@@ -59,17 +60,17 @@ ones marked as checked; review covers the rest.
 
 | Id | Rule | Checked by |
 |---|---|---|
-| G1 | `crates/murmur-core` is pure: no Tauri, file or network I/O, OS APIs or SDKs. | `guardrails.sh` |
-| G2 | An SDK is used from one adapter file only (`speech_sys` -> `src-tauri/src/adapters/engine.rs`). | `guardrails.sh` |
+| G1 | `crates/murmur-core` is pure: no Tauri, file or network I/O, OS APIs or SDKs. `crates/murmur-runtime` holds the OS work and must stay free of `tauri`, `wry` and `tao`. | `guardrails.sh` |
+| G2 | An SDK is used from one adapter file only (`speech_sys` -> `crates/murmur-runtime/src/adapters/engine.rs`). | `guardrails.sh` |
 | G3 | A new setting is a new `SettingKey` plus an arm in `settings_apply.rs` (exhaustive match, no `_`). | compiler |
 | G4 | IPC types come from Rust. `src/ipc/bindings.ts` is generated; never edit it by hand. | `guardrails.sh` |
 | G5 | Every wait has a timeout. | review, state machine tests |
 | G6 | No `unwrap`, `expect`, `panic!`, `todo!` or `unimplemented!` in production code. Tests may use them. | clippy |
 | G7 | Never log or `Debug`-print transcript text. Use the redacting types. | review |
-| G8 | Check a permission right before use, through `src-tauri/src/platform/macos.rs`. | review |
+| G8 | Check a permission right before use, through `crates/murmur-runtime/src/platform/macos.rs`. | review |
 | G9 | Nothing slow runs before the paste. History, stats and cleanup run after delivery. | review, latency log |
 | G10 | A source-of-truth file starts with `//! SOT:` plus What / Why / Where. | `guardrails.sh` |
-| G11 | Network only in `src-tauri/src/adapters/models.rs` and the updater. No telemetry. | `guardrails.sh` |
+| G11 | Network only in `crates/murmur-runtime/src/adapters/models.rs` and the updater. No telemetry. | `guardrails.sh` |
 | G12 | `pnpm check` passes before a change is done. Fix any failing lint or test you see, even if unrelated. | `pnpm check` |
 | G13 | A feature is done only when it works end to end in the app. Say exactly what was and was not verified. | review |
 
@@ -88,7 +89,8 @@ rg "SOT:"    # every source of truth with its What / Why / Where
 | Cleanup and translation rules | `crates/murmur-core/src/refine.rs` |
 | Sidecar protocol | `crates/murmur-llm/src/main.rs` |
 | IPC | `src-tauri/src/ipc.rs` |
-| Database schema | `src-tauri/src/adapters/store.rs` |
+| Runtime ports (host, windows, tray, login item) | `crates/murmur-runtime/src/host.rs` |
+| Database schema | `crates/murmur-runtime/src/adapters/store.rs` |
 | UI strings (English and Japanese) | `src/i18n.ts` |
 | Design tokens | `src/styles.css` |
 | App version | `Cargo.toml` (`[workspace.package].version`; `package.json` mirrors it) |

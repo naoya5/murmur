@@ -3,13 +3,13 @@
 //!       voice activity detection, and the local LLM of the refine step (experimental).
 //! Why: engines change (speech.cpp today; Apple SpeechAnalyzer, cloud models with the user's own
 //!      key later). The app depends on these traits, never on an SDK (guardrail G2).
-//! Where: `src-tauri/src/adapters/engine.rs` implements `SpeechEngine` and `VoiceDetector` with
+//! Where: `crates/murmur-runtime/src/adapters/engine.rs` implements `SpeechEngine` and `VoiceDetector` with
 //!        speech.cpp. To add an engine: implement the traits in a new adapter, add its models to
 //!        `catalog.rs`, add one arm to the engine factory. `src-tauri/src/inference.rs` drives
 //!        the streaming detection (S1) while recording; the dictionary is read once when the
 //!        stream starts, so every chunk of one recording uses the same vocabulary (so a
 //!        dictionary edit applies from the next recording).
-//!        `src-tauri/src/adapters/refiner.rs` implements `TextRefiner` with the murmur-llm
+//!        `crates/murmur-runtime/src/adapters/refiner.rs` implements `TextRefiner` with the murmur-llm
 //!        sidecar; `src-tauri/src/refine_session.rs` makes the calls that `refine::Run` asks for.
 
 use std::sync::Arc;
