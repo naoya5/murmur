@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Package the release `murmur-app` binary as a macOS app bundle, and optionally a DMG.
+#
+# What it produces: target/bundle/Murmur.app, with
+#   Contents/MacOS/murmur-app            the Rune shell
+#   Contents/MacOS/murmur-llm            the LLM sidecar (refiner.rs looks for it beside the shell)
+#   Contents/Resources/default.metallib  the precompiled Metal libraries the sidecar requires
+#   Contents/Resources/ggml-tensor.metallib
+#   Contents/Resources/icon.icns         the app icon
+#   Contents/Info.plist                  the bundle id, the version, LSUIElement and the usage
+#                                        descriptions (the microphone, the screen capture)
+# It replaces the Tauri CLI's `pnpm tauri build` for the Rune shell. Asset names, the bundle id and
+# the usage descriptions come from `src-tauri/tauri.conf.json` and `src-tauri/Info.plist`, which
+# stay the source of truth until Phase 4B removes them.
+#
+# Usage:
+#   bash scripts/bundle-macos.sh [--dmg] [--skip-build] [--help]
+#
+#   --dmg         also write target/bundle/Murmur_<version>_aarch64.dmg
+#   --skip-build  use the binary already in target/release (no cargo build)
+#   --help        print this text
+#
+# Environment:
+#   SIGN_IDENTITY  the codesign identity, for example "Murmur Self-Signed" (scripts/make-signing-cert.sh)
+#                  or a Developer ID. Unset: the bundle is signed ad hoc, which runs locally only.
+#   PROFILE        release (default) or debug; the binary is read from target/$PROFILE.
+#
+# Signing runs after the bundle is assembled and before the DMG is made, so the DMG always carries
+# the signature. The sidecar is signed too; it is the other executable in the bundle.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+APP_NAME="Murmur"
+BUNDLE_ID="io.github.naoya5.murmur"
+EXECUTABLE="murmur-app"
+SIDECAR="murmur-llm"
+METAL_LIBRARIES="default.metallib ggml-tensor.metallib"
+MINIMUM_MACOS="14.0"
+# The microphone sentence is src-tauri/Info.plist's, word for word. ScreenCaptureKit asks for the
+# Screen Recording permission without a usage key, so the second sentence is this shell's own.
+MIC_USAGE="Murmur records your voice only while you dictate, and turns it into text on this Mac. Audio never leaves your computer."
+SCREEN_USAGE="Murmur reads the screen only while you record an annotation, and keeps the pictures on this Mac. Nothing leaves your computer."
+
+PROFILE="${PROFILE:-release}"
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+WANT_DMG=0
+SKIP_BUILD=0
+
+usage() {
+  # The header comment, from the line after the shebang up to the `set` line.
+  awk 'NR == 1 { next } /^set -euo/ { exit } { sub(/^# ?/, ""); print }' "$0"
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dmg) WANT_DMG=1 ;;
+    --skip-build) SKIP_BUILD=1 ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'Unknown option: %s\n\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+host=$(rustc --print host-tuple)
+version=$(sed -n '/^\[workspace.package\]/,/^\[/p' Cargo.toml \
+  | sed -n 's/^version *= *"\([^"]*\)".*/\1/p' | head -1)
+if [ -z "$version" ]; then
+  printf 'Could not read the version from Cargo.toml ([workspace.package].version)\n' >&2
+  exit 1
+fi
+
+out="$root/target/bundle"
+app="$out/$APP_NAME.app"
+binary="$root/target/$PROFILE/$EXECUTABLE"
+sidecar_source="$root/src-tauri/binaries/$SIDECAR-$host"
+icon_source="$root/src-tauri/icons/icon.icns"
+entitlements="$root/src-tauri/Entitlements.plist"
+
+if [ "$SKIP_BUILD" -eq 0 ]; then
+  printf 'Building %s (%s)\n' "$EXECUTABLE" "$PROFILE"
+  if [ "$PROFILE" = "release" ]; then
+    cargo build --locked --release -p murmur-app
+  else
+    cargo build -p murmur-app
+  fi
+fi
+
+for required in "$binary" "$sidecar_source" "$icon_source"; do
+  if [ ! -f "$required" ]; then
+    printf 'Missing %s\n' "${required#"$root/"}" >&2
+    printf 'Run scripts/build-sidecar.sh first for the sidecar and the Metal libraries.\n' >&2
+    exit 1
+  fi
+done
+for library in $METAL_LIBRARIES; do
+  if [ ! -f "$root/src-tauri/binaries/$library" ]; then
+    printf 'Missing src-tauri/binaries/%s\n' "$library" >&2
+    printf 'Run scripts/build-sidecar.sh first for the sidecar and the Metal libraries.\n' >&2
+    exit 1
+  fi
+done
+if [ ! -x "$binary" ]; then
+  printf '%s is not executable; build it first\n' "${binary#"$root/"}" >&2
+  exit 1
+fi
+
+# A fresh bundle every time: a stale file from an older layout must never ship.
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+
+install -m 755 "$binary" "$app/Contents/MacOS/$EXECUTABLE"
+install -m 755 "$sidecar_source" "$app/Contents/MacOS/$SIDECAR"
+for library in $METAL_LIBRARIES; do
+  install -m 644 "$root/src-tauri/binaries/$library" "$app/Contents/Resources/$library"
+done
+install -m 644 "$icon_source" "$app/Contents/Resources/icon.icns"
+printf 'APPL????' >"$app/Contents/PkgInfo"
+
+# Info.plist: the identity LaunchServices, the updater (bundle_of) and the permissions read.
+cat >"$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>$APP_NAME</string>
+	<key>CFBundleDisplayName</key>
+	<string>$APP_NAME</string>
+	<key>CFBundleIdentifier</key>
+	<string>$BUNDLE_ID</string>
+	<key>CFBundleExecutable</key>
+	<string>$EXECUTABLE</string>
+	<key>CFBundleIconFile</key>
+	<string>icon.icns</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleVersion</key>
+	<string>$version</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$version</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>$MINIMUM_MACOS</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>$MIC_USAGE</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>$SCREEN_USAGE</string>
+</dict>
+</plist>
+PLIST
+
+# Sign inside out: the sidecar is a nested executable and must be sealed before the bundle.
+# Ad-hoc signing takes no timestamp (codesign refuses one), so the two paths carry their own flags.
+sign() {
+  local target=$1
+  if [ -n "$SIGN_IDENTITY" ]; then
+    if [ -f "$entitlements" ]; then
+      codesign --force --timestamp --options runtime --entitlements "$entitlements" \
+        --sign "$SIGN_IDENTITY" "$target"
+    else
+      codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" "$target"
+    fi
+  else
+    codesign --force --sign - "$target"
+  fi
+}
+
+if [ -n "$SIGN_IDENTITY" ]; then
+  printf 'Signing with %s\n' "$SIGN_IDENTITY"
+else
+  printf 'SIGN_IDENTITY is unset: signing ad hoc (the bundle runs on this Mac only)\n'
+fi
+sign "$app/Contents/MacOS/$SIDECAR"
+sign "$app"
+codesign --verify --deep --strict "$app"
+printf 'Bundled %s %s at %s\n' "$APP_NAME" "$version" "${app#"$root/"}"
+
+if [ "$WANT_DMG" -eq 1 ]; then
+  dmg="$out/Murmur_${version}_${host%%-*}.dmg"
+  rm -f "$dmg"
+  hdiutil create -quiet -volname "$APP_NAME" -srcfolder "$app" -ov -format UDZO "$dmg"
+  printf 'Created %s\n' "${dmg#"$root/"}"
+fi

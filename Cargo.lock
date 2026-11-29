@@ -3359,14 +3359,20 @@ dependencies = [
 name = "murmur-app"
 version = "0.1.4"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "dispatch2",
  "libc",
+ "minisign-verify",
  "murmur-core",
  "murmur-runtime",
  "png 0.17.16",
+ "reqwest",
  "rune",
  "rune-kit",
+ "semver",
+ "serde",
+ "serde_json",
  "sys-locale",
  "tokio",
  "tracing",

@@ -56,6 +56,8 @@ pub enum TrayAction {
     CopyRecent(String),
     /// Copy the text of a recent item before its model step.
     CopyRecentBefore(String),
+    /// Bring the window forward on the About tab and ask the release endpoint.
+    CheckUpdates,
     Quit,
 }
 
@@ -69,6 +71,7 @@ const ID_RECENT_HEADER: &str = "recent";
 const ID_RECENT_PREFIX: &str = "recent:";
 const ID_RECENT_BEFORE_PREFIX: &str = "recent-before:";
 const ID_NO_HISTORY: &str = "no-history";
+const ID_UPDATES: &str = "updates";
 const ID_QUIT: &str = "quit";
 
 /// The action a menu id stands for. `None` for the header and the empty-history line.
@@ -79,6 +82,7 @@ pub fn action_from_id(id: &str) -> Option<TrayAction> {
         ID_LANG_JA => Some(TrayAction::SetLanguage(Language::Ja)),
         ID_LANG_EN => Some(TrayAction::SetLanguage(Language::En)),
         ID_COPY_LAST => Some(TrayAction::CopyLast),
+        ID_UPDATES => Some(TrayAction::CheckUpdates),
         ID_QUIT => Some(TrayAction::Quit),
         other => other
             .strip_prefix(ID_RECENT_PREFIX)
@@ -104,6 +108,7 @@ struct Labels {
     /// Prefix of the item that copies the text before a cleanup.
     before_cleanup: &'static str,
     no_history: &'static str,
+    updates: &'static str,
     quit: &'static str,
 }
 
@@ -119,6 +124,7 @@ fn labels(ui_ja: bool) -> Labels {
             before_translation: "翻訳前",
             before_cleanup: "整形前",
             no_history: "履歴はありません",
+            updates: "アップデートを確認",
             quit: "Murmur を終了",
         }
     } else {
@@ -132,6 +138,7 @@ fn labels(ui_ja: bool) -> Labels {
             before_translation: "Before translation",
             before_cleanup: "Before cleanup",
             no_history: "No history yet",
+            updates: "Check for updates",
             quit: "Quit Murmur",
         }
     }
@@ -211,6 +218,7 @@ pub fn menu(model: &TrayModel) -> Vec<TrayItem> {
         }
     }
     items.push(TrayItem::Separator);
+    items.push(TrayItem::action(ID_UPDATES, t.updates));
     items.push(TrayItem::action(ID_QUIT, t.quit));
     items
 }
@@ -456,6 +464,7 @@ mod tests {
             action_from_id("recent-before:abc-123"),
             Some(TrayAction::CopyRecentBefore("abc-123".into()))
         );
+        assert_eq!(action_from_id("updates"), Some(TrayAction::CheckUpdates));
         assert_eq!(action_from_id("quit"), Some(TrayAction::Quit));
         assert_eq!(action_from_id("no-history"), None);
         assert_eq!(action_from_id("language"), None);
@@ -476,10 +485,15 @@ mod tests {
                 "copy-last",
                 "recent",
                 "recent:a",
+                "updates",
                 "quit"
             ]
         );
         assert_eq!(label(&items, "open").as_deref(), Some("Open Murmur"));
+        assert_eq!(
+            label(&items, "updates").as_deref(),
+            Some("Check for updates")
+        );
         assert_eq!(label(&items, "quit").as_deref(), Some("Quit Murmur"));
         assert!(items.contains(&TrayItem::Separator));
     }
@@ -557,6 +571,10 @@ mod tests {
             Some("履歴はありません")
         );
         assert_eq!(label(&items, "quit").as_deref(), Some("Murmur を終了"));
+        assert_eq!(
+            label(&items, "updates").as_deref(),
+            Some("アップデートを確認")
+        );
         assert_eq!(labels(true).before_cleanup, "整形前");
         assert_eq!(labels(false).before_cleanup, "Before cleanup");
     }

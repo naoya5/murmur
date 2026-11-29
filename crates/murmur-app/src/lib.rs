@@ -22,11 +22,13 @@ pub mod host;
 pub mod hotkey;
 pub mod i18n;
 pub mod main_window;
+pub mod overlay;
 pub mod pill;
 pub mod single_instance;
 pub mod theme;
 pub mod tray;
 pub mod ui;
+pub mod updater;
 pub mod views;
 
 use std::sync::Arc;
@@ -99,6 +101,17 @@ pub fn run() {
     }
 
     spawn_idle_unload(&shell);
+
+    // The background update check: it runs only while the user's setting is on, and it never
+    // blocks start-up (it waits `START_DELAY` and then asks every six hours).
+    {
+        let enabled = Arc::clone(&shell.services);
+        let notify = Arc::clone(&shell.host);
+        updater::schedule(
+            move |info| notify.offer_update(info),
+            move || enabled.settings().auto_check_updates,
+        );
+    }
 
     let services = Arc::clone(&shell.services);
     let host = Arc::clone(&shell.host);
@@ -268,6 +281,7 @@ fn on_tray_action(action: TrayAction, host: &Arc<RuneHost>, services: &Arc<App>)
             });
         }
         TrayAction::Quit => host.quit(),
+        TrayAction::CheckUpdates => host.open_updates(),
     }
 }
 

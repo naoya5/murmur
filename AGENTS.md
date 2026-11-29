@@ -90,6 +90,7 @@ rg "SOT:"    # every source of truth with its What / Why / Where
 | Sidecar protocol | `crates/murmur-llm/src/main.rs` |
 | IPC | `src-tauri/src/ipc.rs` |
 | Runtime ports (host, windows, tray, login item) | `crates/murmur-runtime/src/host.rs` |
+| Updates (release endpoint, minisign public key, install) | `crates/murmur-app/src/updater.rs` |
 | Database schema | `crates/murmur-runtime/src/adapters/store.rs` |
 | UI strings (English and Japanese) | `src/i18n.ts` |
 | Design tokens | `src/styles.css` |

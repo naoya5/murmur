@@ -257,6 +257,16 @@ pub struct SettingsText {
     pub data_dir: &'static str,
     pub privacy_note: &'static str,
     pub version: &'static str,
+    pub updates: &'static str,
+    pub check_for_updates: &'static str,
+    pub checking: &'static str,
+    pub up_to_date: &'static str,
+    pub installing: &'static str,
+    pub install_and_restart: &'static str,
+    pub update_check_failed: &'static str,
+    pub update_install_failed: &'static str,
+    pub release_notes: &'static str,
+    pub dismiss: &'static str,
     pub engine: &'static str,
     pub schema: &'static str,
     pub show_onboarding: &'static str,
@@ -568,6 +578,24 @@ impl Strings {
     pub fn dictionary_hint(&self, n: usize) -> String {
         self.entry_count(n)
     }
+
+    /// `Version <version> is available`, as the banner and the About row say it.
+    pub fn update_available(&self, version: &str) -> String {
+        match self.locale {
+            Locale::En => format!("Version {version} is available"),
+            Locale::Ja => format!("バージョン {version} が利用できます"),
+        }
+    }
+
+    /// The sentence under an update that failed: what it could not do, and why.
+    pub fn update_failed(&self, error: &crate::updater::UpdateError) -> String {
+        let head = if error.kind() == "check" {
+            self.settings.update_check_failed
+        } else {
+            self.settings.update_install_failed
+        };
+        format!("{head}. {}", error.message())
+    }
 }
 
 /// The English table.
@@ -789,6 +817,16 @@ pub static EN: Strings = Strings {
         privacy_note: "Everything runs on this Mac. No audio or text leaves it. There is no \
                        telemetry.",
         version: "Version",
+        updates: "Updates",
+        check_for_updates: "Check for updates",
+        checking: "Checking",
+        up_to_date: "Murmur is up to date",
+        installing: "Installing",
+        install_and_restart: "Install and restart",
+        update_check_failed: "Could not reach GitHub to check for updates",
+        update_install_failed: "The update could not be installed",
+        release_notes: "What changed",
+        dismiss: "Not now",
         engine: "Engine",
         schema: "Settings format",
         show_onboarding: "Show the welcome guide again",
@@ -1092,6 +1130,16 @@ pub static JA: Strings = Strings {
         data_dir: "データの場所",
         privacy_note: "すべてこの Mac の中で動きます。音声も文字も外に出ません。利用状況の送信もありません。",
         version: "バージョン",
+        updates: "アップデート",
+        check_for_updates: "アップデートを確認",
+        checking: "確認中",
+        up_to_date: "最新のバージョンです",
+        installing: "インストール中",
+        install_and_restart: "インストールして再起動",
+        update_check_failed: "GitHub に接続できず、アップデートを確認できませんでした",
+        update_install_failed: "アップデートをインストールできませんでした",
+        release_notes: "変更点",
+        dismiss: "あとで",
         engine: "エンジン",
         schema: "設定の形式",
         show_onboarding: "はじめての案内をもう一度見る",

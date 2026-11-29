@@ -468,3 +468,125 @@ fn the_privacy_tab_shows_the_retention_and_the_permissions() {
         "the retention switched to days"
     );
 }
+
+/// A release the tests hand to the window: no network, only the words it draws.
+fn release(version: &str) -> crate::updater::UpdateInfo {
+    crate::updater::UpdateInfo {
+        version: version.to_owned(),
+        notes: Some("Faster paste on long dictations.".to_owned()),
+        date: Some("2025-02-01T09:00:00Z".to_owned()),
+    }
+}
+
+#[test]
+fn the_banner_offers_a_release_and_can_be_put_away() {
+    let settings = Settings {
+        onboarding_completed: true,
+        ui_language: UiLanguage::En,
+        ..Settings::default()
+    };
+    let mut screen = Screen::open("updates-banner", &[]);
+    screen.rt.state.settings_changed(&settings);
+    screen.update(|main: &mut Main| main.updates.offer(release("9.9.9")));
+    screen.settle();
+    assert!(screen.has("update-banner"), "the banner is up");
+    assert!(
+        screen.text().contains("Version 9.9.9 is available"),
+        "it names the version: {}",
+        screen.text()
+    );
+    screen.press("banner-install");
+    // The window has no bundle and no event loop here, so nothing is installed: the press must
+    // still leave the banner where it was rather than take the window away.
+    screen.press("banner-dismiss");
+    assert!(!screen.has("update-banner"), "the banner goes away");
+    assert!(
+        screen.rt.state.updates.info().is_some(),
+        "and the release is still known to the About tab"
+    );
+}
+
+#[test]
+fn a_failed_install_says_so_in_the_banner() {
+    let settings = Settings {
+        onboarding_completed: true,
+        ui_language: UiLanguage::En,
+        ..Settings::default()
+    };
+    let mut screen = Screen::new("updates-failed", settings, &[]);
+    screen.update(|main: &mut Main| {
+        main.updates.offer(release("9.9.9"));
+        main.updates.begin_install();
+        main.updates
+            .install_failed(crate::updater::UpdateError::Install(
+                "the disk is full".into(),
+            ));
+    });
+    screen.settle();
+    let text = screen.text();
+    assert!(
+        text.contains("The update could not be installed. the disk is full"),
+        "the banner explains the failure: {text}"
+    );
+    assert!(screen.has("banner-dismiss"), "and can still be dismissed");
+}
+
+#[test]
+fn the_about_tab_shows_the_updater_and_its_release() {
+    let settings = Settings {
+        onboarding_completed: true,
+        ui_language: UiLanguage::En,
+        ..Settings::default()
+    };
+    let mut screen = Screen::sized("settings-about-updates", settings, &[], (980.0, 900.0));
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.about));
+    assert!(screen.has("settings-updates"), "the updates row is up");
+    assert!(
+        screen.has("settings-check-updates"),
+        "with the check button"
+    );
+    assert!(
+        !screen.has("settings-install-update"),
+        "and nothing to install yet"
+    );
+    // A release on offer adds the install button and the notes.
+    screen.update(|main: &mut Main| {
+        main.updates.offer(release("9.9.9"));
+    });
+    screen.settle();
+    assert!(screen.has("settings-install-update"));
+    let text = screen.text();
+    assert!(
+        text.contains("Faster paste on long dictations."),
+        "the notes are shown: {text}"
+    );
+    assert!(text.contains("Version 9.9.9 is available"), "{text}");
+}
+
+#[test]
+fn the_about_tab_words_a_failed_check() {
+    let settings = Settings {
+        onboarding_completed: true,
+        ui_language: UiLanguage::En,
+        ..Settings::default()
+    };
+    let mut screen = Screen::sized("settings-about-offline", settings, &[], (980.0, 900.0));
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.about));
+    screen.update(|main: &mut Main| {
+        main.updates.begin_check();
+        main.updates
+            .check_failed(crate::updater::UpdateError::Check("offline".into()));
+    });
+    screen.settle();
+    let text = screen.text();
+    assert!(
+        text.contains("Could not reach GitHub to check for updates. offline"),
+        "the row says what failed: {text}"
+    );
+    assert!(
+        !screen.has("banner-install"),
+        "a failed check has nothing to install"
+    );
+}

@@ -24,7 +24,7 @@ pub use controls::{
     Recorded, button, card_row, icon_button, key_recorder, link_row, note_row, number_field,
     segmented, select, setting_row, tabs, toggle,
 };
-pub use overlays::{Confirm, Toast, sheet, toast_text, toasts};
+pub use overlays::{Banner, Confirm, Toast, sheet, toast_text, toasts, update_banner};
 pub use primitives::{
     alpha, badge, dot, empty_state, error_text, group, hint, lang_badge, lead, padded_panel, panel,
     progress, rule, section_header, status_pill, view_header,

@@ -24,13 +24,17 @@ REQUIRED_SOT_IDS=(
   llm-sidecar-protocol
   runtime-host
   rune-app-shell
+  app-updater
 )
 
 # G2: the only file that may use the speech SDK crate.
 SPEECH_SYS_ALLOWED="crates/murmur-runtime/src/adapters/engine.rs"
-# G11: the only file that may use an HTTP client.
-HTTP_ALLOWED="crates/murmur-runtime/src/adapters/models.rs"
-# The one manifest that may declare them (the runtime is the only crate that talks to an SDK).
+# G11: the files that may use an HTTP client, as one alternation: model download and the updater
+# (in the Rune shell, `crates/murmur-app/src/updater.rs`). Nothing else, and no telemetry.
+HTTP_ALLOWED="crates/murmur-runtime/src/adapters/models.rs|crates/murmur-app/src/updater.rs"
+# The manifests that may declare an HTTP client, one alternation with the files above.
+HTTP_MANIFESTS="crates/murmur-runtime/Cargo.toml|crates/murmur-app/Cargo.toml"
+# The one manifest that may declare the speech SDK (the runtime is its only adapter).
 RUNTIME_MANIFEST="crates/murmur-runtime/Cargo.toml"
 
 failures=0
@@ -75,12 +79,12 @@ hits=$(code_files | grep '\.toml$' | grep -v -x "$RUNTIME_MANIFEST" | xargs grep
 [ -z "$hits" ] || fail "speech-sys dependency declared outside $RUNTIME_MANIFEST:
 $hits"
 
-echo "== G11: HTTP clients are used only in $HTTP_ALLOWED"
-hits=$(code_files | grep '\.rs$' | grep -v -x "$HTTP_ALLOWED" | xargs grep -n -E '\b(reqwest|ureq|hyper)\b' 2>/dev/null || true)
+echo "== G11: HTTP clients are used only in the model download and the updater"
+hits=$(code_files | grep '\.rs$' | grep -v -E "^($HTTP_ALLOWED)\$" | xargs grep -n -E '\b(reqwest|ureq|hyper)\b' 2>/dev/null || true)
 [ -z "$hits" ] || fail "HTTP client used outside $HTTP_ALLOWED:
 $hits"
-hits=$(code_files | grep '\.toml$' | grep -v -x "$RUNTIME_MANIFEST" | xargs grep -n -E '^\s*(reqwest|ureq|hyper)\b' 2>/dev/null || true)
-[ -z "$hits" ] || fail "HTTP client dependency declared outside $RUNTIME_MANIFEST:
+hits=$(code_files | grep '\.toml$' | grep -v -E "^($HTTP_MANIFESTS)\$" | xargs grep -n -E '^\s*(reqwest|ureq|hyper)\b' 2>/dev/null || true)
+[ -z "$hits" ] || fail "HTTP client dependency declared outside $HTTP_MANIFESTS:
 $hits"
 
 echo "== Style: no em dash (U+2014) in text files"

@@ -33,6 +33,7 @@ use rune_kit::Kit;
 use crate::i18n::Strings;
 use crate::theme::{Tokens, geometry, radius, space, text as type_};
 use crate::ui::{self, Confirm, Toast};
+use crate::updater;
 use crate::views::{self, Snapshot, dictionary, history, home, models, onboarding, settings};
 
 /// The window's size in points: room for the sidebar and a content panel.
@@ -121,6 +122,10 @@ pub struct Main {
     pub settings_ui: settings::State,
     /// The onboarding flow's step and its test field.
     pub onboarding: onboarding::State,
+    /// The updater's status and the release on offer (the banner and the About tab read it).
+    pub updates: updater::State,
+    /// The release the last check found, with the artifact `install_update` needs.
+    release: Option<updater::Release>,
     /// The toast stack, newest last.
     toasts: Vec<Toast>,
     /// The sheet that is up, if any.
@@ -179,6 +184,8 @@ impl Main {
             models: models::State::default(),
             settings_ui: settings::State::default(),
             onboarding: onboarding::State::default(),
+            updates: updater::State::default(),
+            release: None,
             toasts: Vec::new(),
             confirm: None,
             next_toast: 0,
@@ -661,6 +668,69 @@ impl Main {
         let sentence = self.strings.common.deleted;
         self.toast(sentence);
     }
+
+    /// Asks the update endpoint now, on the runtime's blocking pool: the About row's button and
+    /// the tray's "Check for updates". Nothing is checked twice at once.
+    pub fn check_updates(&mut self) {
+        if self.updates.busy() {
+            return;
+        }
+        self.updates.begin_check();
+        self.run(
+            updater::check_now,
+            |main: &mut Main, result: Result<Option<updater::Release>, updater::UpdateError>| {
+                match result {
+                    Ok(found) => {
+                        main.release = found;
+                        let info = main.release.as_ref().map(|release| release.info.clone());
+                        main.updates.checked(info);
+                    }
+                    Err(error) => {
+                        main.release = None;
+                        main.updates.check_failed(error);
+                    }
+                }
+            },
+        );
+    }
+
+    /// A background check found a release: the banner offers it without a round trip.
+    pub fn offer_update(&mut self, release: updater::Release) {
+        self.updates.offer(release.info.clone());
+        self.release = Some(release);
+    }
+
+    /// Puts the banner away until the next check finds something.
+    pub fn dismiss_update(&mut self) {
+        self.updates.dismissed = true;
+    }
+
+    /// Downloads, verifies and installs the release on offer, then quits into the new build. The
+    /// workflow is `useUpdates().install` in `src/app/updates.tsx`.
+    pub fn install_update(&mut self) {
+        let Some(release) = self.release.clone() else {
+            return;
+        };
+        if self.updates.busy() {
+            return;
+        }
+        self.updates.begin_install();
+        self.run(
+            move || updater::install_now(&release),
+            |main: &mut Main, result: Result<std::path::PathBuf, updater::UpdateError>| match result
+            {
+                // The new build is starting; this one leaves so the swap is not half alive. The
+                // shell quits through the window's own handle, as Quit does.
+                Ok(bundle) => {
+                    tracing::info!(bundle = %bundle.display(), "the update was installed");
+                    if let Some(handle) = main.handle() {
+                        handle.quit();
+                    }
+                }
+                Err(error) => main.updates.install_failed(error),
+            },
+        );
+    }
 }
 
 /// Removes a history row's audio file, ignoring a file that is already gone.
@@ -832,7 +902,7 @@ fn sidebar(main: &Main, t: Tokens) -> El {
     )
 }
 
-/// The content panel: the screen, over a translucent card.
+/// The content panel: the update banner, the screen, over a translucent card.
 fn content(main: &Main, t: Tokens) -> El {
     let screen = match main.tab() {
         Tab::Home => home::view(main, t),
@@ -841,7 +911,7 @@ fn content(main: &Main, t: Tokens) -> El {
         Tab::Models => models::view(main, t),
         Tab::Settings => settings::view(main, t),
     };
-    col()
+    let mut panel = col()
         .key("content")
         .grow(1.0)
         .min_w(0.0)
@@ -852,8 +922,36 @@ fn content(main: &Main, t: Tokens) -> El {
         .fill(t.card())
         .radius(radius::PANEL)
         .border(1.0, t.card_border())
-        .shadow(16.0, 36.0, t.shadow)
-        .child(screen)
+        .shadow(16.0, 36.0, t.shadow);
+    if let Some(banner) = banner_of(main) {
+        panel = panel.child(ui::update_banner(
+            t,
+            main.t(),
+            &banner,
+            |main: &mut Main| {
+                // "What changed" opens the About tab, where the notes are.
+                main.settings_ui.tab = settings::SettingsTab::About;
+                main.set_tab(Tab::Settings);
+            },
+            |main: &mut Main| main.install_update(),
+            |main: &mut Main| main.dismiss_update(),
+        ));
+    }
+    panel.child(screen)
+}
+
+/// The banner's words, while there is a release to offer and the user has not put it away.
+fn banner_of(main: &Main) -> Option<ui::Banner> {
+    let info = main.updates.banner()?;
+    let error = match &main.updates.status {
+        updater::Status::Failed { error, .. } => Some(main.t().update_failed(error)),
+        _ => None,
+    };
+    Some(ui::Banner {
+        title: main.t().update_available(&info.version),
+        error,
+        installing: matches!(main.updates.status, updater::Status::Installing(_)),
+    })
 }
 
 /// The window's specification: a title, a size and a view. The shell attaches the services with

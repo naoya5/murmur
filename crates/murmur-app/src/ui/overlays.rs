@@ -1,11 +1,14 @@
-//! The two overlays: the confirmation sheet and the toast stack.
+//! The overlays drawn over a screen: the confirmation sheet, the toast stack and the update
+//! banner.
 //!
-//! A port of `src/components/{Sheet,Toast}.tsx`. Both are absolute children of the window root, so
-//! they draw over whatever the screen laid out and no scroll container can clip them.
+//! A port of `src/components/{Sheet,Toast,UpdateBanner}.tsx`. The sheet and the toasts are
+//! absolute children of the window root, so they draw over whatever the screen laid out and no
+//! scroll container can clip them; the banner sits at the top of the content pane.
 
 use rune::{El, Spring, col, el, row, text};
 
 use crate::theme::{Tokens, radius, space, text as type_};
+use crate::ui::controls::{button, icon_button};
 
 /// What a confirmation sheet asks, and what its confirm button is called.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,4 +188,97 @@ pub fn toasts(t: Tokens, entries: &[Toast]) -> El {
 /// The sentence the newest toast is showing, for a screen or a headless test to read.
 pub fn toast_text(entries: &[Toast]) -> Option<&str> {
     entries.last().map(|entry| entry.text.as_str())
+}
+
+/// What the update banner says, as `UpdateBanner` in `src/components/UpdateBanner.tsx` reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Banner {
+    /// `Version 0.1.5 is available`.
+    pub title: String,
+    /// Why the last install failed, if it did.
+    pub error: Option<String>,
+    /// An install runs: the primary button says so and both are disabled.
+    pub installing: bool,
+}
+
+/// The update banner: the version, what changed, and the button that installs it.
+pub fn update_banner<S: 'static>(
+    t: Tokens,
+    s: &crate::i18n::Strings,
+    banner: &Banner,
+    on_notes: impl Fn(&mut S) + 'static,
+    on_install: impl Fn(&mut S) + 'static,
+    on_dismiss: impl Fn(&mut S) + 'static,
+) -> El {
+    let mut text_column = col()
+        .key("banner-text")
+        .gap(2.0)
+        .min_w(0.0)
+        .grow(1.0)
+        .child(
+            text(banner.title.clone())
+                .key("banner-title")
+                .font(type_::SMALL)
+                .color(t.ink)
+                .wrap(),
+        );
+    if let Some(error) = &banner.error {
+        text_column = text_column.child(
+            text(error.clone())
+                .key("banner-error")
+                .role("alert")
+                .font(type_::CAPTION)
+                .color(t.red)
+                .wrap(),
+        );
+    }
+    let install_label = if banner.installing {
+        s.settings.installing
+    } else {
+        s.settings.install_and_restart
+    };
+    row()
+        .key("update-banner")
+        .role("status")
+        .w_full()
+        .min_h(44.0)
+        .px(space::S3)
+        .py(space::S2)
+        .center_y()
+        .gap(space::S2)
+        .radius(radius::CONTROL)
+        .fill(t.glass_solid)
+        .border(1.0, t.accent_line)
+        .child(
+            el().key("banner-mark")
+                .size(8.0, 8.0)
+                .radius(radius::FULL)
+                .fill(t.accent)
+                .a11y_hidden(),
+        )
+        .child(text_column)
+        .child(button(
+            t,
+            "banner-notes",
+            s.settings.release_notes,
+            false,
+            banner.installing,
+            on_notes,
+        ))
+        .child(button(
+            t,
+            "banner-install",
+            install_label,
+            true,
+            banner.installing,
+            on_install,
+        ))
+        .child(icon_button(
+            t,
+            "banner-dismiss",
+            "×",
+            s.settings.dismiss,
+            banner.installing,
+            on_dismiss,
+        ))
 }

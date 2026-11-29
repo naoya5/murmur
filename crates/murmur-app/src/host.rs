@@ -1,22 +1,30 @@
-//! The Rune shell's implementation of the runtime's ports: the pill, the main window, the tray,
-//! the login item and the main thread.
+//! The Rune shell's implementation of the runtime's ports: the pill, the main window, the
+//! annotations drawing layer, the tray, the login item and the main thread.
 //!
 //! Everything here is toolkit work; the rules live in `murmur-runtime`. The handles are attached
 //! after the Rune event loop builds each surface, and every method is safe to call before that:
 //! a snapshot pushed while the pill does not exist yet is kept in `App` (the controller writes
 //! `App::pill_state` as well), and the pill takes it when it is created.
+//!
+//! The drawing layer is the one surface that is created on demand: the settings ask for it when
+//! the annotations experiment goes on (`create_overlay`) and for its destruction when it goes off
+//! (`destroy_overlay`), so it never exists while the feature is off. A request that arrives before
+//! the event loop has built the main window is remembered and honoured by `attach_main`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use murmur_core::settings::Settings;
 use murmur_runtime::app::App;
+use murmur_runtime::controller::Msg;
 use murmur_runtime::host::{MainThreadDispatch, OverlayPhase, PillSnapshot, RuntimeHost};
 use murmur_runtime::task;
-use rune::{AppHandle, OverlayHandle, Tray};
+use rune::{AppHandle, OverlayHandle, OverlayInput, Tray};
 
 use crate::main_window::Main;
+use crate::overlay::{Overlay, configured as overlay_spec};
 use crate::pill::{Pill, wants_japanese};
 use crate::tray::{self, TrayModel};
 
@@ -31,6 +39,13 @@ pub struct RuneHost {
     pill: Mutex<Option<OverlayHandle<Pill>>>,
     /// The main window's handle, once the event loop built it.
     main: Mutex<Option<AppHandle<Main>>>,
+    /// The annotations drawing layer, while the feature has it created.
+    overlay: Mutex<Option<OverlayHandle<Overlay>>>,
+    /// Whether the settings want the drawing layer. A request that arrives before the window
+    /// exists is served by `attach_main`, so the feature is on as soon as the loop can build it.
+    overlay_wanted: AtomicBool,
+    /// The phase the runtime last published, for a layer created after it.
+    overlay_phase: Mutex<OverlayPhase>,
     /// The menu bar tray, made on the main thread before the event loop runs.
     tray: Mutex<Option<Arc<Tray>>>,
     /// The pill's UI language, which the tray labels follow. Read from the settings on every push.
@@ -44,6 +59,9 @@ impl RuneHost {
             services,
             pill: Mutex::new(None),
             main: Mutex::new(None),
+            overlay: Mutex::new(None),
+            overlay_wanted: AtomicBool::new(false),
+            overlay_phase: Mutex::new(OverlayPhase::Hidden),
             tray: Mutex::new(None),
             ui_ja: Mutex::new(ui_ja),
         }
@@ -56,10 +74,17 @@ impl RuneHost {
         }
     }
 
-    /// Binds the running main window. Called once, on the event loop's thread.
+    /// Binds the running main window. Called once, on the event loop's thread. A drawing layer the
+    /// settings asked for before the loop was up is created here, so it exists from the moment the
+    /// shell can make one.
     pub fn attach_main(&self, main: AppHandle<Main>) {
         if let Ok(mut slot) = self.main.lock() {
             *slot = Some(main);
+        }
+        if self.overlay_wanted.load(Ordering::SeqCst)
+            && let Err(error) = self.build_overlay()
+        {
+            tracing::warn!(%error, "the annotations drawing layer did not come up");
         }
     }
 
@@ -97,6 +122,32 @@ impl RuneHost {
         }
     }
 
+    /// The tray's "Check for updates": the window comes forward on its About tab and asks the
+    /// endpoint. Any thread.
+    pub fn open_updates(&self) {
+        let main = self.main.lock().ok().and_then(|slot| slot.clone());
+        let Some(main) = main else {
+            return;
+        };
+        main.open();
+        main.update(|main: &mut Main, _tx| {
+            // The About tab first, so the check's answer shows where the button was pressed.
+            main.settings_ui.tab = crate::views::settings::SettingsTab::About;
+            main.set_tab(crate::main_window::Tab::Settings);
+            main.check_updates();
+        });
+    }
+
+    /// A background check found a release: the window's banner offers it the next time it draws.
+    pub fn offer_update(&self, info: crate::updater::UpdateInfo) {
+        let main = self.main.lock().ok().and_then(|slot| slot.clone());
+        let Some(main) = main else {
+            tracing::info!(version = %info.version, "an update is available");
+            return;
+        };
+        main.update(move |main: &mut Main, _tx| main.updates.offer(info));
+    }
+
     /// The tray's model as it is now.
     pub fn tray_model(&self) -> TrayModel {
         tray::model(&self.services, self.ui_ja())
@@ -113,6 +164,61 @@ impl RuneHost {
         };
         let snapshot = state.clone();
         pill.update(move |pill: &mut Pill, _tx| pill.apply(&snapshot));
+    }
+
+    /// The drawing layer's handle, while the feature has it created.
+    fn overlay_handle(&self) -> Option<OverlayHandle<Overlay>> {
+        self.overlay.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// The phase the runtime last published.
+    fn phase(&self) -> OverlayPhase {
+        self.overlay_phase
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or(OverlayPhase::Hidden)
+    }
+
+    /// Creates the drawing layer on the running app. Before the event loop has built the main
+    /// window there is nothing to hang it on: `attach_main` does it then, so this is not an error.
+    fn build_overlay(&self) -> Result<(), String> {
+        if self.overlay_handle().is_some() {
+            return Ok(());
+        }
+        let Some(main) = self.main.lock().ok().and_then(|slot| slot.clone()) else {
+            return Ok(());
+        };
+        // A finished stroke goes to the controller, as the page's `submit_ink_stroke` did. Without
+        // a controller (the runtime is still starting) a stroke is drawn and not sent.
+        let stroke_handler = self.services.controller().cloned().map(|controller| {
+            let handler: crate::overlay::StrokeHandler =
+                Arc::new(move |points, started_ms, ended_ms| {
+                    controller.send(Msg::InkStroke {
+                        points,
+                        started_ms,
+                        ended_ms,
+                    });
+                });
+            handler
+        });
+        let phase = self.phase();
+        let ui_ja = self.ui_ja();
+        let handle = main.overlay(move || {
+            let mut overlay = Overlay::new(ui_ja);
+            overlay.on_stroke = stroke_handler;
+            overlay.apply(phase);
+            (overlay_spec(), overlay)
+        });
+        if let Ok(mut slot) = self.overlay.lock() {
+            *slot = Some(handle);
+        }
+        // The layer's first frame is up: ask for the current state, as the page's `overlayReady`
+        // did, so a recording that started before the layer existed still draws.
+        if let Some(controller) = self.services.controller() {
+            controller.send(Msg::OverlayReady);
+        }
+        tracing::info!("annotations drawing layer created");
+        Ok(())
     }
 }
 
@@ -145,6 +251,9 @@ impl RuntimeHost for RuneHost {
         if let Some(pill) = pill {
             pill.update(move |pill: &mut Pill, _tx| pill.ui_ja = ui_ja);
         }
+        if let Some(overlay) = self.overlay_handle() {
+            overlay.update(move |overlay: &mut Overlay, _tx| overlay.ui_ja = ui_ja);
+        }
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
             let settings = settings.clone();
@@ -159,8 +268,16 @@ impl RuntimeHost for RuneHost {
         self.refresh_tray();
     }
 
-    fn overlay_state(&self, _state: OverlayPhase) {
-        // Phase 4 creates the drawing layer; until then there is nothing to tell it.
+    fn overlay_state(&self, state: OverlayPhase) {
+        if let Ok(mut slot) = self.overlay_phase.lock() {
+            *slot = state;
+        }
+        let Some(overlay) = self.overlay_handle() else {
+            // The layer is created later (or not at all while the feature is off): the phase is
+            // kept, and `build_overlay` starts the new layer in it.
+            return;
+        };
+        overlay.update(move |overlay: &mut Overlay, _tx| overlay.apply(state));
     }
 
     fn set_pill_visible(&self, visible: bool) {
@@ -182,17 +299,46 @@ impl RuntimeHost for RuneHost {
     }
 
     fn create_overlay(&self) -> Result<(), String> {
-        // Phase 4: the annotations drawing layer is a second overlay.
-        Ok(())
+        self.overlay_wanted.store(true, Ordering::SeqCst);
+        self.build_overlay()
     }
 
-    fn destroy_overlay(&self) {}
+    fn destroy_overlay(&self) {
+        self.overlay_wanted.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.overlay.lock()
+            && let Some(overlay) = slot.take()
+        {
+            // Closing is Rune's destroy: the event loop drops the native panel on its next turn.
+            overlay.close();
+            tracing::info!("annotations drawing layer destroyed");
+        }
+    }
 
-    fn show_overlay(&self) {}
+    fn show_overlay(&self) {
+        if let Some(overlay) = self.overlay_handle() {
+            overlay.show();
+        }
+    }
 
-    fn hide_overlay(&self) {}
+    fn hide_overlay(&self) {
+        if let Some(overlay) = self.overlay_handle() {
+            overlay.hide();
+        }
+    }
 
-    fn set_overlay_interactive(&self, _interactive: bool) {}
+    fn set_overlay_interactive(&self, interactive: bool) {
+        let Some(overlay) = self.overlay_handle() else {
+            return;
+        };
+        // Shift held: the whole display takes the pointer. Released: every click goes through to
+        // the app below again, as the Tauri panel's `ignoresMouseEvents` did.
+        overlay.set_input(if interactive {
+            OverlayInput::All
+        } else {
+            OverlayInput::None
+        });
+        overlay.update(move |overlay: &mut Overlay, _tx| overlay.interactive = interactive);
+    }
 
     fn refresh_tray(&self) {
         let tray = self.tray.lock().ok().and_then(|slot| slot.clone());

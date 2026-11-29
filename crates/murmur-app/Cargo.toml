@@ -41,6 +41,16 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # The single-instance lock (an flock'd file) and, on macOS, the main-queue hop (G5: bounded).
 libc = "0.2"
 
+# The updater (`src/updater.rs`): the release manifest, its version and its minisign signature.
+# G11: the only crate besides `murmur-runtime` that may hold an HTTP client, because the updater
+# is the one network user outside model download.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy"] }
+minisign-verify = "0.3"
+semver = "1"
+base64 = "0.22"
+serde.workspace = true
+serde_json.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = "0.3"
 

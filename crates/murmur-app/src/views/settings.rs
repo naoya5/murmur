@@ -22,12 +22,13 @@ use murmur_core::settings::{
 };
 use murmur_runtime::adapters::audio::{self, InputDevice};
 use murmur_runtime::platform::macos::{Permission, PrivacyPane};
-use rune::{El, Tx, col, text};
+use rune::{El, Tx, col, row, text};
 
 use crate::format::{format_attribution, format_bytes};
 use crate::main_window::{ConfirmAction, Main, Tab};
 use crate::theme::{Tokens, space, text as type_};
 use crate::ui::{self, Confirm, Recorded};
+use crate::updater;
 
 /// The value the microphone dropdown uses for "follow the system".
 const SYSTEM_DEFAULT: &str = "__system_default__";
@@ -1052,7 +1053,8 @@ fn permission_row(
     row_plain(t, key, label, Some(detail.unwrap_or(state)), control)
 }
 
-/// The About tab: the version, the engine, the settings format and the model credits.
+/// The About tab: the version, the updater, the engine, the settings format, the guide and the
+/// model credits.
 fn about(main: &Main, t: Tokens) -> El {
     let s = main.t();
     let version = env!("CARGO_PKG_VERSION");
@@ -1098,8 +1100,72 @@ fn about(main: &Main, t: Tokens) -> El {
         .gap(space::S4)
         .scroll(rune::ScrollSpec::default())
         .child(ui::group(t, Some(s.settings.about), credits))
+        .child(updates_group(main, t))
         .child(ui::padded_panel(t).child(onboarding))
         .child(ui::group(t, None, vec![licenses]))
+}
+
+/// The About tab's update group: the status, the check button, the install button and the notes.
+fn updates_group(main: &Main, t: Tokens) -> El {
+    let s = main.t();
+    let updates = &main.updates;
+    let status = match &updates.status {
+        updater::Status::Idle => None,
+        updater::Status::Checking => Some(s.settings.checking.to_owned()),
+        updater::Status::UpToDate => Some(s.settings.up_to_date.to_owned()),
+        updater::Status::Available(info) | updater::Status::Installing(info) => {
+            Some(s.update_available(&info.version))
+        }
+        // The error line already says what went wrong.
+        updater::Status::Failed { .. } => None,
+    };
+    let error = match &updates.status {
+        updater::Status::Failed { error, .. } => Some(s.update_failed(error)),
+        _ => None,
+    };
+    let installing = matches!(updates.status, updater::Status::Installing(_));
+    let mut control = row().gap(space::S2).child(ui::button(
+        t,
+        "settings-check-updates",
+        s.settings.check_for_updates,
+        false,
+        updates.busy(),
+        |main: &mut Main| main.check_updates(),
+    ));
+    if updates.info().is_some() {
+        control = control.child(ui::button(
+            t,
+            "settings-install-update",
+            if installing {
+                s.settings.installing
+            } else {
+                s.settings.install_and_restart
+            },
+            true,
+            updates.busy(),
+            |main: &mut Main| main.install_update(),
+        ));
+    }
+    let mut rows = vec![ui::setting_row(
+        t,
+        "settings-updates",
+        s.settings.updates.to_owned(),
+        status,
+        error,
+        None,
+        control,
+        no_press::<Main>(),
+    )];
+    if let Some(notes) = updates.info().and_then(|info| info.notes.clone()) {
+        rows.push(
+            text(notes)
+                .key("settings-update-notes")
+                .font(type_::CAPTION)
+                .color(t.ink2)
+                .wrap(),
+        );
+    }
+    ui::group(t, Some(s.settings.updates), rows)
 }
 
 #[cfg(test)]
