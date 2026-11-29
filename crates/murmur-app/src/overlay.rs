@@ -10,8 +10,8 @@
 //! dropped, a stroke of fewer than two points is a click and is not sent, a finished stroke stays
 //! fully visible for [`HOLD_MS`] and then fades over [`FADE_MS`], and every point is a share of the
 //! overlay (and so of the display) in 0..1. A finished stroke goes to the controller as
-//! `Msg::InkStroke` with its two epoch times, exactly as `submit_ink_stroke` in `src-tauri/src/ipc.rs`
-//! did; the runtime converts them to recording time.
+//! `Msg::InkStroke` with its two epoch times, as the Tauri shell's `submit_ink_stroke` did; the
+//! runtime converts them to recording time.
 //!
 //! Drawing is Rune's: one `canvas` per visible stroke, each holding the white edge under the ember
 //! line as `Shape::stroke_with` ops over a unit view box, so the points stay normalized while the
@@ -42,9 +42,9 @@ pub const HINT_FADE_MS: f64 = 400.0;
 pub const LINE_WIDTH: f32 = 4.0;
 pub const EDGE_WIDTH: f32 = 7.5;
 
-/// `--ink-stroke` in `src/styles.css`.
+/// The ember pen (`--ink-stroke`): the same ink the bundle's pictures are drawn with.
 const LINE: Color = rgb(255, 59, 48, 1.0);
-/// `--ink-stroke-edge`.
+/// Its white outer edge (`--ink-stroke-edge`).
 const EDGE: Color = rgb(255, 255, 255, 0.92);
 /// The hint's capsule, and its text: quiet enough to ignore while drawing.
 const HINT_FILL: Color = rgb(12, 10, 9, 0.62);

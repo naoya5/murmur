@@ -27,9 +27,10 @@ const CHIP_PAD_PX: f64 = 9.0;
 /// 28 px: the models could not read Hex's 20 px chips, so the badge stays well above that.
 pub const BADGE_PX: f64 = 28.0;
 const BADGE_FONT_PX: f64 = 18.0;
-/// Colour of an ink stroke: `--ink-stroke` in `src/styles.css` (a test keeps them equal).
+/// Colour of an ink stroke: the product's ember (`--ink-stroke` in the old stylesheet). The
+/// overlay's pen paints the same ink, and a test in `murmur-app` keeps the two equal.
 pub const INK_STROKE_RGB: (f64, f64, f64) = (1.0, 59.0 / 255.0, 48.0 / 255.0);
-/// Outer edge of a stroke, so it reads on dark screens too: `--ink-stroke-edge`.
+/// Outer edge of a stroke, so it reads on dark screens too (`--ink-stroke-edge`).
 pub const INK_EDGE_RGBA: (f64, f64, f64, f64) = (1.0, 1.0, 1.0, 0.92);
 /// Stroke widths in pixels.
 const INK_EDGE_WIDTH: f64 = 7.0;
@@ -306,24 +307,6 @@ mod tests {
 
     fn is_reddish(px: (u8, u8, u8, u8)) -> bool {
         px.0 > 180 && px.1 < 120 && px.2 < 120
-    }
-
-    #[test]
-    fn ink_colour_matches_the_design_token() {
-        let css = include_str!("../../../../src/styles.css");
-        let token = css
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("--ink-stroke:"))
-            .map(|v| v.trim().trim_end_matches(';'))
-            .expect("--ink-stroke in styles.css");
-        let (r, g, b) = INK_STROKE_RGB;
-        let hex = format!(
-            "#{:02x}{:02x}{:02x}",
-            (r * 255.0).round() as u8,
-            (g * 255.0).round() as u8,
-            (b * 255.0).round() as u8
-        );
-        assert_eq!(token.to_lowercase(), hex);
     }
 
     #[test]

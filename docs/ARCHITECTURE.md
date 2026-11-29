@@ -8,10 +8,13 @@ overview is in [`README.md`](../README.md).
 
 Read in this order. Each step names where to go next.
 
-1. `src-tauri/src/main.rs` -> `lib.rs`: assembly only. Plugins, managed state, windows, tray, the controller task.
-2. `adapters/hotkeys.rs`: the global hotkey and Esc. Turns key events into `session::Event`s for the controller.
-3. `controller.rs`: owns the session `Machine`. Feeds events in, executes the effects that come out, emits the
-   pill state after every step.
+1. `crates/murmur-app/src/main.rs` -> `lib.rs`: assembly only. The single-instance lock, logging,
+   settings, the history store, the inference thread, the Rune app, the controller task, the
+   windows, the hotkeys, the tray.
+2. `crates/murmur-runtime/src/adapters/hotkeys.rs`: the global hotkey and Esc. Turns key events
+   into `session::Event`s for the controller.
+3. `crates/murmur-runtime/src/controller.rs`: owns the session `Machine`. Feeds events in, executes
+   the effects that come out, tells the shell the pill state after every step.
 4. `crates/murmur-core/src/session.rs`: the state machine (pure). The transition table is the spec.
 5. The adapters the effects call:
    - `adapters/audio.rs`: microphone -> 16 kHz mono PCM, level meter, spool file.
@@ -20,33 +23,37 @@ Read in this order. Each step names where to go next.
    - `core/text.rs`: formatting rules on the raw text.
    - `adapters/output.rs`: clipboard and Cmd+V, with secure-input and accessibility checks.
    - `adapters/store.rs`: SQLite history and per-day totals, after delivery.
-6. `ipc.rs`: every command and event; generates `src/ipc/bindings.ts`.
-7. `src/pill/Pill.tsx` and `src/views/*`: the two windows, built from the shared parts in `src/components/*`.
-   `src/overlay/` is the drawing layer of the annotations (a third page, `overlay.html`).
+6. `crates/murmur-runtime/src/host.rs`: the one port between the runtime and the shell. Windows,
+   the tray, the login item and the main-thread hop go through it.
+7. `crates/murmur-app/src/host.rs`: `RuneHost`, the implementation of that port.
+8. `crates/murmur-app/src/{main_window,pill,overlay,tray,hotkey,autostart}.rs`: the shell's parts,
+   built from `ui/` (shared widgets) and `views/` (the six screens). `main_window.rs` holds the
+   snapshot the views read; there is no serialization between the shell and the runtime.
 
 ## Layers and dependency direction
 
 | Layer | Where | May depend on | Must not |
 |---|---|---|---|
-| Core | `crates/murmur-core` | std, serde, specta, unicode-segmentation | Tauri, files, network, OS APIs, SDKs |
+| Core | `crates/murmur-core` | std, serde, unicode-segmentation | Tauri, Rune, files, network, OS APIs, SDKs |
 | Speech FFI | `crates/speech-sys` | speech.cpp (git submodule, pinned commit) | anything else |
-| LLM sidecar | `crates/murmur-llm` (its own executable, bundled as `externalBin`; its precompiled `default.metallib` and `ggml-tensor.metallib` are bundle resources) | llama.cpp | the app's code; it only speaks JSON Lines |
+| LLM sidecar | `crates/murmur-llm` (its own executable, copied into the bundle beside the shell; its precompiled `default.metallib` and `ggml-tensor.metallib` are bundle resources) | llama.cpp | the app's code; it only speaks JSON Lines |
 | Adapters | `crates/murmur-runtime/src/adapters`, `crates/murmur-runtime/src/platform` | core, one SDK each | other adapters' internals |
-| Runtime | `crates/murmur-runtime/src/{app,controller,inference,history,settings_apply,annotations,bundles,refine_session}.rs` | core, adapters, `host::RuntimeHost` | `tauri`, `wry`, `tao`, any UI toolkit |
-| Shell | `src-tauri/src/{lib,ipc,windows,tray,updater,debug}.rs` | the runtime, Tauri | business rules |
-| UI | `src/` | the backend through `src/ipc/` only | `invoke` directly, business rules |
+| Runtime | `crates/murmur-runtime/src/{app,controller,inference,history,settings_apply,annotations,bundles,refine_session}.rs` | core, adapters, `host::RuntimeHost` | `tauri`, `wry`, `tao`, `rune`, any UI toolkit |
+| Shell | `crates/murmur-app/src/{lib,host,main_window,pill,overlay,tray,hotkey,autostart,single_instance,updater}.rs` | the runtime, Rune | business rules |
+| UI | `crates/murmur-app/src/{ui,views}` | the shell's snapshot and `theme.rs` / `i18n.rs` | the runtime directly, business rules |
 
 ## Threads
 
 | Thread | Owns | Rule |
 |---|---|---|
-| Main (AppKit) | windows, NSPanel, tray | AppKit calls only here (`run_on_main_thread`) |
+| Main (AppKit, under Rune) | windows, NSPanel, tray | AppKit calls only here, through `RuntimeHost::run` (`crate::host::RuneMainThread` hops from any thread) |
 | Controller (tokio task) | the session `Machine`, per-session context | events arrive on one mpsc channel; timers are tokio sleeps that send `TimerFired` |
 | Audio owner (OS thread per recording) | the cpal stream (not `Send`) | the cpal callback only writes to a lock-free ring buffer |
 | Audio converter (OS thread per recording) | resampler, spool writer, level meter | 30 fps level events; appends 16 kHz PCM |
 | Inference (one OS thread) | engine, loaded model, VAD | jobs arrive on a channel; one request at a time |
 | Blocking pool | SQLite, file cleanup, paste; refine warm-ups and calls | runs after delivery; a refine call runs before it (experimental) |
 | Sidecar reader (OS thread per sidecar process) | the process's stdout | turns each output line into a channel message; ends with the process |
+| Rune render (its own loop) | the three windows' element trees | reads the shell's snapshot; never blocks on the runtime |
 
 ## Dictation flow and latency budget
 
@@ -122,9 +129,9 @@ New parts:
 |---|---|
 | `crates/murmur-core/src/refine.rs` | Pure rules: marker gating, prompts and example turns, output cap, post-processing, validation (stage 0 calibration in its tests), time budgets, sidecar timings, the restart budget, and `Run`, which says which model call comes next. |
 | `crates/murmur-core/src/{session,catalog,settings,ports}.rs` | The `Refining` state and its rows, the two LLM catalog rows, `Refine*` / `Translate*` settings, the `TextRefiner` port. |
-| `src-tauri/src/refine_session.rs` | Makes the calls that `Run` asks for (on a blocking thread) and warms the models at recording start. |
-| `adapters/refiner.rs` | The `TextRefiner`: one sidecar process per model, JSON Lines (protocol SOT: `crates/murmur-llm/src/main.rs`) through a writer and a reader thread, every wait bounded, cancel then kill, children reaped (also when dropped), three restarts per ten minutes after crashes, stopped after five idle minutes. Per-model lifecycle tokens end retired model calls before their processes stop. |
-| `src/views/{Settings,Models,History}.tsx`, `src/pill/Pill.tsx`, `tray.rs` | The translation block under Experimental (hotkey, model state, start failures from `get_refiner_status`), the "Cleanup and translation" models section (size, memory, license), the pill's `JA → EN` mark and "Translating", the history's badges and the Japanese to open and copy, and a menu bar item that copies a translation's Japanese. |
+| `crates/murmur-runtime/src/refine_session.rs` | Makes the calls that `Run` asks for (on a blocking thread) and warms the models at recording start. |
+| `crates/murmur-runtime/src/adapters/refiner.rs` | The `TextRefiner`: one sidecar process per model, JSON Lines (protocol SOT: `crates/murmur-llm/src/main.rs`) through a writer and a reader thread, every wait bounded, cancel then kill, children reaped (also when dropped), three restarts per ten minutes after crashes, stopped after five idle minutes. Per-model lifecycle tokens end retired model calls before their processes stop. |
+| `crates/murmur-app/src/views/{settings,models,history}.rs`, `crate::pill`, `crate::tray` | The translation block under Experimental (hotkey, model state, start failures from the refiner status), the "Cleanup and translation" models section (size, memory, license), the pill's `JA -> EN` mark and "Translating", the history's badges and the Japanese to open and copy, and a menu bar item that copies a translation's Japanese. |
 
 Flow at a glance:
 
@@ -157,15 +164,15 @@ New parts:
 |---|---|
 | `crates/murmur-core/src/annotations.rs` | Pure rules: strokes into groups (1.5 s apart, same screen), one picture per group (the screen right before the first stroke; a group on an unchanged screen joins the previous picture; at most 6), marks numbered in order, the pasted text (ja/en, with absolute picture paths for a terminal), terminal bundle ids, all tuning constants. |
 | `crates/murmur-core/src/{session,pipeline,settings}.rs` | The annotation rows of the state machine (`Composing`, words-only delivery, the longer bundle delivery timer), speech segments grouped by picture (never cut inside a speech region; everything before the first picture belongs to it, so no word is lost), the three `Annotations*` settings. |
-| `src-tauri/src/annotation_session.rs` | Per-session work beside the controller: screen samples and strokes in recording time, which pictures to keep (the newest one when Shift goes down, the one before each group), the plan at stop, the compose step, the bundle folder. |
-| `src-tauri/src/bundles.rs` | Folder and file modes, recording clock, `summary.md` / `annotation.json`, retention and the size cap. |
-| `adapters/screen.rs` | ScreenCaptureKit (the only file that uses it): 2 fps, long edge 1568 px, Murmur's windows excluded; the last four pictures stay in memory for `keep_frame`. |
-| `adapters/pointer.rs` | The Shift key (CoreGraphics, 30 Hz) and the cursor position at the start (which display). No clicks, no tracking, no app names. |
-| `adapters/frontmost.rs` | The app in front at the hotkey (pid, bundle id, its focused element through accessibility), brought back before the paste; checked again right before every Cmd+V. |
-| `adapters/draw.rs`, `adapters/image.rs` | Draws each picture at its captured size with its ink groups and number badges (CoreGraphics, CoreText, ImageIO). |
-| `adapters/output.rs` | `deliver_bundle`: each picture (PNG on the pasteboard, Cmd+V, 160 ms), then the text; a terminal gets the text alone. |
-| `windows.rs`, `capabilities/overlay.json` | The `overlay` panel: transparent, no focus, all Spaces, click-through until Shift is held, never captured. Its capability allows `submit_ink_stroke` only. |
-| `src/overlay/` | The drawing layer (`overlay.html`): strokes, 0.65 s hold, 0.85 s fade, sent as 0..1 points. |
+| `crates/murmur-runtime/src/annotation_session.rs` | Per-session work beside the controller: screen samples and strokes in recording time, which pictures to keep (the newest one when Shift goes down, the one before each group), the plan at stop, the compose step, the bundle folder. |
+| `crates/murmur-runtime/src/bundles.rs` | Folder and file modes, recording clock, `summary.md` / `annotation.json`, retention and the size cap. |
+| `crates/murmur-runtime/src/adapters/screen.rs` | ScreenCaptureKit (the only file that uses it): 2 fps, long edge 1568 px, Murmur's windows excluded; the last four pictures stay in memory for `keep_frame`. |
+| `crates/murmur-runtime/src/adapters/pointer.rs` | The Shift key (CoreGraphics, 30 Hz) and the cursor position at the start (which display). No clicks, no tracking, no app names. |
+| `crates/murmur-runtime/src/adapters/frontmost.rs` | The app in front at the hotkey (pid, bundle id, its focused element through accessibility), brought back before the paste; checked again right before every Cmd+V. |
+| `crates/murmur-runtime/src/adapters/draw.rs`, `adapters/image.rs` | Draws each picture at its captured size with its ink groups and number badges (CoreGraphics, CoreText, ImageIO). |
+| `crates/murmur-runtime/src/adapters/output.rs` | `deliver_bundle`: each picture (PNG on the pasteboard, Cmd+V, 160 ms), then the text; a terminal gets the text alone. |
+| `crates/murmur-app/src/overlay.rs` | The drawing layer's window: a transparent, non-activating panel over the recorded display, all Spaces, click-through until Shift is held, never captured. The strokes, the 0.65 s hold and the 0.85 s fade are the same layer's `Rune` view, and every point goes back as 0..1. |
+| `crates/murmur-app/src/host.rs` | Creates and destroys that panel with the feature and while a recording runs (`RuntimeHost::overlay_*`). |
 
 Flow at a glance:
 
@@ -185,16 +192,33 @@ capture fails nothing can be drawn, so the words go out alone. If a picture was 
 the words go out alone with a notice. If the remembered app cannot be brought back to the front, nothing is
 pasted anywhere: the text goes to the clipboard and the pill says why.
 
+## Updates
+
+`crates/murmur-app/src/updater.rs` is the source of truth: the `latest.json` endpoint, the minisign
+public key, the version comparison, the signature check and the bundle swap. It replaces
+`tauri-plugin-updater`, so it downloads `Murmur_<version>_aarch64.app.tar.gz` (written by
+`scripts/bundle-macos.sh --updater-tarball`) and checks it against the pinned key before anything is
+written. The check runs at start and every six hours, only while `auto_check_updates` is on.
+`.agents/skills/murmur-release/SKILL.md` produces and signs the release.
+
+## Packaging
+
+`scripts/build-sidecar.sh` builds `crates/murmur-llm` and stages it with `default.metallib` and
+`ggml-tensor.metallib` in `target/sidecar/`. `scripts/bundle-macos.sh` then assembles
+`target/bundle/Murmur.app` from `target/release/murmur-app`, that staged sidecar and the assets in
+`crates/murmur-app/assets/` (the icon and the entitlements), writes the `Info.plist`, signs inside out,
+and on request the DMG and the updater tarball. No Tauri CLI and no Node are involved.
+
 ## How to extend
 
 | Task | Touch |
 |---|---|
 | Add a model | `core/catalog.rs` only (a refine model also needs a `tasks` entry) |
 | Add an engine | a new adapter implementing `core/ports.rs` + catalog entries + one factory arm in `inference.rs` |
-| Add a setting | `core/settings.rs` -> the compiler asks for a `SettingKey` and an `apply` arm -> `views/Settings.tsx` |
+| Add a setting | `core/settings.rs` -> the compiler asks for a `SettingKey` and an `apply` arm -> `views/settings.rs` |
 | Add a text rule | `core/text.rs` + its tests |
-| Add an IPC command | `ipc.rs`; bindings regenerate |
-| Add a screen | `src/views/*.tsx` + the sidebar entry |
+| Add a shell operation | `runtime/host.rs` (a port method) + `murmur-app/src/host.rs` (the Rune side) |
+| Add a screen | `murmur-app/src/views/*.rs` + the sidebar entry in `main_window.rs` |
 
 ## Recorded decisions
 
@@ -206,7 +230,8 @@ pasted anywhere: the text goes to the clipboard and the pill says why.
   the annotations hotkey; `MURMUR_DEBUG_SCREEN=png-dir:<dir>` plays PNGs as the screen; `MURMUR_DEBUG_POINTER=<json>`
   plays Shift presses and strokes from a script instead of the real keys;
   `MURMUR_DEBUG_COMPOSE_DELAY_MS=<n>` delays the compose step to hit its timeout; SIGINFO flips the
-  `annotations_enabled` setting. Release builds ignore all of them.
+  `annotations_enabled` setting. Release builds ignore all of them. The signal triggers are the shell's and
+  the Rune shell does not install them yet, so `scripts/e2e.sh` still drives the Tauri-era shell (G13).
 - speech.cpp comes from the fork [naoya5/speech.cpp](https://github.com/naoya5/speech.cpp), branch
   `murmur/mapped-weights-0.10.0`: release 0.10.0 plus one commit that keeps a loaded model's weights in the model
   file's mapped pages on Metal and the CPU instead of copying them. The copy was 641 MB of the app's 744 MB footprint
@@ -217,4 +242,7 @@ pasted anywhere: the text goes to the clipboard and the pill says why.
   at stop only the tail is processed. Recordings up to 30 s keep the whole-buffer path. Any streaming error
   falls back to the offline path. The dictionary is read once at the start of a recording, so an edit applies
   from the next recording.
-
+- Phase 4B removed the Tauri shell, the React frontend and the Phase 0 Rune PoC crate. The design tokens
+  (`SOT: design-tokens`, `crates/murmur-app/src/theme.rs`) and the UI strings (`SOT: ui-strings`,
+  `crates/murmur-app/src/i18n.rs`) are now the only copies; they were ported value for value from
+  `src/styles.css` and `src/i18n.ts`.

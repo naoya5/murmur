@@ -1,11 +1,11 @@
-//! SOT: rune-ui-strings
+//! SOT: ui-strings
 //!
 //! What: every string the Rune main window shows, in English and Japanese, keyed by screen, plus
 //! the few helpers that build a sentence around a number, a size or an accelerator.
-//! Why: `src/i18n.ts` (`SOT: ui-strings`) is the product's copy and stays the source of truth
-//! until Phase 4 removes the frontend; the Rune window must not grow a second, diverging table.
-//! This module mirrors that file, section for section, so the same screen reads the same in both
-//! languages and a missing line is a compile error rather than a blank label.
+//! Why: this table is the product's copy and the only one; a second, diverging table in the shell
+//! would let two screens say different things. It was ported section for section from the React
+//! UI's `src/i18n.ts`, which Phase 4B removed, so a missing line is a compile error rather than a
+//! blank label.
 //! Where: `crate::views::*` and `crate::ui::*` read it through `Main::t` (`Strings`), picked from
 //! `settings.ui_language` in `crate::main_window`; `Strings` holds only `&'static str`, so the two
 //! tables are `static` and a screen borrows one.

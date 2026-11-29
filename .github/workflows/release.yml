@@ -1,7 +1,8 @@
 name: Release
 
-# Push a tag like v0.1.1 (after bumping [workspace.package].version in Cargo.toml).
-# Builds the DMG and the signed updater artifacts, and creates a DRAFT release to review.
+# Push a tag like v0.1.5 (after bumping [workspace.package].version in Cargo.toml).
+# Builds the DMG and the signed updater artifacts with scripts/build-sidecar.sh and
+# scripts/bundle-macos.sh, and creates a DRAFT release to review.
 on:
   push:
     tags: ["v*"]
@@ -29,24 +30,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target, crates/murmur-llm -> target"
 
-      - name: Install cmake (speech.cpp build)
+      - name: Install cmake (llama.cpp build)
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-
-      - run: pnpm install --frozen-lockfile
-
-      # Import the self-signed identity into a temporary keychain and trust it for code
-      # signing, so tauri's bundler can sign by name. The same certificate every release keeps
-      # the macOS permission grants.
+      # Import the self-signed identity into a temporary keychain and trust it for code signing,
+      # so scripts/bundle-macos.sh can sign by name. The same certificate every release keeps the
+      # macOS permission grants.
       - name: Import signing certificate
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -64,16 +56,75 @@ jobs:
           rm -f "$RUNNER_TEMP/cert.p12"
           security find-identity -p codesigning "$KEYCHAIN"
 
-      - uses: tauri-apps/tauri-action@v0
+      - name: Build the sidecar and stage it
+        run: bash scripts/build-sidecar.sh
+
+      # The app bundle, the DMG and the updater tarball, from Rust alone: no Tauri CLI, no Node.
+      - name: Build, sign and package Murmur
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: Murmur ${{ github.ref_name }}
-          releaseDraft: true
-          prerelease: false
-          uploadUpdaterJson: true
-          args: --target aarch64-apple-darwin
+          SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: bash scripts/bundle-macos.sh --dmg --updater-tarball
+
+      # The updater verifies a minisign signature over the tarball (crates/murmur-app/src/updater.rs).
+      # MINISIGN_SECRET_KEY is the minisign secret key file, base64-encoded, the same value the
+      # Tauri CLI used to take as TAURI_SIGNING_PRIVATE_KEY.
+      - name: Sign the updater artifact
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_SECRET_KEY_PASSWORD: ${{ secrets.MINISIGN_SECRET_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
+            echo "MINISIGN_SECRET_KEY is unset: the updater artifact cannot be signed" >&2
+            exit 1
+          fi
+          brew list minisign >/dev/null 2>&1 || brew install minisign
+          printf '%s' "$MINISIGN_SECRET_KEY" | base64 --decode > "$RUNNER_TEMP/minisign.key"
+          chmod 600 "$RUNNER_TEMP/minisign.key"
+          TARBALL_PATH=$(ls target/bundle/*.app.tar.gz)
+          export TARBALL_PATH
+          if [ -n "${MINISIGN_SECRET_KEY_PASSWORD:-}" ]; then
+            # minisign reads the key's password from the terminal only, so it runs under expect.
+            expect <<'EXPECT'
+          set timeout 120
+          spawn minisign -S -s "$env(RUNNER_TEMP)/minisign.key" -m "$env(TARBALL_PATH)"
+          expect {
+            "Password:" { send "$env(MINISIGN_SECRET_KEY_PASSWORD)\r"; exp_continue }
+            eof
+          }
+          EXPECT
+          else
+            minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$TARBALL_PATH"
+          fi
+          test -f "$TARBALL_PATH.minisig"
+          rm -f "$RUNNER_TEMP/minisign.key"
+          # The published signature asset is base64 of the minisign file, one line.
+          base64 -i "$TARBALL_PATH.minisig" | tr -d '\n' > "$TARBALL_PATH.sig"
+
+      - name: Write latest.json
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/p' Cargo.toml \
+            | sed -n 's/^version *= *"\([^"]*\)".*/\1/p' | head -1)
+          TARBALL_PATH=$(ls target/bundle/*.app.tar.gz)
+          SIGNATURE=$(cat "$TARBALL_PATH.sig")
+          ASSET=$(basename "$TARBALL_PATH")
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${ASSET}"
+          jq -n --arg v "$VERSION" --arg pub "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg sig "$SIGNATURE" --arg url "$URL" \
+            '{version: $v, pub_date: $pub,
+              platforms: {"darwin-aarch64": {signature: $sig, url: $url}}}' \
+            > target/bundle/latest.json
+          cat target/bundle/latest.json
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" --draft --generate-notes \
+            --title "Murmur ${GITHUB_REF_NAME#v}" \
+            target/bundle/*.dmg \
+            target/bundle/*.app.tar.gz \
+            target/bundle/*.app.tar.gz.sig \
+            target/bundle/latest.json

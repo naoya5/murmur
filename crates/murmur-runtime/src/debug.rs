@@ -1,6 +1,7 @@
 //! Debug-build-only inputs for end-to-end tests, on the runtime side: the controller reads them
 //! and release builds get `None`. The signal triggers themselves belong to the shell, because
-//! they call the shell (see `src-tauri/src/debug.rs`).
+//! they call the shell, and the Rune shell does not install them yet: `scripts/e2e.sh` still
+//! drives the Tauri-era signals (G13, `plan/rune-migration.md`).
 //!
 //! Annotation inputs, read by the controller through the functions below (release builds get
 //! `None`): `MURMUR_DEBUG_SCREEN=png-dir:<dir>` plays a PNG sequence as the screen at 2 fps;

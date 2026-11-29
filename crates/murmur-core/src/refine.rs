@@ -10,7 +10,7 @@
 //!      here, so it is tested against the stage 0 calibration: every expected output passes and
 //!      every hand-written fake answer fails (`testdata/refine_calibration.json`).
 //! Where: `session.rs` calls `clean_gate` and `timeout_ms` (pure, no I/O). `Run` says which model
-//!        call comes next; the app's `src-tauri/src/refine_session.rs` makes the calls on a
+//!        call comes next; the runtime's `refine_session.rs` makes the calls on a
 //!        blocking thread through `crates/murmur-runtime/src/adapters/refiner.rs` (the `ports::TextRefiner`:
 //!        the murmur-llm sidecar, one process per model). Models: `catalog::refine_model`.
 //!        Tests at the end of this file.
@@ -21,7 +21,6 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use specta::Type;
 
 use crate::Language;
 use crate::Millis;
@@ -31,7 +30,7 @@ use crate::settings::DictionaryEntry;
 use crate::text;
 
 /// What a model does with the text. Also the history's `refine_kind` and the catalog's tasks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefineKind {
     /// Light cleanup of Japanese: fillers, self-corrections, punctuation, marked lists.
@@ -79,7 +78,7 @@ pub const TRANSLATE_FROM: Language = Language::Ja;
 pub const TRANSLATE_TO: Language = Language::En;
 
 /// How the refine step of a session ended. Stored in the history (`refine_status`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefineStatus {
     /// The model's output was delivered.
@@ -1066,8 +1065,8 @@ pub enum Next {
 }
 
 /// The steps of one refine session as plain data. It says which model call comes next and turns
-/// each answer into the next call or the report; it never calls a model itself (G1). The app
-/// (`src-tauri/src/refine_session.rs`) makes the calls and feeds the answers back.
+/// each answer into the next call or the report; it never calls a model itself (G1). The runtime
+/// (`murmur-runtime`'s `refine_session.rs`) makes the calls and feeds the answers back.
 ///
 /// Every step's budget comes from the rule text, so the steps fit the machine's timer
 /// (`timeout_ms`). A cleanup before a translation that fails for any reason but a cancel leaves

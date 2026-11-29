@@ -10,14 +10,13 @@ use murmur_core::refine::RefineKind;
 use murmur_core::session::Event;
 use murmur_core::settings::{SettingKey, Settings, SettingsError, same_accelerator};
 use serde::Serialize;
-use specta::Type;
 
 use crate::adapters::settings_file;
 use crate::app::App;
 use crate::host::RuntimeHost;
 use crate::task;
 
-#[derive(Debug, thiserror::Error, Serialize, Type)]
+#[derive(Debug, thiserror::Error, Serialize)]
 #[serde(tag = "kind", content = "message", rename_all = "snake_case")]
 pub enum ApplyError {
     #[error("{0}")]

@@ -86,7 +86,7 @@ impl std::fmt::Debug for CapturedAudio {
     }
 }
 
-#[derive(Debug, Clone, Serialize, specta::Type)]
+#[derive(Debug, Clone, Serialize)]
 pub struct InputDevice {
     pub name: String,
     pub is_default: bool,

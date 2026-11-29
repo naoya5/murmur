@@ -19,7 +19,7 @@ use crate::task;
 const MICROPHONE_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// State of one macOS privacy permission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Permission {
     Granted,
     Denied,
@@ -27,7 +27,7 @@ pub enum Permission {
 }
 
 /// Which pane of System Settings > Privacy & Security to open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrivacyPane {
     Microphone,
     Accessibility,

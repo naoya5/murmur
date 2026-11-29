@@ -8,7 +8,7 @@
 
 use super::*;
 
-/// The minisign public key file (comments included), base64-encoded as `tauri.conf.json` keeps it.
+/// The minisign public key file (comments included), base64-encoded as the release keeps it.
 const TEST_PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkgRTc2MjBGMTg0MkI0RTgxRgpSV1FmNkxSQ0dBOWk1M21sWWVjTzRJelQ1MVRHUHB2V3VjTlNDaDFDQk0wUVRhTG43M1k3R0ZPMw==";
 /// A minisign signature over `b"test"` by that key, base64-encoded as `latest.json` keeps it.
 const TEST_SIGNATURE: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG1pbmlzaWduIHNlY3JldCBrZXkKUlVRZjZMUkNHQTlpNTU5cjNnN1YxcU55SkRBcEdpcDhNZnFjYWRJZ1Q5Q3VoVjNFTWhIb04xbUdUa1VpZEYvejdTcmxRZ1hkeThvZmpiN2JOSkp5bERPb2NyQ284S0x6WndvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNTU2MTkzMzM1CWZpbGU6dGVzdAp5L3JVdzJ5OC9oT1VZalpVNzFlSHAvV28xS1o0MGZHeTJWSkVEbDM0WE1KTStUWDQ4U3MvMTd1M0l2SWZiVlIxRmtaWlNOQ2lzUWJ1UVkrYkh3aEVCZz09";
@@ -174,20 +174,9 @@ fn the_pinned_key_reads_as_a_minisign_public_key() {
         ENDPOINT.starts_with("https://github.com/naoya5/murmur/releases/"),
         "the endpoint is the release asset: {ENDPOINT}"
     );
-}
-
-/// Until Phase 4B removes `src-tauri/`, its updater config is where these two values live. This
-/// pins the copy to the source; the test goes away with the folder.
-#[test]
-fn the_pinned_endpoint_and_key_are_the_tauri_config_s() {
-    let config = include_str!("../../../../src-tauri/tauri.conf.json");
     assert!(
-        config.contains(PUBLIC_KEY),
-        "plugins.updater.pubkey and PUBLIC_KEY drifted apart"
-    );
-    assert!(
-        config.contains(ENDPOINT),
-        "plugins.updater.endpoints and ENDPOINT drifted apart"
+        ENDPOINT.ends_with("/latest.json"),
+        "the updater reads the manifest's file name: {ENDPOINT}"
     );
 }
 

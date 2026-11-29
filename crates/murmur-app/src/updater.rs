@@ -5,9 +5,8 @@
 //! Why: it replaces `tauri-plugin-updater`, which came with the Tauri shell. Updates are the only
 //! network call besides model download (G11), so they are checked only when
 //! `settings.auto_check_updates` is on, and nothing is installed until the signature over the
-//! downloaded artifact matches the pinned public key. Until Phase 4B removes `src-tauri/`,
-//! `plugins.updater` in `src-tauri/tauri.conf.json` is where that endpoint and key live; the two
-//! constants below mirror it and a test pins them.
+//! downloaded artifact matches the pinned public key. The two constants below are the only copies
+//! of the endpoint and the key in the repository, and a test pins their shape.
 //! Where: `check` and `install` are the two operations (`check_now` / `install_now` run them from a
 //! blocking thread), `schedule` runs the background check, `Status`/`State` are what
 //! `crate::main_window` shows in the banner and the About tab, and `crate::tray` has the menu item.
@@ -22,10 +21,11 @@ use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::Deserialize;
 
-/// The release endpoint: `plugins.updater.endpoints` in `src-tauri/tauri.conf.json`.
+/// The release endpoint: the `latest.json` asset of the newest published release, which the release
+/// runbook writes (`.agents/skills/murmur-release`).
 pub const ENDPOINT: &str = "https://github.com/naoya5/murmur/releases/latest/download/latest.json";
-/// The minisign public key, base64 as `plugins.updater.pubkey` keeps it: the minisign public key
-/// file (`untrusted comment` line included), base64-encoded. The same value as the Tauri config.
+/// The minisign public key: the minisign public key file (`untrusted comment` line included),
+/// base64-encoded. It pairs with the release signing key; never change it in place.
 pub const PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ3NUZDRTVCMzBFMjVBRTYKUldUbVd1SXdXODVmUnplb3JZakhSdER4VmJxNG9sYitKWmIyRzRFS0g1dEpGd0g2a1VsZ0RKWm0K";
 /// The `platforms` key of this build: Murmur ships for Apple silicon only.
 pub const TARGET: &str = "darwin-aarch64";
@@ -279,8 +279,7 @@ pub fn parse_manifest(json: &str, current: &str) -> Result<Option<Release>, Upda
 }
 
 /// Verifies `data` against `signature`, both as the release publishes them: the public key and the
-/// signature are base64 of the minisign files (comments included), as `tauri.conf.json` and
-/// `latest.json` keep them.
+/// signature are base64 of the minisign files (comments included), as `latest.json` keeps them.
 pub fn verify_signature(public_key: &str, signature: &str, data: &[u8]) -> Result<(), UpdateError> {
     let key = decode_text(public_key, "the public key")?;
     let public_key = PublicKey::decode(&key)
@@ -464,7 +463,8 @@ fn work_dir() -> Result<PathBuf, UpdateError> {
     Ok(dir)
 }
 
-/// Unpacks the artifact into `work`: a `.app` bundle tarred by `tauri build` or the release skill.
+/// Unpacks the artifact into `work`: a `.app` bundle tarred by `scripts/bundle-macos.sh
+/// --updater-tarball`.
 fn extract(archive: &Path, work: &Path) -> Result<(), UpdateError> {
     let mut command = std::process::Command::new("tar");
     command

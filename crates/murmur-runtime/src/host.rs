@@ -3,13 +3,14 @@
 //! What: `RuntimeHost` is the one port between the backend runtime and the app shell. It carries
 //! every effect the runtime cannot do by itself: showing state in the UI, driving windows, the
 //! tray, the login item, and running work on the shell's main thread.
-//! Why: the runtime must be identical under the Tauri shell (`src-tauri/`) and under the Rune
-//! shell (`crates/murmur-app`). Anything that names a toolkit type would leak that toolkit into
-//! the runtime, so the shell implements this trait instead and the runtime never sees `tauri`,
-//! `wry` or `tao` (`scripts/guardrails.sh` checks the dependency tree).
-//! Where: implement it in a shell (`src-tauri/src/host.rs` today, `crates/murmur-app/src/host.rs`
-//! from Phase 2 on); use it from `controller.rs`, `settings_apply.rs` and `history.rs`. A new
-//! notification or window operation is a new method here plus one call site in each shell.
+//! Why: the runtime must stay usable from any shell, and it was driven by the Tauri shell until
+//! Phase 4B and by the Rune shell (`crates/murmur-app`) since. Anything that names a toolkit type
+//! would leak that toolkit into the runtime, so the shell implements this trait instead and the
+//! runtime never sees `tauri`, `wry`, `tao` or `rune` (`scripts/guardrails.sh` checks the
+//! dependency tree).
+//! Where: implement it in a shell (`crates/murmur-app/src/host.rs`); use it from `controller.rs`,
+//! `settings_apply.rs` and `history.rs`. A new notification or window operation is a new method
+//! here plus one call site in the shell.
 
 use std::sync::Arc;
 
@@ -35,7 +36,7 @@ pub struct PillSnapshot {
 
 /// The annotation part of the pill: a camera mark, the pictures kept so far, a warning when the
 /// screen capture stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AnnotationPill {
     /// Candidate pictures kept so far while recording; the keyframe count once chosen.
     pub images: u32,
@@ -56,7 +57,7 @@ pub enum OverlayPhase {
 
 /// A point of an ink stroke, as a share of the overlay window's width and height (0 to 1). The
 /// overlay covers the recorded display exactly, so these are also shares of the display.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, specta::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct InkPoint {
     pub x: f32,
     pub y: f32,

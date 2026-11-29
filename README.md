@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="src-tauri/icons/app-icon.svg" width="112" height="112" alt="Murmur app icon">
+  <img src="crates/murmur-app/assets/app-icon.svg" width="112" height="112" alt="Murmur app icon">
 </p>
 
 <h1 align="center">Murmur</h1>
@@ -178,18 +178,18 @@ contain no transcript text, but read them before you attach them.
 
 ## Build from source
 
-You need Xcode 26 or later with the Metal Toolchain, Rust 1.90 or later, Node.js 24, pnpm 10 and
-CMake.
+Murmur is Rust and [Rune](https://github.com/anomalyco/rune) throughout: no Node, no WebView. You
+need Xcode 26 or later with the Metal Toolchain, Rust 1.90 or later and CMake.
 
 ```sh
 git clone --recurse-submodules https://github.com/naoya5/murmur.git
 cd murmur
 brew install cmake
 xcodebuild -downloadComponent MetalToolchain   # if `xcrun metal --version` fails
-pnpm install
-pnpm tauri dev                                 # run the app in development
-pnpm check                                     # lint, types, tests and guardrails
-CI=true pnpm tauri build                       # release .app and .dmg
+bash scripts/build-sidecar.sh                  # the language-model sidecar (Cleanup, Translation)
+bash scripts/check.sh                          # fmt, clippy, tests and guardrails
+cargo run -p murmur-app                        # run the app
+bash scripts/bundle-macos.sh --dmg             # a signed .app and .dmg
 ```
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers signing, end-to-end tests and the pull request flow.

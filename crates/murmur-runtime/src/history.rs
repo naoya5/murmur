@@ -149,7 +149,7 @@ pub fn save_failure(host: Host, store: Arc<Store>, record: Record, spool: PathBu
     });
 }
 
-#[derive(Debug, thiserror::Error, serde::Serialize, specta::Type)]
+#[derive(Debug, thiserror::Error, serde::Serialize)]
 #[serde(tag = "kind", content = "message", rename_all = "snake_case")]
 pub enum RetryError {
     #[error("not found")]

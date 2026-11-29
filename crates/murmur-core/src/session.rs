@@ -97,7 +97,6 @@
 //! Leaving the refine phase always delivers or emits `CancelRefine`; the randomized test checks it.
 
 use serde::{Deserialize, Serialize};
-use specta::Type;
 
 use crate::Millis;
 use crate::refine::{self, CleanGate, RefineKind, RefinePlan, RefineStatus};
@@ -125,13 +124,11 @@ pub const NOTICE_OK_MS: Millis = 800;
 pub const NOTICE_ERROR_MS: Millis = 2_800;
 
 /// One recording, from hotkey to delivery. Results that carry another id are stale.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Type,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SessionId(pub u64);
 
 /// A timer armed by `Effect::ArmTimer`. A fired timer whose id the state no longer holds is stale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TimerId(pub u64);
 
 /// Final text of a transcription. `Debug` never prints the content (guardrail G7).
@@ -145,7 +142,7 @@ impl std::fmt::Debug for TranscriptText {
 }
 
 /// Why the microphone could not record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureError {
     PermissionDenied,
@@ -155,7 +152,7 @@ pub enum CaptureError {
 }
 
 /// Why a transcription failed. The audio is kept and the history shows a retry button.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {
     /// The engine did not finish within the transcription timeout.
@@ -182,7 +179,7 @@ pub enum TranscribeOutcome {
 }
 
 /// Why the text was only copied and not pasted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CopyReason {
     AutoPasteOff,
@@ -197,7 +194,7 @@ pub enum CopyReason {
 }
 
 /// What the output adapter did with the text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DeliveryOutcome {
     Pasted,
@@ -209,7 +206,7 @@ pub enum DeliveryOutcome {
 }
 
 /// What a session records and delivers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionKind {
     /// Microphone only; the text is pasted.
@@ -219,7 +216,7 @@ pub enum SessionKind {
 }
 
 /// Why an annotation recording could not start. Decided by the controller before the event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnnotationsRefusal {
     ScreenRecordingDenied,
@@ -266,7 +263,7 @@ pub struct PlanCounts {
 }
 
 /// Short feedback the pill shows before it hides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Notice {
     Delivered {
@@ -541,7 +538,7 @@ pub enum Effect {
 }
 
 /// What the pill shows. Derived from the state; the controller emits it after every step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PillView {
     Hidden,

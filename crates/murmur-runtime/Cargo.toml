@@ -20,7 +20,6 @@ speech-sys = { path = "../speech-sys" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-specta.workspace = true
 
 # T2-5: audio capture, resampling, WAV debug device.
 cpal = "0.18"

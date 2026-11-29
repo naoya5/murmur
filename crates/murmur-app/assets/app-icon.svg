@@ -9,13 +9,13 @@
          is the expected way to avoid that. The rim light and the glow are part of the art, because the
          OS adds no Liquid Glass effects to a plain .icns.
   Where: regenerate in three steps.
-         1. `pnpm tauri icon src-tauri/icons/app-icon.svg -o <tmp>`, then copy only the files that
-            already exist in src-tauri/icons (the bundle does not use the android/ and ios/ output).
+         1. The app bundle only needs icon.icns, so there is no size ladder to generate: publish the
+            SVG here and rasterize the sizes you use with `rsvg-convert -w <n> -h <n> app-icon.svg`.
          2. At 16 x 16 px the five bars blur into one shape, so icon.icns takes its 16 px image
-            from app-icon-16.svg, drawn on the pixel grid: `iconutil -c iconset <tmp>/icon.icns`,
+            from app-icon-16.svg, drawn on the pixel grid: `iconutil -c iconset icon.icns -o <iconset>`,
             `rsvg-convert -w 16 -h 16 app-icon-16.svg -o <iconset>/icon_16x16.png`,
-            `iconutil -c icns <iconset> -o src-tauri/icons/icon.icns`.
-         3. The menu bar glyph (tray.png, tray@2x.png) is a separate one-color drawing of the same
+            `iconutil -c icns <iconset> -o icon.icns`.
+         3. The menu bar glyph (tray@2x.png) is a separate one-color drawing of the same
             five bars; it does not change with this file.
 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">

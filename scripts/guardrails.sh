@@ -16,7 +16,6 @@ REQUIRED_SOT_IDS=(
   recognition-plan
   app-version
   db-schema
-  ipc
   ui-strings
   design-tokens
   annotations
@@ -50,23 +49,23 @@ code_files() {
   all_files | grep -E '\.(rs|toml)$' | grep -v -E '^(crates/speech-sys/|docs/)' | grep -v '^Cargo\.lock$'
 }
 
-echo "== G1: murmur-core has no Tauri, HTTP or speech dependency"
+echo "== G1: murmur-core has no Tauri, Rune, HTTP or speech dependency"
 core_tree=$(cargo tree -p murmur-core -e normal --prefix none 2>&1) || {
   fail "cargo tree -p murmur-core failed: $core_tree"
   core_tree=""
 }
-bad=$(printf '%s\n' "$core_tree" | grep -E '^(tauri|wry|tao|speech-sys|reqwest|ureq|hyper)([ -]|$)' || true)
+bad=$(printf '%s\n' "$core_tree" | grep -E '^(tauri|wry|tao|rune|rune-kit|speech-sys|reqwest|ureq|hyper)([ -]|$)' || true)
 [ -z "$bad" ] || fail "murmur-core depends on forbidden crates:
 $bad"
 
-echo "== G1: murmur-runtime has no Tauri, wry or tao dependency"
-# The runtime is driven by the Tauri shell today and the Rune shell next; it must stay toolkit
-# free so both can use the same code.
+echo "== G1: murmur-runtime has no Tauri, wry, tao or Rune dependency"
+# The runtime is the whole backend below the shell; it must stay toolkit free so any shell can
+# drive it, and `rune` belongs to `crates/murmur-app` alone.
 runtime_tree=$(cargo tree -p murmur-runtime -e normal --prefix none 2>&1) || {
   fail "cargo tree -p murmur-runtime failed: $runtime_tree"
   runtime_tree=""
 }
-bad_runtime=$(printf '%s\n' "$runtime_tree" | grep -E '^(tauri|wry|tao)([ -]|$)' || true)
+bad_runtime=$(printf '%s\n' "$runtime_tree" | grep -E '^(tauri|wry|tao|rune|rune-kit)([ -]|$)' || true)
 [ -z "$bad_runtime" ] || fail "murmur-runtime depends on forbidden crates:
 $bad_runtime"
 
@@ -96,24 +95,10 @@ done || true)
 $hits"
 
 echo "== G10: required SOT ids are declared"
-sot_hits=$(all_files | grep -E '\.(rs|toml|ts|tsx|md|css)$' | grep -v -E '^(docs/|scripts/)' | xargs grep -n -E 'SOT: [a-z0-9-]+' 2>/dev/null || true)
+sot_hits=$(all_files | grep -E '\.(rs|toml|md)$' | grep -v -E '^(docs/|scripts/)' | xargs grep -n -E 'SOT: [a-z0-9-]+' 2>/dev/null || true)
 for id in "${REQUIRED_SOT_IDS[@]}"; do
   printf '%s\n' "$sot_hits" | grep -q -E "SOT: ${id}([^a-z0-9-]|\$)" || fail "missing SOT declaration: $id"
 done
-
-echo "== G4: src/ipc/bindings.ts matches the Rust types"
-bindings=src/ipc/bindings.ts
-before=$(mktemp)
-if [ -f "$bindings" ]; then cp "$bindings" "$before"; else : >"$before"; fi
-if cargo test -p murmur export_bindings >/dev/null 2>&1; then
-  if ! cmp -s "$before" "$bindings"; then
-    fail "$bindings was out of date and has been regenerated. Review and commit it."
-    git --no-pager diff --no-index --stat "$before" "$bindings" >&2 || true
-  fi
-else
-  fail "cargo test -p murmur export_bindings failed"
-fi
-rm -f "$before"
 
 if [ "$failures" -ne 0 ]; then
   echo "guardrails: $failures check(s) failed" >&2

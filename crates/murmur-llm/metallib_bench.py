@@ -15,7 +15,7 @@ import time
 from check import Client
 
 ROOT = Path(__file__).resolve().parent
-# Same model location as the app's real-sidecar test (src-tauri/src/adapters/refiner.rs).
+# Same model location as the app's real-sidecar test (crates/murmur-runtime/src/adapters/refiner.rs).
 MODELS = Path(os.environ.get("MURMUR_TEST_MODELS", Path.home() / ".murmur-dev-models")) / "llm"
 FILES = {
     "translate": "LFM2-350M-ENJP-MT-Q4_K_M.gguf",

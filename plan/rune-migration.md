@@ -90,7 +90,11 @@
 
 既存の Tauri アプリを壊さずに段階的に移行し、各フェーズでビルドとテストが通る状態を保つ。
 
-### Phase 0: 技術検証 PoC（Go / No-Go 判定）
+**現況: Phase 0 から Phase 4B まで完了。** Tauri / React / Node / Vite と Phase 0 の PoC クレートは
+撤去済みで、リポジトリは `murmur-core` / `murmur-runtime` / `murmur-app` / `speech-sys` /
+`murmur-llm` の純 Rust 構成になっている。残る作業は macOS 実機での手動検証だけ（§8）。
+
+### Phase 0: 技術検証 PoC（Go / No-Go 判定）（完了）
 
 目的: 全面移行前に、Murmur 固有の macOS 要件が Rune で満たせるか最小コストで確認する。
 
@@ -106,7 +110,7 @@
 Go / No-Go 基準:
 - 上記 1 から 4 に致命的なブロッカーがないこと（API 不足で `objc2` フックが少量必要になる程度なら Go）
 
-### Phase 1: バックエンドの Tauri 非依存化（`crates/murmur-runtime` 抽出）
+### Phase 1: バックエンドの Tauri 非依存化（`crates/murmur-runtime` 抽出）（完了）
 
 目的: Tauri に依存しないアプリランタイムを独立クレートへ切り出し、Tauri 版と Rune 版の両方から同じサービス層を使えるようにする。
 
@@ -126,7 +130,7 @@ Go / No-Go 基準:
 - `cargo test --workspace` および `pnpm check` がすべて通る
 - `crates/murmur-runtime` の依存ツリーに `tauri` / `wry` / `tao` が含まれない
 
-### Phase 2: Rune シェル + 録音ピル + トレイの実装
+### Phase 2: Rune シェル + 録音ピル + トレイの実装 （完了）
 
 目的: 新しいアプリクレート（例: `crates/murmur-app`）を作成し、Murmur のコア体験（ホットキー -> 録音ピル -> 音声認識 -> Cmd+V 貼付 -> 履歴保存）を Rune で完結させる。
 
@@ -144,7 +148,7 @@ Go / No-Go 基準:
 - Rune バイナリ単体でホットキー録音 -> 文字起こし -> 貼付 -> 履歴保存が一通り動作する
 - レイテンシ（G9）が Tauri 版と同等以上である
 
-### Phase 3: メインウィンドウ全画面の Rune 実装
+### Phase 3: メインウィンドウ全画面の Rune 実装 （完了）
 
 目的: `src/views/*` と `src/components/*` の全機能を Rune + `rune-kit` へ移植する。
 
@@ -167,7 +171,7 @@ Go / No-Go 基準:
 - 全画面がコントローラ・設定・SQLite と実動作で接続されている
 - ヘッドレス UI テストが CI で通る
 
-### Phase 4: アノテーションオーバーレイ・自動更新・配布・Tauri 撤去
+### Phase 4: アノテーションオーバーレイ・自動更新・配布・Tauri 撤去（完了: 4A / 4B）
 
 目的: 残りの実験機能と配布基盤を移行し、Tauri / Node / Vite 依存を完全に撤去する。
 
@@ -211,3 +215,72 @@ Go / No-Go 基準:
    - macOS 環境の場合は **Phase 0（`crates/murmur-rune-poc` の Go/No-Go 検証）** を最優先で実施する
 3. 変更ごとに `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `bash scripts/guardrails.sh` を実行し、G1 から G12 を維持する
 4. 未検証の項目（特に macOS 実機が必要な項目）は PR / コミットコメントに明記する（G13）
+
+## 8. 残作業: macOS 実機での手動検証（G13）
+
+コードの移行は完了しており、以下はすべて「実際の Mac（Apple silicon）でアプリを操作して確認する」
+項目。1 つでも失敗したら、その項目を直してから完了とする。
+
+### 8.1 ビルドとバンドル
+
+- [ ] `cargo test -p murmur-core` と `bash scripts/check.sh` がローカルの macOS で通る
+- [ ] `bash scripts/build-sidecar.sh` が `target/sidecar/` に `murmur-llm`, `default.metallib`,
+      `ggml-tensor.metallib` を用意する
+- [ ] `SIGN_IDENTITY="Murmur Self-Signed" bash scripts/bundle-macos.sh --dmg --updater-tarball` が
+      `target/bundle/Murmur.app`, `Murmur_<version>_aarch64.dmg`,
+      `Murmur_<version>_aarch64.app.tar.gz` を作る
+- [ ] 生成した `.app` を起動でき、`codesign --verify --deep --strict` が通る
+- [ ] DMG をマウントして Applications へドラッグし、初回起動の「このまま開く」が機能する
+
+### 8.2 通常のディクテーション
+
+- [ ] `Option + Space` で録音が始まり、ピルが表示される（フォーカスを奪わない・全 Space 表示・
+      カプセル外はクリック透過）
+- [ ] もう一度押すと文字起こしが走り、前面アプリのカーソル位置に `Cmd + V` で貼り付く
+- [ ] アクセシビリティ未許可・セキュア入力欄では貼り付かず、クリップボードにコピーされる
+- [ ] `Esc` で取り消し、3 秒以内の `Esc` で取り消しが戻る
+- [ ] 履歴・統計・日別集計に 1 行残り、スプールが消えている（G9: 重い処理は貼付の後）
+- [ ] 停止から貼付までのレイテンシが Tauri 版と同等以上（ヒストリの `latency_ms` で確認）
+
+### 8.3 Metal の共存（最重要リスク）
+
+- [ ] `speech.cpp` の推論中にピルの波形が 60/120 Hz で滑らかに動く（フレーム落ちなし）
+- [ ] 整形（Cleanup）と翻訳（Translation）を有効にした状態で、サイドカーの推論と描画が同時に走っても
+      タイムアウトやフレーム落ちが起きない
+- [ ] 終了時に Metal のアボートなくプロセスが終わる（モデル解放の順序）
+
+### 8.4 メインウィンドウ
+
+- [ ] サイドバーの 6 画面（Onboarding / Home / History / Dictionary / Models / Settings）が
+      すべて描画され、数値と一覧が実データと一致する
+- [ ] History のページング・検索・コピー・削除、整形/翻訳バッジと原文の展開が動く
+- [ ] Dictionary で日本語 IME の変換・確定ができ、登録した語が次の録音から反映される
+- [ ] Models でダウンロード・進捗・キャンセル・削除が動く
+- [ ] Settings の各項目が保存され、次の起動でも残る（実験的な機能のオン/オフを含む）
+
+### 8.5 メニューバー・権限・自動起動
+
+- [ ] トレイメニューの録音トグル、言語切替、最近の履歴のコピー、メイン画面を開く、終了が動く
+- [ ] マイク・アクセシビリティ・画面収録の権限が、使用直前にだけ求められる（G8）
+- [ ] ログイン時の自動起動（`SMAppService`）をオン/オフでき、実際にログインで起動する
+
+### 8.6 実験的な機能
+
+- [ ] 整形: つなぎ言葉を含む日本語が整えられ、150 文字超と短い文はスキップされる
+- [ ] 翻訳: `Option + Shift + E` で日本語を録音し、英語が貼り付く。失敗時は日本語がコピーされる
+- [ ] アノテーション: `Option + Shift + S` で声と画面を記録し、`Shift` ドラッグで描画、停止で
+      画像と印付きの文が貼り付く。バンドルフォルダが 0700/0600 で作られる
+- [ ] 各機能をオフにすると、ホットキー・プロセス・モデル・フォルダのどれも動かない
+
+### 8.7 自動更新
+
+- [ ] 旧バージョンの `.app` から Settings > About でチェックし、新バージョンが見つかる
+- [ ] インストール → 再起動 → About のバージョンが上がっている
+- [ ] 署名が一致しない `latest.json` ではインストールが拒否される
+
+### 8.8 既知の残課題
+
+- [ ] `scripts/e2e.sh` は Tauri 時代のデバッグ用フック（`SIGUSR1` / `SIGUSR2`、
+      `MURMUR_DEBUG_*`、`target/debug/murmur`）を前提にしており、Rune シェルにはまだ移植していない。
+      Rune シェル側に同じフックを実装するか、E2E スクリプトを Rune 版に書き換えるまで、E2E の
+      自動実行はできない（`crates/murmur-runtime/src/debug.rs` のヘッダにも記載）

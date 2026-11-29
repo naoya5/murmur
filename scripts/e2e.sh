@@ -34,7 +34,7 @@ cd "$ROOT" || exit 2
 
 MODELS="${MURMUR_TEST_MODELS:-$HOME/.murmur-dev-models}"
 BIN="$ROOT/target/debug/murmur"
-FIXTURES="${E2E_FIXTURES:-$ROOT/src-tauri/tests/fixtures}"
+FIXTURES="${E2E_FIXTURES:-$ROOT/tests/fixtures}"
 START_TIMEOUT=90     # seconds: app start (the model is preloaded in the background)
 RESULT_TIMEOUT=30    # seconds: stop -> "session saved"
 SILENCE_WAIT=8       # seconds to wait before declaring "nothing happened"

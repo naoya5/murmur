@@ -342,3 +342,19 @@ fn an_epoch_clock_is_reported_in_milliseconds() {
     assert!(now > 1_700_000_000_000.0, "{now}");
     assert!(now.is_finite());
 }
+
+#[test]
+fn the_pen_paints_the_ink_the_bundle_pictures_are_drawn_with() {
+    // The overlay draws what the user sees while drawing; `adapters::draw` draws the same ink into
+    // the bundle's pictures, after the panel is gone. One colour or the two read differently.
+    let (r, g, b) = murmur_runtime::adapters::draw::INK_STROKE_RGB;
+    assert_eq!(
+        LINE,
+        Color {
+            r: r as f32,
+            g: g as f32,
+            b: b as f32,
+            a: 1.0,
+        }
+    );
+}

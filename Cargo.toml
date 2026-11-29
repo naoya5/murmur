@@ -1,16 +1,15 @@
 # Murmur workspace.
 # SOT: app-version - `[workspace.package].version` is the single source of the app version.
-# Tauri reads it through src-tauri/Cargo.toml (`version.workspace = true`).
+# `crates/murmur-app` inherits it, and `scripts/bundle-macos.sh` writes it into the bundle's
+# Info.plist.
 
 [workspace]
 resolver = "3"
 members = [
     "crates/murmur-app",
     "crates/murmur-core",
-    "crates/murmur-rune-poc",
     "crates/murmur-runtime",
     "crates/speech-sys",
-    "src-tauri",
 ]
 
 [workspace.package]
@@ -25,10 +24,9 @@ rust-version = "1.90"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-specta = { version = "=2.0.0-rc.22", features = ["derive"] }
 unicode-segmentation = "1.13"
-# The Rune UI framework. `crates/murmur-rune-poc` (Phase 0) and `crates/murmur-app` (Phase 2 on)
-# use it; `crates/murmur-runtime` and `crates/murmur-core` must not (G1).
+# The Rune UI framework, for `crates/murmur-app` only. `crates/murmur-runtime` and
+# `crates/murmur-core` must not depend on it (G1).
 rune = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0", default-features = true }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0", default-features = false }
 global-hotkey = "0.8"

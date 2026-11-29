@@ -8,17 +8,17 @@ description: Cut and publish a new Murmur version from the PRs merged since the 
 Turn the work merged into `main` since the last tag into one versioned, signed release that the
 in-app updater can deliver. A release is a deliberate event: merging a PR never updates anyone.
 
-Read `AGENTS.md` first. The version root is `[workspace.package].version` in `Cargo.toml`;
-`package.json` mirrors it.
+Read `AGENTS.md` first. The version root is `[workspace.package].version` in `Cargo.toml`.
 
-Fast path: collect PRs -> choose the version -> write notes -> bump -> `pnpm check` and E2E ->
-commit, tag, push -> review the draft -> publish -> verify `latest.json`.
+Fast path: collect PRs -> choose the version -> write notes -> bump -> `bash scripts/check.sh` and
+E2E -> commit, tag, push -> review the draft -> publish -> verify `latest.json`.
 
 ## 0. Inputs
 
 - The target version from the request (for example `0.2.0`). If the request does not name one,
   propose one in step 2 and ask before tagging.
-- A clean `main` that is up to date, `gh` logged in, `pnpm`, and the dev models for E2E.
+- A clean `main` that is up to date, `gh` logged in, the Metal Toolchain, `cmake`, `minisign` and
+  the dev models for E2E.
 - The signing identity `Murmur Self-Signed` (see `scripts/make-signing-cert.sh`). Never change it:
   a new certificate resets every user's microphone and accessibility grants.
 
@@ -68,7 +68,7 @@ Group by user-visible outcome, not by commit type:
 - ... (#2)
 
 ## Verification
-- `pnpm check` passes.
+- `bash scripts/check.sh` passes.
 - E2E: 74/74 dictation checks (and the annotation group when it was touched).
 ```
 
@@ -82,30 +82,29 @@ Rules:
 
 ## 4. Bump and verify
 
-Set the version in both places:
-
-- `Cargo.toml`: the `[workspace.package].version` line (not the dependency `version` lines).
-- `package.json`: the top-level `"version"`.
+Set the version in `Cargo.toml`: the `[workspace.package].version` line (not the dependency
+`version` lines). Nothing else mirrors it; `scripts/bundle-macos.sh` reads it into the bundle's
+`Info.plist`.
 
 Then run the gates:
 
 ```sh
-pnpm check
+bash scripts/check.sh
 MURMUR_TEST_MODELS=~/.murmur-dev-models bash scripts/e2e.sh
 # when the release touches annotations:
 MURMUR_TEST_MODELS=~/.murmur-dev-models bash scripts/e2e.sh annotations
 ```
 
-- `pnpm check` is the gate. When GitHub Actions cannot run, it is the only gate.
+- `bash scripts/check.sh` is the gate. When GitHub Actions cannot run, it is the only gate.
 - `Cargo.lock` may change with the version; commit it.
-- Optional smoke test of the real bundle: `CI=true APPLE_SIGNING_IDENTITY="Murmur Self-Signed"
-  pnpm tauri build`, then quit the installed app and open
-  `target/release/bundle/macos/Murmur.app`.
+- Optional smoke test of the real bundle: `bash scripts/build-sidecar.sh` then
+  `SIGN_IDENTITY="Murmur Self-Signed" bash scripts/bundle-macos.sh --dmg --updater-tarball`, then
+  quit the installed app and open `target/bundle/Murmur.app`.
 
 ## 5. Commit and tag
 
 ```sh
-git add Cargo.toml Cargo.lock package.json
+git add Cargo.toml Cargo.lock
 git commit -m "chore(release): X.Y.Z" -m "intent(release): ..." -m "decision(release): ..."
 git tag -a "vX.Y.Z" -m "Murmur X.Y.Z"
 git push origin main --tags
@@ -136,29 +135,28 @@ Build locally and create the release by hand. The tag already exists.
 
 ```sh
 V=X.Y.Z
-CI=true APPLE_SIGNING_IDENTITY="Murmur Self-Signed" \
-  TAURI_SIGNING_PRIVATE_KEY="<path or key>" \
-  TAURI_SIGNING_PRIVATE_KEY_PASSWORD="..." \
-  pnpm tauri build
+export SIGN_IDENTITY="Murmur Self-Signed"
+bash scripts/build-sidecar.sh
+bash scripts/bundle-macos.sh --dmg --updater-tarball
 
-# The local bundle is unversioned; the release asset and latest.json use the versioned name.
-cp target/release/bundle/macos/Murmur.app.tar.gz \
-   "target/release/bundle/macos/Murmur_${V}_aarch64.app.tar.gz"
-cp target/release/bundle/macos/Murmur.app.tar.gz.sig \
-   "target/release/bundle/macos/Murmur_${V}_aarch64.app.tar.gz.sig"
+# Sign the updater tarball with the release key (minisign asks for its password).
+minisign -S -s ~/.murmur/minisign.key -m "target/bundle/Murmur_${V}_aarch64.app.tar.gz"
+# The published signature asset is base64 of the minisign file, on one line.
+base64 -i "target/bundle/Murmur_${V}_aarch64.app.tar.gz.minisig" | tr -d '\n' \
+  > "target/bundle/Murmur_${V}_aarch64.app.tar.gz.sig"
 
-SIG=$(tr -d '\n' < "target/release/bundle/macos/Murmur_${V}_aarch64.app.tar.gz.sig")
+SIG=$(cat "target/bundle/Murmur_${V}_aarch64.app.tar.gz.sig")
 jq -n --arg v "$V" --arg notes "$(cat /tmp/murmur-notes.md)" \
   --arg pub "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg sig "$SIG" \
   --arg url "https://github.com/naoya5/murmur/releases/download/v$V/Murmur_${V}_aarch64.app.tar.gz" \
-  '{version:$v, notes:$notes, pub_date:$pub, platforms:{"darwin-aarch64":{signature:$sig,url:$url},"darwin-aarch64-app":{signature:$sig,url:$url}}}' \
-  > target/release/bundle/latest.json
+  '{version:$v, notes:$notes, pub_date:$pub, platforms:{"darwin-aarch64":{signature:$sig,url:$url}}}' \
+  > target/bundle/latest.json
 
 gh release create "v$V" --draft --title "Murmur $V" --notes-file /tmp/murmur-notes.md \
-  "target/release/bundle/dmg/Murmur_${V}_aarch64.dmg" \
-  "target/release/bundle/macos/Murmur_${V}_aarch64.app.tar.gz" \
-  "target/release/bundle/macos/Murmur_${V}_aarch64.app.tar.gz.sig" \
-  target/release/bundle/latest.json
+  "target/bundle/Murmur_${V}_aarch64.dmg" \
+  "target/bundle/Murmur_${V}_aarch64.app.tar.gz" \
+  "target/bundle/Murmur_${V}_aarch64.app.tar.gz.sig" \
+  target/bundle/latest.json
 gh release edit "v$V" --draft=false
 ```
 
@@ -176,7 +174,7 @@ curl -sL https://github.com/naoya5/murmur/releases/latest/download/latest.json |
   the About tab.
 - If the app does not see it: the release is still a draft or a prerelease, `latest.json` is
   missing, the version is not greater than the installed one, or the signature does not match the
-  public key in `src-tauri/tauri.conf.json`.
+  public key constant in `crates/murmur-app/src/updater.rs`.
 
 ## 8. If it goes wrong
 
@@ -189,7 +187,7 @@ curl -sL https://github.com/naoya5/murmur/releases/latest/download/latest.json |
 ## Never
 
 - Commit local-only docs (the private section of `.gitignore`).
-- Commit keys, `.p12` files, or `TAURI_SIGNING_PRIVATE_KEY`.
+- Commit keys, `.p12` files, or `MINISIGN_SECRET_KEY`.
 - Change the signing identity or the updater public key.
-- Bump the version without running `pnpm check` and the E2E.
+- Bump the version without running `bash scripts/check.sh` and the E2E.
 - Publish a release whose DMG you have not opened once.

@@ -128,7 +128,7 @@ struct Sidecar {
 
 /// What the settings show about the sidecars: the last failure to start a step's sidecar or load
 /// its model, until a start succeeds. A missing model is not listed (the Models screen shows it).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct RefinerStatus {
     pub translate_error: Option<String>,
     pub clean_error: Option<String>,
@@ -1780,10 +1780,9 @@ done
         let binary = std::env::var("MURMUR_LLM_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-                    "binaries/murmur-llm-{}-apple-darwin",
-                    std::env::consts::ARCH
-                ))
+                // scripts/build-sidecar.sh stages the sidecar, and the Metal libraries beside it,
+                // in target/sidecar/.
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sidecar/murmur-llm")
             });
         assert!(binary.is_file(), "sidecar missing: {}", binary.display());
         let models = std::env::var("MURMUR_TEST_MODELS")

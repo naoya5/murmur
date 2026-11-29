@@ -2,7 +2,7 @@
 //!
 //! `rune::Tray`'s menu is flat (it has actions, checkmarks and separators, no submenus), so the
 //! recent transcriptions that the Tauri menu nests under "Recent" here follow a disabled header
-//! line instead. Everything else matches `src-tauri/src/tray.rs`: the recording toggle, the
+//! line instead. Everything else matches the Tauri shell's tray: the recording toggle, the
 //! language checkmarks, the last result, the cleanups' and translations' originals, and Quit.
 //!
 //! Previews are transcript text: they are shown in the menu and never logged (G7). The cleanup

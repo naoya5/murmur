@@ -29,16 +29,14 @@ const DISK_RESERVE: u64 = 500 * 1024 * 1024;
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
-#[derive(Debug, Clone, Serialize, specta::Type)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DownloadProgress {
-    #[specta(type = f64)]
     pub received: u64,
-    #[specta(type = f64)]
     pub total: u64,
     pub bytes_per_sec: f64,
 }
 
-#[derive(Debug, Clone, Serialize, specta::Type)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ModelStatus {
     pub id: String,
     pub installed: bool,

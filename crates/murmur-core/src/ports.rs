@@ -5,18 +5,17 @@
 //!      key later). The app depends on these traits, never on an SDK (guardrail G2).
 //! Where: `crates/murmur-runtime/src/adapters/engine.rs` implements `SpeechEngine` and `VoiceDetector` with
 //!        speech.cpp. To add an engine: implement the traits in a new adapter, add its models to
-//!        `catalog.rs`, add one arm to the engine factory. `src-tauri/src/inference.rs` drives
-//!        the streaming detection (S1) while recording; the dictionary is read once when the
+//!        `catalog.rs`, add one arm to the engine factory. `crates/murmur-runtime/src/inference.rs`
+//!        drives the streaming detection (S1) while recording; the dictionary is read once when the
 //!        stream starts, so every chunk of one recording uses the same vocabulary (so a
 //!        dictionary edit applies from the next recording).
 //!        `crates/murmur-runtime/src/adapters/refiner.rs` implements `TextRefiner` with the murmur-llm
-//!        sidecar; `src-tauri/src/refine_session.rs` makes the calls that `refine::Run` asks for.
+//!        sidecar; `crates/murmur-runtime/src/refine_session.rs` makes the calls that `refine::Run` asks for.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
-use specta::Type;
 use thiserror::Error;
 
 use crate::catalog::ModelEntry;
@@ -41,7 +40,7 @@ impl CancelToken {
 }
 
 /// What an engine can do with the loaded model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct EngineCapabilities {
     pub custom_vocabulary: bool,
     pub prompt_vocabulary: bool,

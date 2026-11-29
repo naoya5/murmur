@@ -1,12 +1,11 @@
-//! SOT: rune-design-tokens
+//! SOT: design-tokens
 //!
 //! What: Murmur's design tokens as Rust constants: the warm ink ladder, the ember accent and its
 //! steps, the glass fills, the radii, the spacing rhythm and the type scale, plus the semantic
 //! pairs the shared widgets paint with (badge tones, dots, chart bars).
-//! Why: the Rune shell draws the same product as the React UI, and a second hand-typed copy of the
-//! palette would drift. `src/styles.css` (`SOT: design-tokens`) stays the source of truth until
-//! Phase 4 removes the frontend; this module mirrors its `:root` block value for value, and the
-//! recording pill already paints from the same numbers in `crate::pill`.
+//! Why: the main window, the pill and the overlay draw one product, and a second hand-typed copy
+//! of the palette would drift. This module is the source of truth: it was ported value for value
+//! from the React UI's `src/styles.css` `:root` block, which Phase 4B removed.
 //! Where: `crate::ui::*` and `crate::views::*` read it. The main window is pinned to the dark
 //! appearance, as the pill is, so there is one palette and `Cx::system_dark` is not consulted for
 //! it; `ui::kit` builds the `rune-kit` palette for the controls that take one.
@@ -83,7 +82,8 @@ pub mod geometry {
     pub const CONTROL_H: f32 = 28.0;
 }
 
-/// Murmur's dark palette: the values of `src/styles.css`'s `:root`, plus the two the controls need.
+/// Murmur's dark palette: the ported values of the old stylesheet's `:root`, plus the two the
+/// controls need.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     /// `--ink`: warm white at 96%.

@@ -3,12 +3,13 @@
 //! What: the Rune shell for Murmur: one process that owns the recording pill overlay, the main
 //! window, the menu bar tray and the login item, and drives `murmur-runtime` through
 //! `murmur_runtime::host::RuntimeHost`.
-//! Why: it replaces `src-tauri/` (three WebViews, the IPC boundary and `src/ipc/bindings.ts`) with
-//! native Metal drawing, so the pill can spring between widths and nothing is serialized twice.
-//! The runtime is untouched by the swap: it already speaks only to the ports in `host.rs`.
+//! Why: it replaces `src-tauri/` (three WebViews, the IPC boundary and `src/ipc/bindings.ts`,
+//! all removed in Phase 4B) with native Metal drawing, so the pill can spring between widths and
+//! nothing is serialized twice. The runtime was untouched by the swap: it already speaks only to
+//! the ports in `host.rs`.
 //! Where: `run` is the entry point (`src/main.rs` calls it); `pill.rs`, `tray.rs`, `host.rs`,
-//! `main_window.rs`, `autostart.rs` and `single_instance.rs` hold the parts. The Tauri shell stays
-//! in `src-tauri/` until Phase 5, and both use the same `murmur-runtime`.
+//! `main_window.rs`, `autostart.rs` and `single_instance.rs` hold the parts. It is the only shell
+//! there is.
 //!
 //! Start-up order is the Tauri shell's, which the runtime depends on: single-instance lock ->
 //! `Paths::resolve` -> logging -> settings -> the history store and spool recovery -> the

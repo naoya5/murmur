@@ -6,10 +6,10 @@
 //!      new field does not compile until it has a `SettingKey`; the app's `apply(key)` matches
 //!      `SettingKey` exhaustively, so the new key does not compile until it is applied (G3).
 //! Where: the file adapter is `crates/murmur-runtime/src/adapters/settings_file.rs`; side effects are applied
-//!        in `crates/murmur-runtime/src/settings_apply.rs`; the UI edits them in `src/views/Settings.tsx`.
+//!        in `crates/murmur-runtime/src/settings_apply.rs`; the UI edits them in
+//!        `crates/murmur-app/src/views/settings.rs`.
 
 use serde::{Deserialize, Serialize};
-use specta::Type;
 use thiserror::Error;
 
 use crate::{Language, Millis};
@@ -19,7 +19,7 @@ use crate::{Language, Millis};
 /// `#[serde(default)]`.
 pub const SCHEMA_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordMode {
     /// Press to start, press again to stop.
@@ -28,7 +28,7 @@ pub enum RecordMode {
     PushToTalk,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiLanguage {
     System,
@@ -37,7 +37,7 @@ pub enum UiLanguage {
 }
 
 /// Which language a dictionary entry applies to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DictionaryScope {
     Ja,
@@ -57,7 +57,7 @@ impl DictionaryScope {
 }
 
 /// A custom vocabulary entry: how to write a term, and how it sounds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DictionaryEntry {
     /// Stable id (UUID string) so the UI can edit entries in place.
     pub id: String,
@@ -69,7 +69,7 @@ pub struct DictionaryEntry {
     pub scope: DictionaryScope,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HistoryRetention {
     Forever,
@@ -77,7 +77,7 @@ pub enum HistoryRetention {
 }
 
 /// Model chosen for each language (catalog ids).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelChoice {
     pub ja: String,
     pub en: String,
@@ -93,7 +93,7 @@ impl ModelChoice {
 }
 
 /// All user settings. Stored in `settings.json`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub schema_version: u32,
@@ -187,7 +187,7 @@ impl Default for Settings {
 }
 
 /// One key per settings field. `apply` in the app matches this exhaustively (no `_`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingKey {
     Hotkey,

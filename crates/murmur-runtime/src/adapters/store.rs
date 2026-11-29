@@ -5,7 +5,7 @@
 //!      table that history deletion never touches. Migrations are an append-only array keyed by
 //!      `PRAGMA user_version`; a shipped migration never changes (a test pins migration 1).
 //! Where: the file lives at `<app data dir>/murmur.db`; the controller calls `Store` after the paste (G9);
-//!        IPC exposes history through `src-tauri/src/ipc.rs`.
+//!        `crates/murmur-app`'s History view reads it through the shell's snapshot.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -84,7 +84,7 @@ macro_rules! annotation_columns {
 }
 
 /// How an annotation bundle ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnnotationStatus {
     /// Pictures and summary were delivered.
@@ -115,25 +115,20 @@ impl AnnotationStatus {
 }
 
 /// One annotation bundle. Counts and times only (G7): the words live in the folder.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AnnotationRow {
     pub id: String,
-    #[specta(type = f64)]
     pub created_at_ms: i64,
     pub status: AnnotationStatus,
     /// Folder name under the annotations root (`YYYYMMDD-HHMMSS-xxxx`).
     pub folder: String,
-    #[specta(type = f64)]
     pub duration_ms: u64,
     pub keyframes: u32,
     pub marks: u32,
     pub language: Option<Language>,
     pub model_id: Option<String>,
-    #[specta(type = Option<f64>)]
     pub latency_ms: Option<u64>,
-    #[specta(type = Option<f64>)]
     pub asr_ms: Option<u64>,
-    #[specta(type = Option<f64>)]
     pub compose_ms: Option<u64>,
     pub error: Option<String>,
 }
@@ -146,7 +141,7 @@ macro_rules! columns {
     };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscriptStatus {
     Ok,
@@ -173,23 +168,19 @@ impl TranscriptStatus {
     }
 }
 
-#[derive(Clone, PartialEq, Serialize, specta::Type)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct TranscriptRow {
     pub id: String,
-    #[specta(type = f64)]
     pub created_at_ms: i64,
     pub status: TranscriptStatus,
     pub text: Option<String>,
     pub raw_text: Option<String>,
     pub language: Option<Language>,
-    #[specta(type = f64)]
     pub duration_ms: u64,
     pub latin_words: u32,
     pub cjk_chars: u32,
     pub model_id: Option<String>,
-    #[specta(type = Option<f64>)]
     pub latency_ms: Option<u64>,
-    #[specta(type = Option<f64>)]
     pub asr_ms: Option<u64>,
     pub audio_path: Option<String>,
     pub error: Option<String>,
@@ -201,7 +192,6 @@ pub struct TranscriptRow {
     /// Every model that ran, joined with "+" (`catalog::refine_model_ids`).
     pub refine_model_id: Option<String>,
     /// Time from the refine request to the delivery: the model step's share of `latency_ms`.
-    #[specta(type = Option<f64>)]
     pub refine_ms: Option<u64>,
 }
 
