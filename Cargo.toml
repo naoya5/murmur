@@ -4,7 +4,7 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/murmur-core", "crates/speech-sys", "src-tauri"]
+members = ["crates/murmur-core", "crates/murmur-rune-poc", "crates/speech-sys", "src-tauri"]
 
 [workspace.package]
 version = "0.1.4"
@@ -20,6 +20,27 @@ serde_json = "1"
 thiserror = "2"
 specta = { version = "=2.0.0-rc.22", features = ["derive"] }
 unicode-segmentation = "1.13"
+# Phase 0 only: the Rune PoC crate (`crates/murmur-rune-poc`). Nothing else in the app uses it.
+rune = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0", default-features = true }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0", default-features = false }
+global-hotkey = "0.8"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false }
+objc2-foundation = { version = "0.3", default-features = false }
+
+# Rune is a git dependency and Cargo does not inherit a dependency's `[patch.crates-io]`, so every
+# crate Rune's root `Cargo.toml` patches is patched here at the same URL and `rev`
+# (https://github.com/anomalyco/rune, `crates/rune/README.md`, "Depending on Rune").
+# Rune pins the patch list; keep the two in step when the rev moves.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "a781228377ff30e0335d26a5ed57d6c16e78d3c0" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
