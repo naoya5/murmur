@@ -35,6 +35,9 @@ sys-locale = "0.3"
 # The menu bar icon is the existing template PNG, decoded to straight RGBA at start.
 png = "0.17"
 
+# History times and dates in the local zone, as the store already keeps its days.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
 # The single-instance lock (an flock'd file) and, on macOS, the main-queue hop (G5: bounded).
 libc = "0.2"
 

@@ -3359,6 +3359,7 @@ dependencies = [
 name = "murmur-app"
 version = "0.1.4"
 dependencies = [
+ "chrono",
  "dispatch2",
  "libc",
  "murmur-core",

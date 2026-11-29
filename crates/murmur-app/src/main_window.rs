@@ -1,166 +1,859 @@
-//! The main window: a status page for Phase 2.
+//! The main window: the sidebar, the content pane and the six screens behind it.
 //!
-//! Phase 3 replaces this view with Murmur's real screens (history, dictionary, settings, models).
-//! Until then the window says what the shell is running and what the pill is doing, which is what
-//! makes `RuntimeHost::show_main` and the tray's "Open Murmur" checkable by hand: every line is
-//! read from `App` or from the runtime's own pill state, so nothing here is invented.
+//! Phase 2's placeholder is gone. This is Murmur's real window, a port of `src/App.tsx` and
+//! `src/views/*` onto Rune with no IPC in between: a screen reads `Main`'s cached snapshot and its
+//! handlers call `murmur-runtime` directly. Nothing is serialized twice, and the numbers a screen
+//! prints came from the same `App` the controller drives.
 //!
-//! The window is a plain `AppSpec` window (a title, a size, no chrome of its own) in the pill's
-//! ember palette. `srgb_blend` is on, so the colours read as the CSS tokens write them.
+//! The state [`Main`] holds is a *copy* of what the runtime owns: the settings (replaced whenever
+//! `RuntimeHost::settings_changed` fires) and one [`Snapshot`] of the dashboard, the history page,
+//! the model list, the permissions and the refiner's status. [`Main::refresh`] re-reads it on the
+//! runtime's blocking pool and pushes the result back through the window handle, so the UI thread
+//! never waits on SQLite. When the window is built, and in a headless test, [`Main::reload`] reads
+//! it inline: there is no event loop yet to push into.
+//!
+//! A first run (`settings.onboarding_completed == false`) shows [`onboarding::view`] instead of the
+//! shell, and finishing it asks the runtime to save `onboarding_completed = true`.
+//!
+//! The window is a plain `AppSpec` window in the pill's ember palette. Murmur pins it to the dark
+//! appearance, so there is one set of tokens and `Cx::system_dark` is not consulted.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
-use murmur_core::Language;
-use murmur_core::session::PillView;
-use murmur_core::settings::UiLanguage;
+use murmur_core::settings::Settings;
 use murmur_runtime::app::App;
-use rune::{Cx, El, TextStyle, col, text};
+use murmur_runtime::host::{Host, RuntimeHost};
+use murmur_runtime::platform::macos::{self, PrivacyPane};
+use murmur_runtime::settings_apply::{self, ApplyError};
+use murmur_runtime::task;
+use rune::{AppHandle, Cx, El, col, el, row, text};
 use rune_kit::Kit;
 
-use crate::pill;
+use crate::i18n::Strings;
+use crate::theme::{Tokens, geometry, radius, space, text as type_};
+use crate::ui::{self, Confirm, Toast};
+use crate::views::{self, Snapshot, dictionary, history, home, models, onboarding, settings};
 
-/// The window's size in points.
-pub const SIZE: (f32, f32) = (620.0, 420.0);
+/// The window's size in points: room for the sidebar and a content panel.
+pub const SIZE: (f32, f32) = (980.0, 660.0);
 
-/// The main window's state: the services it reads, and nothing else.
-///
-/// `AppSpec::init` is a plain `fn`, which cannot carry the services, so the spec starts the window
-/// unstarted and the shell overrides it with `App::init`. A window built the plain way says so
-/// instead of drawing something wrong.
+/// How long a toast stays before it takes itself away, as the React provider's 1.8 s.
+const TOAST_LIFE: Duration = Duration::from_millis(1_800);
+
+/// The screens the sidebar switches between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Home,
+    History,
+    Dictionary,
+    Models,
+    Settings,
+}
+
+impl Tab {
+    /// The key its sidebar row is found by.
+    pub fn key(self) -> &'static str {
+        match self {
+            Tab::Home => "nav-home",
+            Tab::History => "nav-history",
+            Tab::Dictionary => "nav-dictionary",
+            Tab::Models => "nav-models",
+            Tab::Settings => "nav-settings",
+        }
+    }
+
+    /// All five, in sidebar order.
+    pub const ALL: [Tab; 5] = [
+        Tab::Home,
+        Tab::History,
+        Tab::Dictionary,
+        Tab::Models,
+        Tab::Settings,
+    ];
+}
+
+/// A confirmation the window is waiting for, and what to do when it is confirmed.
+#[derive(Clone, Debug)]
+pub struct ConfirmRequest {
+    pub overlay: Confirm,
+    pub action: ConfirmAction,
+}
+
+/// What a confirmed sheet does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmAction {
+    /// Delete one history row.
+    DeleteHistory(String),
+    /// Delete the whole history.
+    ClearHistory,
+    /// Delete one dictionary entry.
+    DeleteDictionary(String),
+    /// Delete one model from this Mac.
+    DeleteModel(String),
+    /// Zero the dictation totals.
+    ResetStats,
+    /// Finish the first-run guide, or show it again.
+    SetOnboarding(bool),
+}
+
+/// The main window's state.
 pub struct Main {
+    /// The services it reads. `None` only for the placeholder `AppSpec::init` target.
     services: Option<Arc<App>>,
+    /// The shell's host, weakly: it owns this window's handle, so a strong link would be a cycle.
+    host: Option<Weak<dyn RuntimeHost>>,
+    /// This window's own handle, for a job that finishes after the frame that started it.
+    handle: Option<AppHandle<Main>>,
+    tab: Tab,
+    /// The settings last published by the runtime.
+    settings: Settings,
+    /// The strings for `settings.ui_language`, resolved once per settings change.
+    strings: &'static Strings,
+    snapshot: Option<Snapshot>,
+    /// The history screen's own state: its search field, its page and its expanded rows.
+    pub history: history::State,
+    /// The dictionary screen's draft entry.
+    pub dictionary: dictionary::State,
+    /// The models screen's per-model download errors.
+    pub models: models::State,
+    /// The settings screen's tab, field errors and open dropdown.
+    pub settings_ui: settings::State,
+    /// The onboarding flow's step and its test field.
+    pub onboarding: onboarding::State,
+    /// The toast stack, newest last.
+    toasts: Vec<Toast>,
+    /// The sheet that is up, if any.
+    confirm: Option<ConfirmRequest>,
+    /// The id of the next toast.
+    next_toast: u64,
 }
 
 impl Main {
+    /// A window over a running runtime: reads its state now and reloads when the host says so.
     pub fn new(services: Arc<App>) -> Main {
-        Main {
-            services: Some(services),
-        }
+        let mut main = Main::defaults(Some(services), None, None);
+        main.reload();
+        main
     }
 
-    /// The placeholder `AppSpec::init` target.
+    /// A window attached to the event loop: a job it starts comes back through the handle
+    /// `attach_handle` binds, and its settings refusal is applied by the same `RuneHost` the
+    /// controller uses.
+    pub fn attached(services: Arc<App>, host: Weak<dyn RuntimeHost>) -> Main {
+        let mut main = Main::defaults(Some(services), Some(host), None);
+        main.reload();
+        main
+    }
+
+    /// Binds this window's handle, once the event loop has built it. Until then a job a handler
+    /// starts runs inline, which is what a headless test does.
+    pub fn attach_handle(&mut self, handle: AppHandle<Main>) {
+        self.handle = Some(handle);
+    }
+
+    /// The placeholder `AppSpec::init` target: no runtime, so the view says so.
     pub fn unstarted() -> Main {
-        Main { services: None }
+        Main::defaults(None, None, None)
     }
 
-    /// The pill's state as the runtime last published it, and the recording language.
-    fn pill_line(&self) -> String {
-        let Some(services) = &self.services else {
-            return String::new();
+    fn defaults(
+        services: Option<Arc<App>>,
+        host: Option<Weak<dyn RuntimeHost>>,
+        handle: Option<AppHandle<Main>>,
+    ) -> Main {
+        let settings = match &services {
+            Some(services) => (*services.settings()).clone(),
+            None => Settings::default(),
         };
-        let state = services.pill_state();
-        let t = pill::Strings::of(matches!(services.settings().ui_language, UiLanguage::Ja));
-        let view = match &state.view {
-            PillView::Hidden => "idle".to_owned(),
-            PillView::Recording { elapsed_ms, .. } => {
-                format!("{} {}", t.recording, pill::format_clock(*elapsed_ms))
-            }
-            PillView::CancelPending { remaining_ms, .. } => {
-                format!(
-                    "{} ({} s)",
-                    t.esc_to_undo,
-                    pill::seconds_left(*remaining_ms)
-                )
-            }
-            PillView::Transcribing | PillView::Delivering => t.transcribing.to_owned(),
-            PillView::Refining { task } => t.refining(*task).to_owned(),
-            PillView::Notice { .. } => t.transcribing.to_owned(),
-        };
-        let language = match state.language {
-            Language::Ja => "日本語",
-            Language::En => "English",
-        };
-        format!("{view} · {language}")
-    }
-
-    /// The settings the window shows, one line each.
-    fn settings_lines(&self) -> Vec<String> {
-        let Some(services) = &self.services else {
-            return Vec::new();
-        };
-        let settings = services.settings();
-        let mut lines = vec![
-            format!("Hotkey: {}", settings.hotkey),
-            format!(
-                "Cleanup: {}",
-                if settings.refine_enabled { "on" } else { "off" }
-            ),
-            format!(
-                "Translation: {}",
-                if settings.translate_enabled {
-                    "on"
-                } else {
-                    "off"
-                }
-            ),
-            format!("Data: {}", services.paths().data.display()),
-        ];
-        if settings.annotations_enabled {
-            lines.push("Annotations: on (the drawing layer arrives in Phase 4)".to_owned());
+        Main {
+            services,
+            host,
+            handle,
+            tab: Tab::Home,
+            strings: crate::i18n::for_ui_language(settings.ui_language),
+            settings,
+            snapshot: None,
+            history: history::State::default(),
+            dictionary: dictionary::State::default(),
+            models: models::State::default(),
+            settings_ui: settings::State::default(),
+            onboarding: onboarding::State::default(),
+            toasts: Vec::new(),
+            confirm: None,
+            next_toast: 0,
         }
-        lines
+    }
+
+    /// The strings for the current UI language.
+    pub fn t(&self) -> &'static Strings {
+        self.strings
+    }
+
+    /// The tokens. Murmur's windows are pinned to the dark appearance.
+    pub fn tokens(&self) -> Tokens {
+        Tokens::dark()
+    }
+
+    /// The settings the runtime last published.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// What the last read found.
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        self.snapshot.as_ref()
+    }
+
+    /// The screen that is showing.
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// The sheet that is up.
+    pub fn confirm(&self) -> Option<&ConfirmRequest> {
+        self.confirm.as_ref()
+    }
+
+    /// The toasts on screen.
+    pub fn toasts(&self) -> &[Toast] {
+        &self.toasts
+    }
+
+    /// Whether the window has a runtime behind it.
+    pub fn is_attached(&self) -> bool {
+        self.services.is_some()
+    }
+
+    /// The shell's host, if it is still alive.
+    pub fn host(&self) -> Option<Host> {
+        self.host.as_ref().and_then(Weak::upgrade)
+    }
+
+    /// This window's handle, for a job that finishes later.
+    pub fn handle(&self) -> Option<AppHandle<Main>> {
+        self.handle.clone()
+    }
+
+    /// The kit `rune-kit`'s text fields paint with, in Murmur's colours.
+    pub fn kit(&self) -> Kit {
+        ui::kit(self.tokens())
+    }
+
+    /// The data folder, as the Privacy tab shows it.
+    pub fn data_dir(&self) -> Option<std::path::PathBuf> {
+        self.services
+            .as_ref()
+            .map(|services| services.paths().data.clone())
+    }
+
+    /// Starts or stops a recording, as the tray's row and the onboarding's last step do.
+    pub fn toggle_recording(&mut self) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let Some(controller) = services.controller() else {
+            return;
+        };
+        controller.event(murmur_core::session::Event::HotkeyDown {
+            mode: services.settings().record_mode,
+            refine: None,
+        });
+    }
+
+    /// Switches the sidebar to `tab`, and re-reads the screen's data.
+    pub fn set_tab(&mut self, tab: Tab) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        // A screen that reads the runtime shows what it reads now, not what it read at launch.
+        self.refresh();
+    }
+
+    /// Adds a toast, and takes it away again after a moment.
+    pub fn toast(&mut self, message: impl Into<String>) {
+        self.next_toast = self.next_toast.wrapping_add(1);
+        let toast = Toast {
+            id: self.next_toast,
+            text: message.into(),
+        };
+        self.toasts.push(toast.clone());
+        // Three at most, as the React provider kept.
+        while self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
+        let Some(handle) = self.handle() else {
+            // A headless window has no clock, so the toast stays for the test to read.
+            return;
+        };
+        let id = toast.id;
+        let removal = handle.clone();
+        task::spawn(async move {
+            tokio::time::sleep(TOAST_LIFE).await;
+            removal.update(move |main: &mut Main, _tx| {
+                main.toasts.retain(|toast| toast.id != id);
+            });
+        });
+    }
+
+    /// Asks the sheet to confirm something.
+    pub fn ask(&mut self, overlay: Confirm, action: ConfirmAction) {
+        self.confirm = Some(ConfirmRequest { overlay, action });
+    }
+
+    /// Drops the sheet.
+    pub fn dismiss(&mut self) {
+        self.confirm = None;
+    }
+
+    /// Reads every screen's data now, on the calling thread.
+    pub fn reload(&mut self) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let page = self.history.page_request();
+        let snapshot = views::load(&services, &page);
+        self.apply(snapshot);
+    }
+
+    /// Re-reads everything on the runtime's blocking pool and pushes the result back through the
+    /// window handle. The UI thread only copies the page request it already holds.
+    pub fn refresh(&mut self) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let Some(handle) = self.handle() else {
+            self.reload();
+            return;
+        };
+        let page = self.history.page_request();
+        let _job = task::spawn_blocking(move || {
+            let snapshot = views::load(&services, &page);
+            handle.update(move |main: &mut Main, _tx| main.apply(snapshot));
+        });
+    }
+
+    /// Takes a snapshot the runtime just produced.
+    pub fn apply(&mut self, snapshot: Snapshot) {
+        // A page the total no longer covers (rows deleted, a search that matches less) slides back
+        // to the last page that exists, and the next read asks for it.
+        if let Some(page) = &snapshot.history {
+            let clamped = views::clamp_offset(self.history.offset, page.total);
+            if clamped != self.history.offset {
+                self.history.offset = clamped;
+                self.snapshot = Some(snapshot);
+                self.refresh();
+                return;
+            }
+        }
+        self.snapshot = Some(snapshot);
+    }
+
+    /// Takes new settings the runtime published (`RuntimeHost::settings_changed`).
+    pub fn settings_changed(&mut self, settings: &Settings) {
+        self.settings = settings.clone();
+        self.strings = crate::i18n::for_ui_language(settings.ui_language);
+    }
+
+    /// Saves a change through `settings_apply`, which validates it, applies its side effects and
+    /// writes the file. The answer arrives through the window handle, so the UI thread never waits
+    /// on the hotkey registration or the file write.
+    pub fn save(&mut self, change: impl FnOnce(&mut Settings) + Send + 'static) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let Some(host) = self.host() else {
+            return;
+        };
+        let mut next = self.settings.clone();
+        change(&mut next);
+        // The switch moves with the click; a refusal puts the old value back and says why.
+        self.settings = next.clone();
+        self.strings = crate::i18n::for_ui_language(next.ui_language);
+        self.run(
+            move || settings_apply::update(&*host, &services, next),
+            |main: &mut Main, result: Result<Settings, ApplyError>| match result {
+                Ok(settings) => {
+                    main.settings_changed(&settings);
+                    main.reload();
+                }
+                Err(error) => {
+                    if let Some(services) = main.services.clone() {
+                        main.settings_changed(&services.settings());
+                    }
+                    let sentence = apply_error_text(&error, main.strings);
+                    main.toast(sentence);
+                }
+            },
+        );
+    }
+
+    /// Runs `job` off the UI thread and applies its result. Without a window handle (a headless
+    /// window with no event loop) the job runs here, so the next frame reads its result.
+    pub fn run<R: Send + 'static>(
+        &mut self,
+        job: impl FnOnce() -> R + Send + 'static,
+        apply: impl FnOnce(&mut Main, R) + Send + 'static,
+    ) {
+        if let Some(handle) = self.handle() {
+            let _job = task::spawn_blocking(move || {
+                let value = job();
+                handle.update(move |main: &mut Main, _tx| apply(main, value));
+            });
+            return;
+        }
+        let value = job();
+        apply(self, value);
+    }
+
+    /// Copies `body` to the clipboard, on a blocking thread, and says so.
+    pub fn copy(&mut self, body: &str) {
+        let body = body.to_owned();
+        self.run(
+            move || murmur_runtime::adapters::output::copy_text(&body).map_err(|e| e.to_string()),
+            |main: &mut Main, result: Result<(), String>| match result {
+                Ok(()) => {
+                    let sentence = main.strings.common.copied;
+                    main.toast(sentence);
+                }
+                Err(error) => main.toast(error),
+            },
+        );
+    }
+
+    /// Re-reads the permissions, after the user granted one in System Settings.
+    pub fn refresh_permissions(&mut self) {
+        self.reload();
+    }
+
+    /// Opens the System Settings pane of one permission.
+    pub fn open_pane(&mut self, pane: PrivacyPane) {
+        macos::open_privacy_pane(pane);
+    }
+
+    /// Asks macOS for the microphone; the system prompt shows on the first ask.
+    pub fn request_microphone(&mut self) {
+        let Some(handle) = self.handle() else {
+            // A headless window cannot show the prompt; the read still reports the state.
+            self.reload();
+            return;
+        };
+        task::spawn(async move {
+            let answer = macos::request_microphone().await;
+            tracing::info!(?answer, "microphone permission answered");
+            handle.update(move |main: &mut Main, _tx| main.reload());
+        });
+    }
+
+    /// Shows the Accessibility prompt, which also registers Murmur in the list.
+    pub fn request_accessibility(&mut self) {
+        macos::request_accessibility();
+        self.reload();
+    }
+
+    /// Asks macOS for Screen Recording, for the annotations experiment.
+    pub fn request_screen_recording(&mut self) {
+        macos::request_screen_recording();
+        self.reload();
+    }
+
+    /// Transcribes a failed or recovered row again from its audio file.
+    pub fn retry_row(&mut self, id: String) {
+        let (Some(services), Some(host)) = (self.services.clone(), self.host()) else {
+            return;
+        };
+        self.history.retrying = Some(id.clone());
+        self.history.retry_error = None;
+        let handle = self.handle();
+        task::spawn(async move {
+            let outcome = murmur_runtime::history::retry(host, services, id.clone()).await;
+            let Some(handle) = handle else {
+                return;
+            };
+            handle.update(move |main: &mut Main, _tx| {
+                main.history.retrying = None;
+                match outcome {
+                    Ok(_) => {
+                        // The row's text and status changed: the page and the totals both move.
+                        main.reload();
+                    }
+                    Err(error) => {
+                        let sentence = retry_error_text(&error, main.strings);
+                        main.history.set_retry_error(sentence);
+                    }
+                }
+            });
+        });
+    }
+
+    /// Deletes one history row and the audio kept for it.
+    pub fn delete_history(&mut self, id: String) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let store = services.store().clone();
+        self.run(
+            move || store.delete(&id).map_err(|error| error.to_string()),
+            |main: &mut Main, result: Result<Option<String>, String>| match result {
+                Ok(audio) => {
+                    remove_audio(audio);
+                    let sentence = main.strings.common.deleted;
+                    main.toast(sentence);
+                    main.reload();
+                }
+                Err(error) => main.toast(error),
+            },
+        );
+    }
+
+    /// Empties the history.
+    pub fn clear_history(&mut self) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let store = services.store().clone();
+        self.run(
+            move || store.delete_all().map_err(|error| error.to_string()),
+            |main: &mut Main, result: Result<Vec<String>, String>| match result {
+                Ok(paths) => {
+                    for path in paths {
+                        remove_audio(Some(path));
+                    }
+                    main.history.offset = 0;
+                    main.reload();
+                }
+                Err(error) => main.toast(error),
+            },
+        );
+    }
+
+    /// Zeroes the dictation totals. The history is kept.
+    pub fn reset_stats(&mut self) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let store = services.store().clone();
+        self.run(
+            move || store.reset_stats().map_err(|error| error.to_string()),
+            |main: &mut Main, result: Result<(), String>| match result {
+                Ok(()) => {
+                    let sentence = main.strings.common.done;
+                    main.toast(sentence);
+                    main.reload();
+                }
+                Err(error) => main.toast(error),
+            },
+        );
+    }
+
+    /// Starts a model download, pushing every progress tick into the window.
+    pub fn download_model(&mut self, id: String) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let Some(handle) = self.handle() else {
+            // Without an event loop a download has nowhere to report to, and a test must never
+            // touch the network.
+            return;
+        };
+        self.models.errors.remove(&id);
+        let catalogue = services.models().clone();
+        let progress = handle.clone();
+        let finished = handle.clone();
+        let progress_id = id.clone();
+        let finish_id = id.clone();
+        task::spawn(async move {
+            let outcome = catalogue
+                .download(&finish_id, move |tick| {
+                    let id = progress_id.clone();
+                    progress.update(move |main: &mut Main, _tx| {
+                        main.models.set_progress(&id, Some(tick));
+                    });
+                })
+                .await;
+            let failure = outcome.as_ref().err().map(|error| error.to_string());
+            finished.update(move |main: &mut Main, _tx| {
+                main.models.set_progress(&finish_id, None);
+                if let Some(failure) = failure {
+                    let sentence = main.download_error(&failure);
+                    main.models.errors.insert(finish_id, sentence);
+                }
+                main.reload();
+            });
+        });
+    }
+
+    /// Asks a running download to stop.
+    pub fn cancel_download(&mut self, id: String) {
+        if let Some(services) = &self.services {
+            services.models().cancel(&id);
+        }
+        self.reload();
+    }
+
+    /// Deletes a model from this Mac, stopping the inference thread if it is loaded.
+    pub fn delete_model(&mut self, id: String) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        if services.inference().loaded_model() == Some(id.as_str()) {
+            services.inference().unload();
+        }
+        let is_refine = murmur_core::catalog::find(&id)
+            .is_some_and(|entry| entry.role == murmur_core::catalog::Role::Refinement);
+        let refiner = services.refiner().clone();
+        let catalogue = services.models().clone();
+        self.run(
+            move || {
+                if is_refine {
+                    refiner.stop_all();
+                }
+                catalogue.delete(&id).map_err(|error| error.to_string())
+            },
+            |main: &mut Main, result: Result<(), String>| match result {
+                Ok(()) => {
+                    let sentence = main.strings.common.deleted;
+                    main.toast(sentence);
+                    main.reload();
+                }
+                Err(error) => main.toast(error),
+            },
+        );
+    }
+
+    /// The sentence for a model download that failed, worded by what went wrong.
+    pub fn download_error(&self, message: &str) -> String {
+        let lower = message.to_ascii_lowercase();
+        let offline = [
+            "offline",
+            "network",
+            "connection",
+            "dns",
+            "resolve",
+            "timed out",
+            "timeout",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+        if offline {
+            return self.strings.models.error_offline.to_owned();
+        }
+        let disk = ["disk", "space", "enospc"]
+            .iter()
+            .any(|needle| lower.contains(needle));
+        if disk {
+            return self.strings.models.error_disk.to_owned();
+        }
+        format!("{} {message}", self.strings.models.error_generic)
+    }
+
+    /// Deletes one dictionary entry and saves the list.
+    pub fn delete_dictionary(&mut self, id: String) {
+        let remaining: Vec<_> = self
+            .settings
+            .dictionary
+            .iter()
+            .filter(|entry| entry.id != id)
+            .cloned()
+            .collect();
+        self.save(move |settings| settings.dictionary = remaining);
+        let sentence = self.strings.common.deleted;
+        self.toast(sentence);
+    }
+}
+
+/// Removes a history row's audio file, ignoring a file that is already gone.
+fn remove_audio(path: Option<String>) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Err(error) = std::fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, "could not delete an audio file");
+    }
+}
+
+/// The sentence for a settings refusal.
+fn apply_error_text(error: &ApplyError, t: &Strings) -> String {
+    let head = match error {
+        ApplyError::Invalid(_) => t.settings.apply_invalid,
+        ApplyError::Hotkey(_) => t.settings.apply_hotkey,
+        ApplyError::Autostart(_) => t.settings.apply_autostart,
+        ApplyError::Save(_) => t.settings.apply_save,
+    };
+    format!("{head}: {error}")
+}
+
+/// The sentence for a retry refusal.
+fn retry_error_text(error: &murmur_runtime::history::RetryError, t: &Strings) -> String {
+    use murmur_runtime::history::RetryError;
+    match error {
+        RetryError::NotFound => t.history.retry_not_found.to_owned(),
+        RetryError::AudioMissing => t.history.retry_audio_missing.to_owned(),
+        RetryError::ModelMissing => t.history.retry_model_missing.to_owned(),
+        RetryError::NoSpeech => t.history.retry_no_speech.to_owned(),
+        RetryError::Failed(message) => format!("{}: {message}", t.history.retry_failed),
     }
 }
 
 /// The window's view.
-pub fn view(main: &Main, cx: &mut Cx<Main>) -> El {
-    let kit = Kit::neutral(cx.system_dark());
-    let ink = kit.c.text_base;
-    let faint = kit.c.text_faint;
-    let mut root = col()
-        .key("root")
-        .w_full()
-        .h_full()
-        .padding(28.0)
-        .gap(12.0)
-        .child(
-            text("Murmur")
-                .key("title")
-                .font(TextStyle::new(22.0, 600.0))
-                .color(ink),
-        )
-        .child(
-            text(format!(
-                "Rune shell, Phase 2 · version {}",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .key("subtitle")
-            .font(TextStyle::new(12.0, 400.0))
-            .color(faint),
-        );
-    if main.services.is_none() {
-        return root.child(
+pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
+    let t = main.tokens();
+    let mut root = col().key("window").w_full().h_full().fill(t.page());
+    if !main.is_attached() {
+        return root.padding(28.0).gap(space::S2).child(
             text("The runtime is not attached.")
                 .key("unstarted")
-                .font(TextStyle::new(13.0, 400.0))
-                .color(faint),
+                .font(type_::LEAD)
+                .color(t.ink2),
         );
     }
-    root = root.child(
-        text(main.pill_line())
-            .key("pill")
-            .font(TextStyle::new(15.0, 500.0))
-            .color(ink),
-    );
-    let mut details = col().key("details").gap(5.0);
-    for (index, line) in main.settings_lines().into_iter().enumerate() {
-        details = details.child(
-            text(line)
-                .key(format!("detail-{index}"))
-                .font(TextStyle::new(12.0, 400.0))
-                .color(faint),
+    if !main.settings().onboarding_completed {
+        root = root.child(onboarding::view(main, t));
+    } else {
+        root = root.child(shell(main, t));
+    }
+    if !main.toasts().is_empty() {
+        root = root.child(ui::toasts(t, main.toasts()));
+    }
+    if let Some(confirm) = main.confirm() {
+        let action = confirm.action.clone();
+        let overlay = confirm.overlay.clone();
+        root = root.child(ui::sheet(
+            t,
+            &overlay,
+            move |main: &mut Main| confirm_action(main, action.clone()),
+            |main: &mut Main| main.dismiss(),
+        ));
+    }
+    root
+}
+
+/// Runs a confirmed action.
+fn confirm_action(main: &mut Main, action: ConfirmAction) {
+    main.dismiss();
+    match action {
+        ConfirmAction::DeleteHistory(id) => main.delete_history(id),
+        ConfirmAction::ClearHistory => main.clear_history(),
+        ConfirmAction::DeleteDictionary(id) => main.delete_dictionary(id),
+        ConfirmAction::DeleteModel(id) => main.delete_model(id),
+        ConfirmAction::ResetStats => main.reset_stats(),
+        ConfirmAction::SetOnboarding(done) => main.save(move |settings| {
+            settings.onboarding_completed = done;
+        }),
+    }
+}
+
+/// The sidebar and the content pane.
+fn shell(main: &Main, t: Tokens) -> El {
+    row()
+        .key("shell")
+        .w_full()
+        .h_full()
+        .fill(t.page())
+        .padding(geometry::GAP)
+        .gap(geometry::GAP)
+        .child(sidebar(main, t))
+        .child(content(main, t))
+}
+
+/// The five navigation rows, with the hotkey in the footer.
+fn sidebar(main: &Main, t: Tokens) -> El {
+    let mut column = col()
+        .key("sidebar")
+        .w(geometry::SIDEBAR_W)
+        .h_full()
+        .pt(geometry::TRAFFIC)
+        .padding(space::S1)
+        .gap(2.0);
+    for tab in Tab::ALL {
+        let selected = main.tab() == tab;
+        let label = match tab {
+            Tab::Home => main.t().nav.home,
+            Tab::History => main.t().nav.history,
+            Tab::Dictionary => main.t().nav.dictionary,
+            Tab::Models => main.t().nav.models,
+            Tab::Settings => main.t().nav.settings,
+        };
+        column = column.child(
+            row()
+                .key(tab.key())
+                .role("tab")
+                .label(label.to_owned())
+                .checked(selected)
+                .focusable(true)
+                .w_full()
+                .h(30.0)
+                .px(space::S2)
+                .center_y()
+                .radius(radius::CONTROL)
+                .fill(if selected { t.fill_active } else { t.fill })
+                .border(
+                    1.0,
+                    if selected {
+                        t.card_border()
+                    } else {
+                        t.hairline
+                    },
+                )
+                .hover(t.fill_hover)
+                .press(t.fill_active)
+                .on_press(move |main: &mut Main| main.set_tab(tab))
+                .child(
+                    text(label.to_owned())
+                        .key("label")
+                        .font(type_::SMALL)
+                        .color(if selected { t.ink } else { t.ink2 })
+                        .a11y_hidden(),
+                ),
         );
     }
-    root.child(details).child(
-        text(
-            "History, the dictionary, settings and models arrive in Phase 3. Press the hotkey to \
-             record: the pill and the menu bar tray are the whole app for now.",
-        )
-        .key("note")
-        .font(TextStyle::new(12.0, 400.0))
-        .color(faint)
-        .max_w(520.0),
+    column = column.child(el().key("sidebar-fill").grow(1.0).min_h(0.0));
+    column.child(
+        col()
+            .key("sidebar-footer")
+            .w_full()
+            .padding(space::S2)
+            .gap(2.0)
+            .child(
+                text(crate::hotkey::display_accelerator(&main.settings().hotkey))
+                    .key("sidebar-hotkey")
+                    .font(type_::NUMERIC_SMALL)
+                    .color(t.ink2),
+            )
+            .child(
+                text(main.t().language_name(main.settings().language).to_owned())
+                    .key("sidebar-language")
+                    .font(type_::CAPTION)
+                    .color(t.ink3),
+            ),
     )
+}
+
+/// The content panel: the screen, over a translucent card.
+fn content(main: &Main, t: Tokens) -> El {
+    let screen = match main.tab() {
+        Tab::Home => home::view(main, t),
+        Tab::History => history::view(main, t),
+        Tab::Dictionary => dictionary::view(main, t),
+        Tab::Models => models::view(main, t),
+        Tab::Settings => settings::view(main, t),
+    };
+    col()
+        .key("content")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .padding(space::S5)
+        .gap(space::S3)
+        .fill(t.card())
+        .radius(radius::PANEL)
+        .border(1.0, t.card_border())
+        .shadow(16.0, 36.0, t.shadow)
+        .child(screen)
 }
 
 /// The window's specification: a title, a size and a view. The shell attaches the services with
@@ -170,70 +863,4 @@ pub fn spec() -> rune::AppSpec<Main> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rune::{Env, Runtime};
-
-    fn render(main: Main) -> Runtime<Main> {
-        let mut rt = Runtime::new(main, view, SIZE, Env::new(true, 2.0));
-        rt.frame(0.0);
-        rt
-    }
-
-    fn text_of(rt: &Runtime<Main>, key: &str) -> Option<String> {
-        rt.elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some(key))
-            .and_then(|e| e.text)
-    }
-
-    #[test]
-    fn an_unattached_window_says_so_and_names_the_shell() {
-        let rt = render(Main::unstarted());
-        assert_eq!(text_of(&rt, "title").as_deref(), Some("Murmur"));
-        let subtitle = text_of(&rt, "subtitle").unwrap_or_default();
-        assert!(subtitle.starts_with("Rune shell, Phase 2"), "{subtitle}");
-        assert_eq!(
-            text_of(&rt, "unstarted").as_deref(),
-            Some("The runtime is not attached.")
-        );
-    }
-
-    #[test]
-    fn the_window_reads_the_runtime_and_the_settings() {
-        let (services, scratch) = crate::tests::app_on_scratch("main-window");
-        let rt = render(Main::new(services.clone()));
-        assert!(
-            text_of(&rt, "pill").unwrap_or_default().starts_with("idle"),
-            "a fresh app shows no session"
-        );
-        let details: Vec<String> = rt
-            .elements()
-            .into_iter()
-            .filter_map(|element| element.text)
-            .filter(|text| text.starts_with("Hotkey: ") || text.starts_with("Data: "))
-            .collect();
-        assert_eq!(details.len(), 2, "{details:?}");
-        assert!(
-            details[1].contains(&scratch.path().to_string_lossy().to_string()),
-            "the data line names the scratch folder: {}",
-            details[1]
-        );
-
-        // A published session shows in the window's own words.
-        services.set_pill_state(murmur_runtime::host::PillSnapshot {
-            view: PillView::Recording {
-                elapsed_ms: 4_200,
-                mode: murmur_core::settings::RecordMode::Toggle,
-            },
-            language: Language::En,
-            refine: None,
-            annotation: None,
-        });
-        let rt = render(Main::new(services));
-        assert_eq!(
-            text_of(&rt, "pill").as_deref(),
-            Some("Recording 00:04 · English")
-        );
-    }
-}
+mod tests;

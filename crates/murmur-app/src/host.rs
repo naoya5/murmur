@@ -63,6 +63,15 @@ impl RuneHost {
         }
     }
 
+    /// Asks the main window to re-read the dashboard, the history page and the model list. The
+    /// read runs on the blocking pool; only the snapshot comes back to the UI thread.
+    fn reload_main(&self) {
+        let main = self.main.lock().ok().and_then(|slot| slot.clone());
+        if let Some(main) = main {
+            main.update(|main: &mut Main, _tx| main.refresh());
+        }
+    }
+
     /// Binds the menu bar tray, made on the main thread.
     pub fn attach_tray(&self, tray: Arc<Tray>) {
         if let Ok(mut slot) = self.tray.lock() {
@@ -121,7 +130,9 @@ impl RuntimeHost for RuneHost {
     }
 
     fn history_changed(&self) {
-        // Phase 2 has no history view yet; the tray's recent items are the one reader.
+        // A row was written, retried or deleted: the History screen and the Home totals both
+        // move, so the window re-reads its snapshot on the blocking pool.
+        self.reload_main();
         self.refresh_tray();
     }
 
@@ -136,8 +147,14 @@ impl RuntimeHost for RuneHost {
         }
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
-            // The placeholder reads the settings on every frame; this wakes it.
-            main.update(|_main: &mut Main, _tx| {});
+            let settings = settings.clone();
+            // The window takes the new settings (its strings move with the UI language) and
+            // re-reads what they change: the dictionary hint, the model choice, the refiner's
+            // status. The read runs on the blocking pool.
+            main.update(move |main: &mut Main, _tx| {
+                main.settings_changed(&settings);
+                main.refresh();
+            });
         }
         self.refresh_tray();
     }

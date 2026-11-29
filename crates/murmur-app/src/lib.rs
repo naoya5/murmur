@@ -17,11 +17,17 @@
 //! unloads the model before the process ends (Metal aborts while one is loaded).
 
 pub mod autostart;
+pub mod format;
 pub mod host;
+pub mod hotkey;
+pub mod i18n;
 pub mod main_window;
 pub mod pill;
 pub mod single_instance;
+pub mod theme;
 pub mod tray;
+pub mod ui;
+pub mod views;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -102,12 +108,17 @@ pub fn run() {
     // a fresh install opens the window on the onboarding screen.
     let main_visible_at_start = !services.settings().onboarding_completed;
     let window_services = Arc::clone(&services);
+    // The window holds the host weakly: the host holds this window's handle, and a strong link
+    // would keep both alive forever.
+    let shared: Host = Arc::clone(&host) as Host;
+    let window_host = Arc::downgrade(&shared);
 
     rune::run_windows_with(RunOptions { accessory: true }, move |_displays| {
         let mut pill = Pill::new(ui_ja);
         pill.on_click = Some(pill_click_handler(controller.clone()));
+        let window_host = window_host.clone();
         let mut app = RuneApp::new(main_window::spec())
-            .init(move || Main::new(Arc::clone(&window_services)))
+            .init(move || Main::attached(Arc::clone(&window_services), window_host))
             .args(Vec::new())
             // Murmur lives in the menu bar: closing the main window leaves the app (the hotkey,
             // the tray and the pill) running until Quit, as the Tauri shell's `prevent_exit` does.
@@ -116,7 +127,14 @@ pub fn run() {
         // touches the window's state and the window's never touches the pill's.
         let overlay = app.overlay(pill::configured(), pill);
         host.attach_pill(overlay);
-        host.attach_main(app.handle());
+        let handle = app.handle();
+        // The window's own handle, for a job that finishes after the frame that started it. The
+        // state is built by `init` during `run`, so the handle can only be bound here.
+        handle.update({
+            let handle = handle.clone();
+            move |main: &mut Main, _tx| main.attach_handle(handle)
+        });
+        host.attach_main(handle);
         let window = WindowSpec::from_app("murmur-main", app).options(WindowOptions {
             visible: main_visible_at_start,
             ..Default::default()
