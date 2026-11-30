@@ -15,6 +15,7 @@ use murmur_core::Language;
 use murmur_core::refine::RefineKind;
 use murmur_core::settings::{DictionaryEntry, DictionaryScope, Settings, UiLanguage};
 use murmur_runtime::adapters::store::{TranscriptRow, TranscriptStatus};
+use murmur_runtime::app::App;
 use murmur_runtime::host::{Host, OverlayPhase, PillSnapshot, RuntimeHost};
 use rune::{Env, Ime, Key, KeyEvent, Runtime};
 
@@ -52,6 +53,8 @@ impl RuntimeHost for SilentHost {
 /// One window, drawn headless, over its own scratch data folder.
 struct Screen {
     rt: Runtime<Main>,
+    /// The runtime the window reads, so a test can write what a notification would announce.
+    services: Arc<App>,
     /// The host stays alive for the window's lifetime: `Main` holds it weakly.
     _host: Host,
     _scratch: Scratch,
@@ -84,6 +87,7 @@ impl Screen {
         rt.frame(0.0);
         Screen {
             rt,
+            services,
             _host: host,
             _scratch: scratch,
         }
@@ -188,6 +192,16 @@ fn translated(id: &str, age_minutes: i64, english: &str, japanese: &str) -> Tran
     row
 }
 
+/// A cleaned-up row: `text` is what the model rewrote, `pre_refine_text` the rules' version.
+fn cleaned(id: &str, age_minutes: i64, cleaned: &str, raw: &str) -> TranscriptRow {
+    let mut row = row(id, age_minutes, cleaned);
+    row.language = Some(Language::Ja);
+    row.refine_kind = Some(RefineKind::Clean);
+    row.refine_status = Some(murmur_core::refine::RefineStatus::Ok);
+    row.pre_refine_text = Some(raw.to_owned());
+    row
+}
+
 /// A row whose transcription failed, as the retry button asks for.
 fn failed(id: &str, age_minutes: i64) -> TranscriptRow {
     let mut row = row(id, age_minutes, "");
@@ -203,12 +217,17 @@ fn the_first_run_shows_the_guide_and_finishing_opens_the_shell() {
     let mut screen = Screen::new("onboarding", Settings::default(), &[]);
     assert!(screen.has("onboard-panel"), "the guide is up");
     assert!(screen.has("onboard-step-0"), "the first step is marked");
+    assert!(screen.has("onboard-mic"), "and it is the microphone step");
     assert!(
         !screen.has("shell"),
         "no sidebar while the guide is up: the window is a first run"
     );
-    // The last step's button is the one that finishes.
-    screen.update(|main| main.onboarding.step = 3);
+    // Each step renders its own body; the guide's four steps are all reachable.
+    for (step, key) in [(1, "onboard-ax"), (2, "onboard-model"), (3, "onboard-test")] {
+        screen.update(|main| main.onboarding.step = step);
+        assert!(screen.has(key), "step {step} draws {key}");
+        assert!(screen.has("onboard-footer"), "with its footer");
+    }
     assert!(screen.has("onboard-finish"), "the last step finishes");
     screen.press("onboard-finish");
     assert!(
@@ -217,6 +236,32 @@ fn the_first_run_shows_the_guide_and_finishing_opens_the_shell() {
     );
     assert!(screen.has("shell"), "and the window shows the sidebar");
     assert!(screen.has("nav-home"), "on Home");
+}
+
+#[test]
+fn a_history_change_reloads_the_window() {
+    // The path `RuneHost::history_changed` takes: the window re-reads its snapshot, so a row the
+    // controller just wrote appears without the window being rebuilt.
+    let mut screen = Screen::open("reload", &[]);
+    assert!(!screen.has("home-recent-0"), "nothing to preview yet");
+    screen
+        .services
+        .store()
+        .insert_success(&row("fresh", 1, "あたらしいきろく"))
+        .expect("the row is written");
+    screen.rt.update(|main: &mut Main, _tx| main.refresh());
+    screen.settle();
+    assert!(
+        screen.has("home-recent-0"),
+        "the new row reached the preview"
+    );
+    let total = screen
+        .rt
+        .state
+        .snapshot()
+        .and_then(|snapshot| snapshot.history.as_ref())
+        .map(|page| page.total);
+    assert_eq!(total, Some(1), "and the history count with it");
 }
 
 #[test]
@@ -333,6 +378,34 @@ fn a_failed_row_offers_a_retry() {
 }
 
 #[test]
+fn a_cleaned_row_offers_what_the_rules_wrote() {
+    // Cleanup keeps its original whatever the model's status, as the React page did.
+    let mut screen = Screen::open(
+        "cleaned",
+        &[cleaned(
+            "tidy",
+            2,
+            "今日は晴れです。",
+            "えーと、きょうははれですね",
+        )],
+    );
+    screen.press("nav-history");
+    assert!(screen.has("hist-refined"), "the cleanup is marked");
+    assert!(
+        !screen.has("hist-before-text"),
+        "the original starts hidden"
+    );
+    screen.press("hist-before-toggle");
+    assert!(screen.has("hist-before-text"), "one press shows it");
+    let text = screen.text();
+    assert!(
+        text.contains("えーと、きょうははれですね"),
+        "and it is what the rules wrote"
+    );
+    assert!(screen.has("hist-copy-before"), "with a copy of its own");
+}
+
+#[test]
 fn the_dictionary_takes_a_japanese_composition_and_adds_an_entry() {
     let settings = Settings {
         onboarding_completed: true,
@@ -402,6 +475,23 @@ fn the_models_screen_lists_the_catalog_and_the_refiners_only_when_asked() {
     assert!(
         screen.has("models-refine-hint"),
         "the cleanup section appears with the experiment"
+    );
+
+    // Translation brings the same refinement models into view, and the helper stays listed.
+    let settings = Settings {
+        onboarding_completed: true,
+        translate_enabled: true,
+        ..Settings::default()
+    };
+    let mut screen = Screen::new("models-translate", settings, &[]);
+    screen.press("nav-models");
+    assert!(
+        screen.has("models-refine-hint"),
+        "the translation models are listed too"
+    );
+    assert!(
+        screen.has("models-helper-hint"),
+        "and the small helper model keeps its own section"
     );
 }
 
