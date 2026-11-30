@@ -136,9 +136,8 @@ pub fn group(t: Tokens, title: Option<&str>, rows: impl IntoIterator<Item = El>)
                 el().key(format!("separator-{index}"))
                     .w_full()
                     .h(1.0)
-                    .ml(space::S3)
-                    .mr(space::S3)
-                    .fill(t.hairline)
+                    .px(space::S3)
+                    .child(el().w_full().h(1.0).fill(t.hairline))
                     .a11y_hidden(),
             );
         }

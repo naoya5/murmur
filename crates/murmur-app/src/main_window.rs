@@ -771,7 +771,48 @@ fn retry_error_text(error: &murmur_runtime::history::RetryError, t: &Strings) ->
 /// The window's view.
 pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
     let t = main.tokens();
-    let mut root = col().key("window").w_full().h_full().fill(t.page());
+    let mut root = col()
+        .key("window")
+        .w_full()
+        .h_full()
+        // Native Liquid Glass (`NSGlassEffectView` on macOS 26+, popover vibrancy earlier).
+        // Rune skips this element's own fill while the native material is active, so the warm
+        // dark scene tint sits in a dedicated child layer right above it.
+        .system_material(rune::SystemMaterial::Glass)
+        .fill(t.page())
+        .child(
+            el().key("scene-tint")
+                .w_full()
+                .h_full()
+                .absolute(0.0, 0.0)
+                .fill(t.page())
+                .a11y_hidden(),
+        )
+        // Ember scene light: one warm amber glow from the top over the native glass.
+        .child(
+            el().key("scene-light")
+                .w_full()
+                .h(220.0)
+                .absolute(0.0, 0.0)
+                .radial_gradient(
+                    [0.58, 0.0],
+                    0.55,
+                    [
+                        (0.0, crate::theme::rgb(255, 148, 60, 0.22)),
+                        (0.75, crate::theme::rgb(255, 148, 60, 0.0)),
+                    ],
+                )
+                .a11y_hidden(),
+        )
+        // Drag strip across the overlay titlebar area (macOS traffic lights sit at the top-left).
+        .child(
+            el().key("titlebar-drag")
+                .w_full()
+                .h(30.0)
+                .absolute(0.0, 0.0)
+                .window_drag()
+                .a11y_hidden(),
+        );
     if !main.is_attached() {
         return root.padding(28.0).gap(space::S2).child(
             text("The runtime is not attached.")
@@ -822,9 +863,6 @@ fn shell(main: &Main, t: Tokens) -> El {
         .key("shell")
         .w_full()
         .h_full()
-        .fill(t.page())
-        .padding(geometry::GAP)
-        .gap(geometry::GAP)
         .child(sidebar(main, t))
         .child(content(main, t))
 }
@@ -835,9 +873,10 @@ fn sidebar(main: &Main, t: Tokens) -> El {
         .key("sidebar")
         .w(geometry::SIDEBAR_W)
         .h_full()
-        .pt(geometry::TRAFFIC)
-        .padding(space::S1)
-        .gap(2.0);
+        .pt(46.0)
+        .px(space::S3)
+        .pb(space::S3)
+        .gap(3.0);
     for tab in Tab::ALL {
         let selected = main.tab() == tab;
         let label = match tab {
@@ -847,37 +886,54 @@ fn sidebar(main: &Main, t: Tokens) -> El {
             Tab::Models => main.t().nav.models,
             Tab::Settings => main.t().nav.settings,
         };
-        column = column.child(
-            row()
-                .key(tab.key())
-                .role("tab")
-                .label(label.to_owned())
-                .checked(selected)
-                .focusable(true)
-                .w_full()
-                .h(30.0)
-                .px(space::S2)
-                .center_y()
-                .radius(radius::CONTROL)
-                .fill(if selected { t.fill_active } else { t.fill })
-                .border(
-                    1.0,
-                    if selected {
-                        t.card_border()
-                    } else {
-                        t.hairline
-                    },
+        let mut item = row()
+            .key(tab.key())
+            .role("tab")
+            .label(label.to_owned())
+            .checked(selected)
+            .focusable(true)
+            .w_full()
+            .h(34.0)
+            .px(if selected { 14.0 } else { 10.0 })
+            .center_y()
+            .radius(radius::CONTROL)
+            .hover(if selected {
+                crate::theme::rgb(38, 30, 25, 0.72)
+            } else {
+                t.fill
+            })
+            .press(t.fill_active)
+            .on_press(move |main: &mut Main| main.set_tab(tab));
+        if selected {
+            item = item
+                .gradient(
+                    crate::theme::rgb(38, 30, 25, 0.64),
+                    crate::theme::rgb(16, 13, 11, 0.56),
                 )
-                .hover(t.fill_hover)
-                .press(t.fill_active)
-                .on_press(move |main: &mut Main| main.set_tab(tab))
+                .border(1.0, t.glass_edge)
                 .child(
-                    text(label.to_owned())
-                        .key("label")
-                        .font(type_::SMALL)
-                        .color(if selected { t.ink } else { t.ink2 })
+                    el().key("nav-indicator")
+                        .size(2.5, 14.0)
+                        .absolute(5.0, 10.0)
+                        .radius(2.0)
+                        .fill(t.accent)
                         .a11y_hidden(),
-                ),
+                );
+        } else {
+            item = item.fill(crate::theme::rgb(0, 0, 0, 0.0));
+        }
+        column = column.child(
+            item.child(
+                text(label.to_owned())
+                    .key("label")
+                    .font(if selected {
+                        type_::BODY_STRONG
+                    } else {
+                        type_::BODY
+                    })
+                    .color(if selected { t.ink } else { t.ink2 })
+                    .a11y_hidden(),
+            ),
         );
     }
     column = column.child(el().key("sidebar-fill").grow(1.0).min_h(0.0));
@@ -902,7 +958,7 @@ fn sidebar(main: &Main, t: Tokens) -> El {
     )
 }
 
-/// The content panel: the update banner, the screen, over a translucent card.
+/// The content panel: floats on the ember glass scene, inset from the window edges.
 fn content(main: &Main, t: Tokens) -> El {
     let screen = match main.tab() {
         Tab::Home => home::view(main, t),
@@ -917,12 +973,33 @@ fn content(main: &Main, t: Tokens) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
-        .padding(space::S5)
+        .px(space::S6)
+        .pt(space::S5)
+        .pb(space::S5)
         .gap(space::S3)
-        .fill(t.card())
+        .gradient(t.glass_top, t.glass_bottom)
         .radius(radius::PANEL)
-        .border(1.0, t.card_border())
-        .shadow(16.0, 36.0, t.shadow);
+        .clip_rounded(radius::PANEL)
+        .border(1.0, t.glass_edge)
+        .shadow(16.0, 36.0, t.shadow)
+        // Lit top rim catching the amber scene light.
+        .child(
+            el().key("content-lit-rim")
+                .w_full()
+                .h(1.0)
+                .absolute(0.0, 0.0)
+                .linear_gradient(
+                    90.0,
+                    [
+                        (0.0, crate::theme::rgb(255, 180, 120, 0.0)),
+                        (0.25, crate::theme::rgb(255, 180, 120, 0.45)),
+                        (0.55, crate::theme::rgb(255, 236, 214, 0.85)),
+                        (0.85, crate::theme::rgb(255, 180, 120, 0.45)),
+                        (1.0, crate::theme::rgb(255, 180, 120, 0.0)),
+                    ],
+                )
+                .a11y_hidden(),
+        );
     if let Some(banner) = banner_of(main) {
         panel = panel.child(ui::update_banner(
             t,
@@ -937,7 +1014,16 @@ fn content(main: &Main, t: Tokens) -> El {
             |main: &mut Main| main.dismiss_update(),
         ));
     }
-    panel.child(screen)
+    col()
+        .key("content-frame")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full()
+        .pt(30.0)
+        .pr(geometry::GAP)
+        .pb(geometry::GAP)
+        .child(panel.child(screen))
 }
 
 /// The banner's words, while there is a release to offer and the user has not put it away.

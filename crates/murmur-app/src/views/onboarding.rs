@@ -64,13 +64,14 @@ pub fn view(main: &Main, t: Tokens) -> El {
     };
     let panel = col()
         .key("onboard-panel")
-        .w(520.0)
-        .max_h(560.0)
+        .w(540.0)
+        .h(520.0)
         .padding(space::S6)
         .gap(space::S4)
         .radius(radius::PANEL)
-        .fill(t.card())
-        .border(1.0, t.card_border())
+        .clip_rounded(radius::PANEL)
+        .gradient(t.glass_top, t.glass_bottom)
+        .border(1.0, t.glass_edge)
         .shadow(18.0, 40.0, t.shadow)
         .child(steps(t, state.step))
         .child(

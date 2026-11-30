@@ -292,7 +292,7 @@ pub fn key_recorder<S: 'static>(
             text(if state == Recorded::Listening {
                 hint_text.to_owned()
             } else {
-                String::new()
+                "-".to_owned()
             })
             .key("placeholder")
             .font(type_::SMALL)
@@ -315,8 +315,9 @@ pub fn key_recorder<S: 'static>(
         .role("button")
         .label(label.to_owned())
         .checked(state == Recorded::Listening)
+        .min_w(56.0)
         .h(28.0)
-        .px(space::S2)
+        .px(space::S3)
         .center()
         .radius(radius::CONTROL)
         .fill(if state == Recorded::Listening {
@@ -384,8 +385,14 @@ pub fn segmented<S: 'static>(
     let selected = selected.min(count - 1);
     let widest = options
         .iter()
-        .map(|option| option.chars().count() as f32 * 7.0 + 24.0)
-        .fold(48.0_f32, f32::max);
+        .map(|option| {
+            let text_w: f32 = option
+                .chars()
+                .map(|c| if c.is_ascii() { 7.5 } else { 13.0 })
+                .sum();
+            text_w + 24.0
+        })
+        .fold(56.0_f32, f32::max);
     let width = 4.0 + widest * count as f32;
     let mut items = row().key("segments").w_full().h(24.0);
     for (index, option) in options.iter().enumerate() {
@@ -421,6 +428,10 @@ pub fn segmented<S: 'static>(
         .label(label.to_owned())
         .w(width)
         .h(28.0)
+        .padding(2.0)
+        .radius(radius::CONTROL)
+        .fill(t.well)
+        .border(1.0, t.hairline)
         .child(
             el().key("thumb")
                 .size(widest, 24.0)
@@ -458,7 +469,7 @@ pub fn tabs<S: 'static>(
         .w_full()
         .h(34.0)
         .gap(space::S1)
-        .border_sides([0.0, 0.0, 0.0, 1.0], t.hairline);
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline);
     for (index, option) in options.iter().enumerate() {
         let chosen = index == selected;
         let pick = on_pick.clone();

@@ -7,7 +7,7 @@
 
 use rune::{Align, El, col, el, row, text};
 
-use crate::theme::{Tokens, radius, space, text as type_};
+use crate::theme::{Tokens, space, text as type_};
 
 /// The height of the plot area, in points, above the day labels.
 pub const PLOT_H: f32 = 96.0;
@@ -25,14 +25,12 @@ pub struct Bar {
 /// standing in for the whole plot's height.
 pub fn bar_chart(t: Tokens, key: &'static str, label: &str, bars: &[Bar]) -> El {
     let tallest = bars.iter().map(|bar| bar.value).max().unwrap_or(0).max(1);
-    let count = bars.len().max(1);
-    let width = 100.0 / count as f32;
     let mut columns = row()
         .key("plot")
         .w_full()
-        .h(PLOT_H + 16.0)
+        .h(PLOT_H + 20.0)
         .items_end()
-        .gap(3.0);
+        .gap(4.0);
     for (index, bar) in bars.iter().enumerate() {
         let fraction = bar.value as f32 / tallest as f32;
         // A day with a dictation keeps a visible stub; a day with none keeps only the baseline.
@@ -41,29 +39,23 @@ pub fn bar_chart(t: Tokens, key: &'static str, label: &str, bars: &[Bar]) -> El 
         } else {
             6.0 + fraction * (PLOT_H - 6.0)
         };
+        let mut bar_el = el().key("bar").w_full().h(height).radius(4.0);
+        if bar.value == 0 {
+            bar_el = bar_el.fill(t.fill).border(1.0, t.hairline);
+        } else {
+            bar_el = bar_el
+                .gradient(t.accent_hi, t.accent_lo)
+                .border(1.0, t.accent_line);
+        }
         let mut column = col()
             .key(format!("bar-{index}"))
-            .w_frac(width / 100.0)
+            .grow(1.0)
             .min_w(0.0)
-            .h(PLOT_H + 16.0)
+            .h(PLOT_H + 20.0)
             .justify_end()
             .items_center()
             .gap(space::S1)
-            .child(
-                el().key("bar")
-                    .w_full()
-                    .h(height)
-                    .radius(radius::SM)
-                    .fill(if bar.value == 0 { t.fill } else { t.accent })
-                    .border(
-                        1.0,
-                        if bar.value == 0 {
-                            t.hairline
-                        } else {
-                            t.accent_line
-                        },
-                    ),
-            );
+            .child(bar_el);
         // Only the first, the middle and the last day carry a label: fourteen would collide.
         let labelled = index == 0 || index + 1 == bars.len() || index == bars.len() / 2;
         column = column.child(
@@ -85,24 +77,7 @@ pub fn bar_chart(t: Tokens, key: &'static str, label: &str, bars: &[Bar]) -> El 
         .role("img")
         .label(label.to_owned())
         .w_full()
-        .gap(space::S2)
         .child(columns)
-        .child(
-            row().key("bar-details").w_full().gap(space::S2).child(
-                text(
-                    bars.iter()
-                        .map(|bar| bar.detail.clone())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                )
-                .key("bar-detail-text")
-                .font(type_::CAPTION)
-                .color(t.ink3)
-                .wrap()
-                .max_w(480.0)
-                .a11y_hidden(),
-            ),
-        )
 }
 
 #[cfg(test)]

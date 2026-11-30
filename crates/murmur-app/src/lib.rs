@@ -134,6 +134,7 @@ pub fn run() {
         let mut app = RuneApp::new(main_window::spec())
             .init(move || Main::attached(Arc::clone(&window_services), window_host))
             .args(Vec::new())
+            .titlebar(rune::Titlebar::new(30.0))
             // Murmur lives in the menu bar: closing the main window leaves the app (the hotkey,
             // the tray and the pill) running until Quit, as the Tauri shell's `prevent_exit` does.
             .keep_running();
@@ -150,7 +151,9 @@ pub fn run() {
         });
         host.attach_main(handle);
         let window = WindowSpec::from_app("murmur-main", app).options(WindowOptions {
+            transparent: true,
             visible: main_visible_at_start,
+            min_size: Some((720.0, 480.0)),
             ..Default::default()
         });
         let windows: Vec<rune::AnyWindowSpec> = vec![window.into()];
