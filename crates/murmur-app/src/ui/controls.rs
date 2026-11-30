@@ -127,6 +127,22 @@ pub fn setting_row<S: 'static>(
     control: El,
     press: Option<impl Fn(&mut S) + 'static>,
 ) -> El {
+    setting_row_with_icon(t, None, key, label, detail, error, checked, control, press)
+}
+
+/// A setting row with an optional leading Lucide icon, matching `Row` in `src/views/Settings.tsx`.
+#[allow(clippy::too_many_arguments)]
+pub fn setting_row_with_icon<S: 'static>(
+    t: Tokens,
+    leading: Option<crate::ui::Icon>,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    detail: Option<String>,
+    error: Option<String>,
+    checked: Option<bool>,
+    control: El,
+    press: Option<impl Fn(&mut S) + 'static>,
+) -> El {
     let label = label.into();
     let mut body = col().key("body").gap(2.0).min_w(0.0).grow(1.0).child(
         text(label.clone())
@@ -149,20 +165,19 @@ pub fn setting_row<S: 'static>(
                 .max_w(420.0),
         );
     }
+    let mut line = row().key("row-body").w_full().items_center().gap(space::S3);
+    if let Some(icon_kind) = leading {
+        line = line.child(crate::ui::icon(icon_kind, 16.0, t.ink3));
+    }
+    line = line
+        .child(body)
+        .child(el().key("row-control").w_fit().child(control));
     let mut whole = col()
         .key(key)
         .w_full()
         .padding(space::S3)
         .gap(space::S1)
-        .child(
-            row()
-                .key("row-body")
-                .w_full()
-                .items_center()
-                .gap(space::S3)
-                .child(body)
-                .child(el().key("row-control").w_fit().child(control)),
-        );
+        .child(line);
     if let Some(checked) = checked {
         whole = whole.role("switch").label(label.clone()).checked(checked);
     }
@@ -186,6 +201,19 @@ pub fn link_row<S: 'static>(
     trailing: impl Into<String>,
     action: impl Fn(&mut S) + 'static,
 ) -> El {
+    link_row_with_icon(t, None, key, label, detail, trailing, action)
+}
+
+/// A link row with an optional leading Lucide icon.
+pub fn link_row_with_icon<S: 'static>(
+    t: Tokens,
+    icon_kind: Option<super::Icon>,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    detail: Option<String>,
+    trailing: impl Into<String>,
+    action: impl Fn(&mut S) + 'static,
+) -> El {
     let label = label.into();
     let mut body = col().key("body").gap(2.0).min_w(0.0).grow(1.0).child(
         text(label.clone())
@@ -197,6 +225,17 @@ pub fn link_row<S: 'static>(
     if let Some(detail) = detail {
         body = body.child(hint(t, detail));
     }
+    let mut line = row().key("row-body").w_full().items_center().gap(space::S3);
+    if let Some(kind) = icon_kind {
+        line = line.child(super::icon(kind, 16.0, t.ink3));
+    }
+    line = line.child(body).child(
+        text(trailing)
+            .key("trailing")
+            .font(type_::SMALL)
+            .color(t.ink3)
+            .a11y_hidden(),
+    );
     col()
         .key(key)
         .w_full()
@@ -208,21 +247,7 @@ pub fn link_row<S: 'static>(
         .role("button")
         .label(label)
         .on_press(action)
-        .child(
-            row()
-                .key("row-body")
-                .w_full()
-                .items_center()
-                .gap(space::S3)
-                .child(body)
-                .child(
-                    text(trailing)
-                        .key("trailing")
-                        .font(type_::SMALL)
-                        .color(t.ink3)
-                        .a11y_hidden(),
-                ),
-        )
+        .child(line)
 }
 
 /// A row that is only a paragraph: the storage note, the cleanup note, the privacy note.

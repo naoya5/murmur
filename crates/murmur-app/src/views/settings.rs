@@ -157,9 +157,17 @@ pub fn view(main: &Main, t: Tokens) -> El {
 }
 
 /// A row with no press of its own: a dropdown, a segmented control, a recorder.
-fn row_plain(t: Tokens, key: &'static str, label: &str, detail: Option<&str>, control: El) -> El {
-    ui::setting_row(
+fn row_plain(
+    t: Tokens,
+    icon: Option<ui::Icon>,
+    key: &'static str,
+    label: &str,
+    detail: Option<&str>,
+    control: El,
+) -> El {
+    ui::setting_row_with_icon(
         t,
+        icon,
         key,
         label.to_owned(),
         detail.map(str::to_owned),
@@ -171,8 +179,10 @@ fn row_plain(t: Tokens, key: &'static str, label: &str, detail: Option<&str>, co
 }
 
 /// A switch row: the whole row is the switch, as the React rows were.
+#[allow(clippy::too_many_arguments)]
 fn switch_row(
     t: Tokens,
+    icon: Option<ui::Icon>,
     key: &'static str,
     label: &str,
     detail: Option<&str>,
@@ -182,8 +192,9 @@ fn switch_row(
     // The row's press runs more than once, so the change is held behind a shared handle: a plain
     // capture would move the closure out on the first press.
     let change = Arc::new(set);
-    ui::setting_row(
+    ui::setting_row_with_icon(
         t,
+        icon,
         key,
         label.to_owned(),
         detail.map(str::to_owned),
@@ -207,6 +218,7 @@ fn no_press<S: 'static>() -> Option<fn(&mut S)> {
 #[allow(clippy::too_many_arguments)]
 fn recorder_row(
     t: Tokens,
+    icon: Option<ui::Icon>,
     main: &Main,
     key: &'static str,
     label: &str,
@@ -244,7 +256,7 @@ fn recorder_row(
             on_record(main, recorded);
         },
     );
-    row_plain(t, key, label, Some(detail), control)
+    row_plain(t, icon, key, label, Some(detail), control)
 }
 
 /// The General tab: the app's language, the login item, updates, sounds and the stats inputs.
@@ -259,6 +271,7 @@ fn general(main: &Main, t: Tokens) -> El {
     };
     let mut rows = vec![row_plain(
         t,
+        Some(ui::Icon::Globe),
         "settings-ui-language",
         s.settings.ui_language,
         Some(s.settings.ui_language_hint),
@@ -281,6 +294,7 @@ fn general(main: &Main, t: Tokens) -> El {
     )];
     rows.push(switch_row(
         t,
+        Some(ui::Icon::Power),
         "settings-launch-at-login",
         s.settings.launch_at_login,
         None,
@@ -289,6 +303,7 @@ fn general(main: &Main, t: Tokens) -> El {
     ));
     rows.push(switch_row(
         t,
+        Some(ui::Icon::RefreshCw),
         "settings-auto-check-updates",
         s.settings.auto_check_updates,
         Some(s.settings.auto_check_updates_hint),
@@ -297,6 +312,7 @@ fn general(main: &Main, t: Tokens) -> El {
     ));
     rows.push(switch_row(
         t,
+        Some(ui::Icon::Volume2),
         "settings-sounds",
         s.settings.sounds,
         None,
@@ -310,6 +326,7 @@ fn general(main: &Main, t: Tokens) -> El {
     )];
     stats.push(row_plain(
         t,
+        Some(ui::Icon::Gauge),
         "settings-typing-wpm",
         s.settings.typing_wpm,
         None,
@@ -328,6 +345,7 @@ fn general(main: &Main, t: Tokens) -> El {
     ));
     stats.push(row_plain(
         t,
+        Some(ui::Icon::Gauge),
         "settings-typing-cpm",
         s.settings.typing_cpm,
         None,
@@ -344,8 +362,9 @@ fn general(main: &Main, t: Tokens) -> El {
             },
         ),
     ));
-    stats.push(ui::link_row(
+    stats.push(ui::link_row_with_icon(
         t,
+        Some(ui::Icon::Trash2),
         "settings-reset-stats",
         s.settings.reset_stats,
         None,
@@ -382,6 +401,7 @@ fn recording(main: &Main, t: Tokens) -> El {
     let mut rows = vec![
         recorder_row(
             t,
+            Some(ui::Icon::Keyboard),
             main,
             "settings-hotkey",
             s.settings.hotkey,
@@ -397,6 +417,7 @@ fn recording(main: &Main, t: Tokens) -> El {
         ),
         recorder_row(
             t,
+            Some(ui::Icon::Keyboard),
             main,
             "settings-alternate-hotkey",
             s.settings.alternate_hotkey,
@@ -416,6 +437,7 @@ fn recording(main: &Main, t: Tokens) -> El {
     };
     rows.push(row_plain(
         t,
+        Some(ui::Icon::Mic),
         "settings-record-mode",
         s.settings.record_mode,
         None,
@@ -453,6 +475,7 @@ fn recording(main: &Main, t: Tokens) -> El {
     };
     rows.push(row_plain(
         t,
+        Some(ui::Icon::Mic),
         "settings-microphone",
         s.settings.microphone,
         None,
@@ -488,6 +511,7 @@ fn recording(main: &Main, t: Tokens) -> El {
     };
     rows.push(row_plain(
         t,
+        Some(ui::Icon::Globe),
         "settings-language",
         s.settings.language,
         Some(s.settings.language_hint),
@@ -515,8 +539,9 @@ fn recording(main: &Main, t: Tokens) -> El {
             None => id,
         }
     };
-    rows.push(ui::link_row(
+    rows.push(ui::link_row_with_icon(
         t,
+        Some(ui::Icon::Models),
         "settings-model",
         s.settings.model,
         Some(model.to_owned()),
@@ -539,6 +564,7 @@ fn recording(main: &Main, t: Tokens) -> El {
     };
     rows.push(row_plain(
         t,
+        Some(ui::Icon::HardDrive),
         "settings-unload-model",
         s.settings.unload_model,
         Some(s.settings.unload_model_hint),
@@ -590,6 +616,7 @@ fn experimental_groups(main: &Main, t: Tokens) -> Vec<El> {
     // 1. Screen annotations (with the Experimental header + badge).
     let mut ann_rows = vec![switch_row(
         t,
+        Some(ui::Icon::Camera),
         "settings-annotations",
         s.settings.annotations_toggle,
         Some(s.settings.annotations_hint),
@@ -600,6 +627,7 @@ fn experimental_groups(main: &Main, t: Tokens) -> Vec<El> {
         let annotations = settings.annotations_hotkey.clone();
         ann_rows.push(recorder_row(
             t,
+            Some(ui::Icon::Keyboard),
             main,
             "settings-annotations-hotkey",
             s.settings.annotations_hotkey,
@@ -616,6 +644,7 @@ fn experimental_groups(main: &Main, t: Tokens) -> Vec<El> {
         ann_rows.push(annotations_permission_row(main, t));
         ann_rows.push(row_plain(
             t,
+            Some(ui::Icon::Clock),
             "settings-annotations-retention",
             s.settings.annotations_retention,
             Some(s.settings.annotations_retention_hint),
@@ -653,6 +682,7 @@ fn experimental_groups(main: &Main, t: Tokens) -> Vec<El> {
     // 2. Cleanup (LLM).
     let mut refine_rows = vec![switch_row(
         t,
+        Some(ui::Icon::Sparkles),
         "settings-refine",
         s.settings.refine,
         Some(s.settings.refine_hint),
@@ -663,6 +693,7 @@ fn experimental_groups(main: &Main, t: Tokens) -> Vec<El> {
         refine_rows.push(cleanup_model_row(main, t));
         refine_rows.push(switch_row(
             t,
+            None,
             "settings-refine-lists",
             s.settings.refine_lists,
             Some(s.settings.refine_lists_hint),
@@ -680,6 +711,7 @@ fn experimental_groups(main: &Main, t: Tokens) -> Vec<El> {
     // 3. Translation (JA -> EN).
     let mut translate_rows = vec![switch_row(
         t,
+        Some(ui::Icon::Languages),
         "settings-translate",
         s.settings.translate,
         Some(s.settings.translate_hint),
@@ -690,6 +722,7 @@ fn experimental_groups(main: &Main, t: Tokens) -> Vec<El> {
         let translate = settings.translate_hotkey.clone();
         translate_rows.push(recorder_row(
             t,
+            None,
             main,
             "settings-translate-hotkey",
             s.settings.translate_hotkey,
@@ -831,6 +864,7 @@ fn annotations_permission_row(main: &Main, t: Tokens) -> El {
     };
     row_plain(
         t,
+        Some(ui::Icon::Shield),
         "settings-annotations-permission",
         s.settings.annotations_permission,
         Some(s.settings.annotations_permission_hint),
@@ -845,6 +879,7 @@ fn output(main: &Main, t: Tokens) -> El {
     let rows = vec![
         switch_row(
             t,
+            Some(ui::Icon::ClipboardCheck),
             "settings-auto-paste",
             s.settings.auto_paste,
             Some(s.settings.auto_paste_hint),
@@ -853,6 +888,7 @@ fn output(main: &Main, t: Tokens) -> El {
         ),
         switch_row(
             t,
+            Some(ui::Icon::History),
             "settings-restore-clipboard",
             s.settings.restore_clipboard,
             Some(s.settings.restore_clipboard_hint),
@@ -861,6 +897,7 @@ fn output(main: &Main, t: Tokens) -> El {
         ),
         switch_row(
             t,
+            Some(ui::Icon::Eraser),
             "settings-remove-fillers",
             s.settings.remove_fillers,
             Some(s.settings.remove_fillers_hint),
@@ -869,14 +906,16 @@ fn output(main: &Main, t: Tokens) -> El {
         ),
         switch_row(
             t,
+            Some(ui::Icon::Check),
             "settings-final-punctuation",
             s.settings.final_punctuation,
             None,
             settings.add_final_punctuation,
             |settings, on| settings.add_final_punctuation = on,
         ),
-        ui::link_row(
+        ui::link_row_with_icon(
             t,
+            Some(ui::Icon::Dictionary),
             "settings-dictionary",
             s.settings.dictionary,
             Some(s.dictionary_hint(settings.dictionary.len())),
@@ -909,6 +948,7 @@ fn privacy(main: &Main, t: Tokens) -> El {
     let retention_labels = [s.settings.forever, s.settings.for_days];
     let mut retention = vec![row_plain(
         t,
+        Some(ui::Icon::Lock),
         "settings-retention",
         s.settings.retention,
         None,
@@ -934,6 +974,7 @@ fn privacy(main: &Main, t: Tokens) -> El {
     if matches!(settings.history_retention, HistoryRetention::Days { .. }) {
         retention.push(row_plain(
             t,
+            Some(ui::Icon::Clock),
             "settings-retention-days",
             s.settings.days,
             None,
@@ -1034,9 +1075,15 @@ fn permission_row(
     open_pane: bool,
 ) -> El {
     let s = main.t();
+    let icon = if key == "settings-mic-permission" {
+        Some(ui::Icon::Mic)
+    } else {
+        Some(ui::Icon::Shield)
+    };
     if !missing {
         return row_plain(
             t,
+            icon,
             key,
             label,
             detail,
@@ -1069,7 +1116,7 @@ fn permission_row(
             |main: &mut Main| main.request_microphone(),
         )
     };
-    row_plain(t, key, label, Some(detail.unwrap_or(state)), control)
+    row_plain(t, icon, key, label, Some(detail.unwrap_or(state)), control)
 }
 
 /// The About tab: the version, the updater, the engine, the settings format, the guide and the
@@ -1097,8 +1144,9 @@ fn about(main: &Main, t: Tokens) -> El {
                 .color(t.ink3),
         );
     }
-    let onboarding = ui::link_row(
+    let onboarding = ui::link_row_with_icon(
         t,
+        Some(ui::Icon::Info),
         "settings-show-onboarding",
         s.settings.show_onboarding,
         Some(if main.settings().onboarding_completed {
@@ -1165,8 +1213,9 @@ fn updates_group(main: &Main, t: Tokens) -> El {
             |main: &mut Main| main.install_update(),
         ));
     }
-    let mut rows = vec![ui::setting_row(
+    let mut rows = vec![ui::setting_row_with_icon(
         t,
+        Some(ui::Icon::RefreshCw),
         "settings-updates",
         s.settings.updates.to_owned(),
         status,

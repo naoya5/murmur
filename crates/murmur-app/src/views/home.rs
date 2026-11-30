@@ -263,6 +263,8 @@ fn hero(t: Tokens, main: &Main, dashboard: &Dashboard) -> El {
             "home-chart",
             &format!("{}, {}", s.home.last_14, s.home.per_day),
             &bars(dashboard),
+            main.home_hover,
+            |main: &mut Main, idx: Option<usize>| main.home_hover = idx,
         ));
     col()
         .key("hero")

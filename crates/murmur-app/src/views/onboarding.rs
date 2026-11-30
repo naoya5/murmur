@@ -94,9 +94,14 @@ pub fn view(main: &Main, t: Tokens) -> El {
         .child(panel)
 }
 
-/// The four progress dots, the finished ones in the ember.
+/// The four progress dots, centered like the original `Onboarding.tsx`.
 fn steps(t: Tokens, current: usize) -> El {
-    let mut dots = row().key("onboard-steps").items_center().gap(space::S1);
+    let mut dots = row()
+        .key("onboard-steps")
+        .w_full()
+        .justify_center()
+        .items_center()
+        .gap(space::S2);
     for index in 0..STEPS {
         let done = index < current;
         let here = index == current;
@@ -117,25 +122,24 @@ fn steps(t: Tokens, current: usize) -> El {
     dots
 }
 
-/// The icon-and-title header every step shares.
-fn heading(t: Tokens, glyph: &str, title: &str, body: &str) -> Vec<El> {
+/// The icon-and-title header every step shares, centered like `Onboarding.tsx`.
+fn heading(t: Tokens, icon: ui::Icon, title: &str, body: &str) -> Vec<El> {
     vec![
-        text(glyph.to_owned())
-            .key("onboard-icon")
-            .font(type_::HEADING)
-            .color(t.accent),
+        ui::icon_badge(t, icon),
         text(title.to_owned())
             .key("onboard-title")
             .font(type_::HEADING)
             .color(t.ink)
+            .align(rune::Align::Center)
             .wrap()
-            .max_w(460.0),
+            .max_w(440.0),
         text(body.to_owned())
             .key("onboard-text")
             .font(type_::BODY)
             .color(t.ink2)
+            .align(rune::Align::Center)
             .wrap()
-            .max_w(460.0),
+            .max_w(440.0),
     ]
 }
 
@@ -149,10 +153,11 @@ fn microphone_step(main: &Main, t: Tokens) -> El {
     let mut column = col()
         .key("onboard-mic")
         .w_full()
+        .items_center()
         .gap(space::S3)
         .children(heading(
             t,
-            "🎙",
+            ui::Icon::Mic,
             s.onboarding.welcome,
             s.onboarding.welcome_text,
         ));
@@ -161,8 +166,9 @@ fn microphone_step(main: &Main, t: Tokens) -> El {
             .key("onboard-mic-text")
             .font(type_::BODY)
             .color(t.ink2)
+            .align(rune::Align::Center)
             .wrap()
-            .max_w(460.0),
+            .max_w(440.0),
     );
     column = column.child(permission_state(
         t,
@@ -224,22 +230,29 @@ fn accessibility_step(main: &Main, t: Tokens) -> El {
     let mut column = col()
         .key("onboard-ax")
         .w_full()
+        .items_center()
         .gap(space::S3)
         .children(heading(
             t,
-            "🖱",
+            ui::Icon::MousePointerClick,
             s.onboarding.step_ax,
             s.onboarding.step_ax_text,
         ));
     column = column.child(
-        text(if granted {
-            s.onboarding.ax_granted.to_owned()
-        } else {
-            s.onboarding.ax_pending.to_owned()
-        })
-        .key("onboard-ax-state")
-        .font(type_::SMALL)
-        .color(if granted { t.green } else { t.ink3 }),
+        row()
+            .key("onboard-ax-state")
+            .items_center()
+            .gap(space::S1)
+            .children(granted.then(|| ui::icon(ui::Icon::Check, 14.0, t.green)))
+            .child(
+                text(if granted {
+                    s.onboarding.ax_granted.to_owned()
+                } else {
+                    s.onboarding.ax_pending.to_owned()
+                })
+                .font(type_::SMALL)
+                .color(if granted { t.green } else { t.ink3 }),
+            ),
     );
     if !granted {
         column = column.child(ui::button(
@@ -263,14 +276,17 @@ fn permission_state(
     denied: &'static str,
 ) -> El {
     match permission {
-        Permission::Granted => text(granted.to_owned())
+        Permission::Granted => row()
             .key(key)
-            .font(type_::SMALL)
-            .color(t.green),
+            .items_center()
+            .gap(space::S1)
+            .child(ui::icon(ui::Icon::Check, 14.0, t.green))
+            .child(text(granted.to_owned()).font(type_::SMALL).color(t.green)),
         Permission::Denied => text(denied.to_owned())
             .key(key)
             .font(type_::SMALL)
-            .color(t.yellow),
+            .color(t.yellow)
+            .align(rune::Align::Center),
         Permission::NotDetermined => col().key(key).w_full(),
     }
 }
@@ -292,10 +308,11 @@ fn model_step(main: &Main, t: Tokens) -> El {
     let mut column = col()
         .key("onboard-model")
         .w_full()
+        .items_center()
         .gap(space::S3)
         .children(heading(
             t,
-            "⬇",
+            ui::Icon::Download,
             s.onboarding.step_model,
             &s.step_model_text(s.language_name(language)),
         ));
@@ -309,6 +326,7 @@ fn model_step(main: &Main, t: Tokens) -> El {
             .key("onboard-language")
             .w_full()
             .items_center()
+            .justify_center()
             .gap(space::S3)
             .child(
                 text(s.onboarding.choose_language.to_owned())
@@ -407,10 +425,16 @@ fn model_step(main: &Main, t: Tokens) -> El {
     column = column.child(rows);
     if installed {
         column = column.child(
-            text(s.onboarding.model_ready.to_owned())
+            row()
                 .key("onboard-model-ready")
-                .font(type_::SMALL)
-                .color(t.green),
+                .items_center()
+                .gap(space::S1)
+                .child(ui::icon(ui::Icon::Check, 14.0, t.green))
+                .child(
+                    text(s.onboarding.model_ready.to_owned())
+                        .font(type_::SMALL)
+                        .color(t.green),
+                ),
         );
     } else {
         let ids: Vec<String> = needed
@@ -482,10 +506,11 @@ fn test_step(main: &Main, t: Tokens, kit: &Kit) -> El {
     let mut column = col()
         .key("onboard-test")
         .w_full()
+        .items_center()
         .gap(space::S3)
         .children(heading(
             t,
-            "⌨",
+            ui::Icon::Keyboard,
             s.onboarding.step_test,
             &s.step_test_text(&hotkey),
         ));
@@ -495,6 +520,7 @@ fn test_step(main: &Main, t: Tokens, kit: &Kit) -> El {
                 .key("onboard-test-copy-only")
                 .font(type_::SMALL)
                 .color(t.ink3)
+                .align(rune::Align::Center)
                 .wrap()
                 .max_w(460.0),
         );
@@ -511,6 +537,7 @@ fn test_step(main: &Main, t: Tokens, kit: &Kit) -> El {
         row()
             .key("onboard-test-actions")
             .items_center()
+            .justify_center()
             .gap(space::S2)
             .child(ui::badge(
                 t,
@@ -529,10 +556,16 @@ fn test_step(main: &Main, t: Tokens, kit: &Kit) -> El {
     );
     if state.tested || !state.test.text.trim().is_empty() {
         column = column.child(
-            text(s.onboarding.test_success.to_owned())
+            row()
                 .key("onboard-test-done")
-                .font(type_::SMALL)
-                .color(t.green),
+                .items_center()
+                .gap(space::S1)
+                .child(ui::icon(ui::Icon::Check, 14.0, t.green))
+                .child(
+                    text(s.onboarding.test_success.to_owned())
+                        .font(type_::SMALL)
+                        .color(t.green),
+                ),
         );
     }
     column

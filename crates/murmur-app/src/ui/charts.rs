@@ -20,16 +20,28 @@ pub struct Bar {
 }
 
 /// Smooth monotone-ish cubic spline over the last 14 days, with an amber haze underneath and
-/// a glowing dot on the latest day, matching `Trend` in `src/components/Charts.tsx`.
-pub fn trend_chart(t: Tokens, key: &'static str, label: &str, bars: &[Bar]) -> El {
+/// an interactive glowing dot + glass tooltip on the hovered day (or the latest day at rest),
+/// matching `Trend` in `src/components/Charts.tsx`.
+pub fn trend_chart<S: 'static>(
+    t: Tokens,
+    key: &'static str,
+    label: &str,
+    bars: &[Bar],
+    hovered: Option<usize>,
+    on_hover: impl Fn(&mut S, Option<usize>) + Clone + 'static,
+) -> El {
     let vw = 480.0_f32;
     let vh = PLOT_H;
     let pad_top = 16.0_f32;
     let pad_bottom = 6.0_f32;
     let pad_x = 8.0_f32;
     let n = bars.len();
+    let active_idx = hovered
+        .unwrap_or_else(|| n.saturating_sub(1))
+        .min(n.saturating_sub(1));
 
     let mut shape = Shape::new().view_box(vw, vh);
+    let mut tip: Option<(f32, f32, u32, String)> = None;
     if n > 0 {
         let max = bars.iter().map(|b| b.value).max().unwrap_or(0).max(1) as f32;
         let span = (vw - pad_x * 2.0).max(1.0);
@@ -90,21 +102,25 @@ pub fn trend_chart(t: Tokens, key: &'static str, label: &str, bars: &[Bar]) -> E
             .stroke_path(&line, 4.0, LineCap::Round, rgb(255, 148, 60, 0.22))
             .stroke_path(&line, 1.8, LineCap::Round, rgb(255, 236, 214, 0.92));
 
-        // Active (latest) day indicator: subtle vertical line + glowing amber dot.
-        let lx = xs[n - 1];
-        let ly = ys[n - 1];
+        // Active (hovered or latest) day indicator: vertical line + glowing amber dot.
+        let ax = xs[active_idx];
+        let ay = ys[active_idx];
         shape = shape
             .stroke(
-                vec![[lx, ly + 5.0], [lx, vh - pad_bottom]],
+                vec![[ax, ay + 5.0], [ax, vh - pad_bottom]],
                 1.0,
-                rgb(255, 196, 138, 0.22),
+                rgb(255, 196, 138, 0.26),
             )
             .rounded_rect(
-                [lx - 7.0, ly - 7.0, 14.0, 14.0],
+                [ax - 7.0, ay - 7.0, 14.0, 14.0],
                 7.0,
-                rgb(255, 148, 60, 0.28),
+                rgb(255, 148, 60, 0.30),
             )
-            .rounded_rect([lx - 3.5, ly - 3.5, 7.0, 7.0], 3.5, t.accent_hi);
+            .rounded_rect([ax - 3.5, ay - 3.5, 7.0, 7.0], 3.5, t.accent_hi);
+
+        if let Some(bar) = bars.get(active_idx) {
+            tip = Some((ax / vw, ay, bar.value, bar.label.clone()));
+        }
     }
 
     let first_label = bars.first().map(|b| b.label.clone()).unwrap_or_default();
@@ -150,13 +166,77 @@ pub fn trend_chart(t: Tokens, key: &'static str, label: &str, bars: &[Bar]) -> E
         );
     }
 
+    let on_move = on_hover.clone();
+    let on_leave = on_hover;
+    let mut plot_box = el()
+        .key("trend-host")
+        .w_full()
+        .h(PLOT_H)
+        .on_pointer_move_local(move |state: &mut S, ev: rune::PointerEvent, _tx| {
+            if n == 0 || ev.w <= 1.0 {
+                return;
+            }
+            let ratio = ((ev.x - pad_x) / (ev.w - pad_x * 2.0).max(1.0)).clamp(0.0, 1.0);
+            let idx = (ratio * (n - 1) as f32).round() as usize;
+            on_move(state, Some(idx.min(n - 1)));
+        })
+        .on_hover_change(move |state: &mut S, inside: bool, _tx| {
+            if !inside {
+                on_leave(state, None);
+            }
+        })
+        .child(canvas(shape).key("trend-canvas").w_full().h(PLOT_H));
+
+    // Floating glass tooltip for the active day (value + date), mirroring `Charts.tsx`.
+    if let Some((x_frac, ay, value, date_label)) = tip {
+        let tip_y = if ay < 42.0 {
+            ay + 12.0
+        } else {
+            (ay - 44.0).max(4.0)
+        };
+        let align_right = x_frac > 0.78;
+        let tip_card = col()
+            .key("trend-tip")
+            .px(8.0)
+            .py(4.0)
+            .items_center()
+            .radius(8.0)
+            .fill(t.glass_solid)
+            .border(1.0, t.glass_edge)
+            .child(
+                text(value.to_string())
+                    .font(type_::NUMERIC_SMALL)
+                    .color(t.ink)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(date_label)
+                    .font(type_::CAPTION)
+                    .color(t.ink3)
+                    .a11y_hidden(),
+            )
+            .a11y_hidden();
+        let positioned = if align_right {
+            row()
+                .w_full()
+                .justify_end()
+                .pr(14.0)
+                .absolute(0.0, tip_y)
+                .child(tip_card)
+        } else {
+            let left = (x_frac * 480.0 - 24.0).clamp(8.0, 400.0);
+            el().absolute(left, tip_y).child(tip_card)
+        };
+        plot_box = plot_box.child(positioned);
+    }
+
     col()
         .key(key)
         .role("img")
         .label(label.to_owned())
         .w_full()
         .gap(space::S1)
-        .child(canvas(shape).key("trend-canvas").w_full().h(PLOT_H))
+        .child(plot_box)
         .child(axis)
 }
 

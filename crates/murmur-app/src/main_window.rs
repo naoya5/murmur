@@ -122,6 +122,8 @@ pub struct Main {
     pub settings_ui: settings::State,
     /// The onboarding flow's step and its test field.
     pub onboarding: onboarding::State,
+    /// The day index currently hovered on the Home trend chart, if any.
+    pub home_hover: Option<usize>,
     /// The updater's status and the release on offer (the banner and the About tab read it).
     pub updates: updater::State,
     /// The release the last check found, with the artifact `install_update` needs.
@@ -184,6 +186,7 @@ impl Main {
             models: models::State::default(),
             settings_ui: settings::State::default(),
             onboarding: onboarding::State::default(),
+            home_hover: None,
             updates: updater::State::default(),
             release: None,
             toasts: Vec::new(),
@@ -919,37 +922,15 @@ fn sidebar(main: &Main, t: Tokens) -> El {
         .gap(3.0);
     for tab in Tab::ALL {
         let selected = main.tab() == tab;
-        let (label, icon_svg) = match tab {
-            Tab::Home => (
-                main.t().nav.home,
-                "M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8 M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
-            ),
-            Tab::History => (
-                main.t().nav.history,
-                "M12 6v6l4 2 M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z",
-            ),
-            Tab::Dictionary => (
-                main.t().nav.dictionary,
-                "M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20 M8 13h4 M10 7l3 6 M10 7l-3 6",
-            ),
-            Tab::Models => (
-                main.t().nav.models,
-                "M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12 M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17",
-            ),
-            Tab::Settings => (
-                main.t().nav.settings,
-                "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
-            ),
+        let (label, icon_kind) = match tab {
+            Tab::Home => (main.t().nav.home, ui::Icon::Home),
+            Tab::History => (main.t().nav.history, ui::Icon::History),
+            Tab::Dictionary => (main.t().nav.dictionary, ui::Icon::Dictionary),
+            Tab::Models => (main.t().nav.models, ui::Icon::Models),
+            Tab::Settings => (main.t().nav.settings, ui::Icon::Settings),
         };
         let icon_color = if selected { t.accent } else { t.ink3 };
-        let icon = rune::canvas(rune::Shape::new().view_box(24.0, 24.0).stroke_svg(
-            icon_svg,
-            1.75,
-            rune::LineCap::Round,
-            icon_color,
-        ))
-        .size(16.0, 16.0)
-        .a11y_hidden();
+        let icon = ui::icon(icon_kind, 16.0, icon_color);
         let mut item = row()
             .key(tab.key())
             .role("tab")

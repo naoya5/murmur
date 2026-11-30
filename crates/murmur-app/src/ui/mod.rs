@@ -16,14 +16,16 @@
 
 mod charts;
 mod controls;
+mod icons;
 mod overlays;
 mod primitives;
 
 pub use charts::{Bar, bar_chart, heatmap, trend_chart};
 pub use controls::{
-    Recorded, button, card_row, icon_button, key_recorder, link_row, note_row, number_field,
-    segmented, select, setting_row, tabs, toggle,
+    Recorded, button, card_row, icon_button, key_recorder, link_row, link_row_with_icon, note_row,
+    number_field, segmented, select, setting_row, setting_row_with_icon, tabs, toggle,
 };
+pub use icons::{Icon, icon, icon_badge};
 pub use overlays::{Banner, Confirm, Toast, sheet, toast_text, toasts, update_banner};
 pub use primitives::{
     alpha, badge, dot, empty_state, error_text, group, group_with_badge, hint, lang_badge, lead,

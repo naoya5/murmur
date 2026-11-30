@@ -323,14 +323,15 @@ fn recording_body(pill: &Pill, theme: &Palette, capsule: El, elapsed_ms: u64) ->
     if let Some(annotation) = pill.annotation {
         body = body.child(shot_mark(theme, annotation));
     }
-    body = body
-        .child(
-            text(format_clock(elapsed_ms))
-                .key("time")
-                .font(TextStyle::new(13.0, 600.0).features("'tnum' 1"))
-                .color(theme.ink),
-        )
-        .child(language_mark(pill, theme));
+    body = body.child(
+        text(format_clock(elapsed_ms))
+            .key("time")
+            .font(TextStyle::new(13.0, 600.0).features("'tnum' 1"))
+            .color(theme.ink),
+    );
+    if let Some(mark) = language_mark(pill, theme) {
+        body = body.child(mark);
+    }
     if let Some(annotation) = pill.annotation
         && annotation.screen_lost
     {
@@ -368,7 +369,9 @@ fn busy_body(pill: &Pill, theme: &Palette, capsule: El) -> El {
     if let Some(annotation) = pill.annotation {
         body = body.child(shot_mark(theme, annotation));
     }
-    body = body.child(language_mark(pill, theme));
+    if let Some(mark) = language_mark(pill, theme) {
+        body = body.child(mark);
+    }
     if let PillView::Refining { task } = &pill.view {
         body = body.child(
             text(t.refining(*task))
@@ -496,31 +499,22 @@ fn breathe_height(clock: f32, index: usize) -> f32 {
     (18.0 * scale.clamp(0.3, 1.0)).max(1.0)
 }
 
-/// The language mark: one round bead with `あ` or `A`, or the spoken and pasted pair of a
-/// translation recording.
-fn language_mark(pill: &Pill, theme: &Palette) -> El {
+/// The language mark: only shown for translation sessions (`JA -> EN`). Regular dictation keeps
+/// the capsule uncluttered without an `あ` / `A` badge.
+fn language_mark(pill: &Pill, theme: &Palette) -> Option<El> {
     if pill.refine == Some(RefineKind::Translate) {
-        return text("JA → EN")
-            .key("lang-pair")
-            .font(TextStyle::new(10.0, 600.0).tracking(0.3))
-            .color(theme.ink)
-            .h(22.0)
-            .px(7.0)
-            .radius(10.0)
-            .fill(rgb(255, 240, 225, 0.12));
+        return Some(
+            text("JA → EN")
+                .key("lang-pair")
+                .font(TextStyle::new(10.0, 600.0).tracking(0.3))
+                .color(theme.ink)
+                .h(22.0)
+                .px(7.0)
+                .radius(10.0)
+                .fill(rgb(255, 240, 225, 0.12)),
+        );
     }
-    let mark = match pill.language {
-        Language::Ja => "あ",
-        Language::En => "A",
-    };
-    text(mark)
-        .key("lang")
-        .font(TextStyle::new(11.0, 600.0))
-        .color(theme.ink)
-        .size(22.0, 22.0)
-        .radius(11.0)
-        .center()
-        .fill(rgb(255, 240, 225, 0.12))
+    None
 }
 
 /// The screen mark of an annotation recording: a bead and the pictures kept so far, yellow once
@@ -1037,7 +1031,7 @@ mod tests {
         }
         let rt = render(pill);
         assert_eq!(text_of(&rt, "time").as_deref(), Some("00:03"));
-        assert_eq!(text_of(&rt, "lang").as_deref(), Some("あ"));
+        assert_eq!(text_of(&rt, "lang"), None);
         assert!(rt.find("dot").is_some(), "the red dot is in the well");
         assert!(rt.find("wave").is_some());
         let (capsule, _) = rt.presented("capsule").expect("the capsule is drawn");
@@ -1087,7 +1081,7 @@ mod tests {
         pill.view = PillView::Transcribing;
         let rt = render(pill);
         assert_eq!(text_of(&rt, "time"), None, "no clock while a step runs");
-        assert_eq!(text_of(&rt, "lang").as_deref(), Some("あ"));
+        assert_eq!(text_of(&rt, "lang"), None);
         let wave = rt.find("wave").expect("the breathing wave is drawn");
         assert!(wave.0 > 0.0);
     }
@@ -1113,9 +1107,9 @@ mod tests {
         assert_eq!(
             text_of(&rt, "lang-pair"),
             None,
-            "a cleanup keeps the language mark"
+            "a cleanup shows no translation pair"
         );
-        assert_eq!(text_of(&rt, "lang").as_deref(), Some("あ"));
+        assert_eq!(text_of(&rt, "lang"), None);
     }
 
     #[test]
