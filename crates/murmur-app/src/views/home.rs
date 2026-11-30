@@ -1,14 +1,17 @@
-//! Home: the time speaking saved, the last two weeks, and the totals behind them.
+//! Home: the time speaking saved, the last two weeks, the totals behind them and the newest
+//! transcripts.
 //!
 //! A port of `src/views/Home.tsx`. The hero card carries the saved time and one bar a day for the
 //! last fortnight; the grid under it carries the running totals, the speaking rate, the median
-//! latency and the streak. The React screen also drew a 20 week heatmap; the bar chart already
-//! answers "how much, lately", so the heatmap is not ported (noted in the phase report).
+//! latency and the streak; the panel at the bottom previews the three newest transcripts, each
+//! with the one click that copies it. The React screen also drew a 20 week heatmap; the bar chart
+//! already answers "how much, lately", so the heatmap is not ported (noted in the phase report).
 
+use murmur_core::Language;
 use murmur_core::metrics::Dashboard;
-use rune::{El, col, row, text};
+use rune::{El, ScrollSpec, col, row, text};
 
-use crate::format::{duration_parts, format_duration, format_number};
+use crate::format::{duration_parts, format_duration, format_number, format_when};
 use crate::main_window::Main;
 use crate::theme::{Tokens, radius, space, text as type_};
 use crate::ui::{self, Bar};
@@ -70,7 +73,109 @@ pub fn view(main: &Main, t: Tokens) -> El {
         )));
     }
     screen = screen.child(hero(t, main, dashboard));
-    screen.child(totals(t, main, dashboard))
+    screen.child(
+        // The three sections together are taller than a short window, so the body scrolls; a
+        // scroll container needs a bounded height, which the screen's own `grow` gives it.
+        col()
+            .key("home-body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(space::S4)
+            .scroll(ScrollSpec::default())
+            .child(totals(t, main, dashboard))
+            .child(recent(t, main)),
+    )
+}
+
+/// The newest few transcripts, each with the copy that is the reason to look at them.
+fn recent(t: Tokens, main: &Main) -> El {
+    let s = main.t();
+    let Some(snapshot) = main.snapshot() else {
+        return col().key("home-recent").w_full();
+    };
+    if snapshot.recent.is_empty() {
+        return col().key("home-recent").w_full();
+    }
+    let ja_locale = s.locale.tight();
+    // A failed dictation has nothing to copy, so it is left out of the preview.
+    let rows: Vec<El> = snapshot
+        .recent
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let body = entry.text.clone()?;
+            let copy = body.clone();
+            let mut line = row()
+                .key("home-recent-line")
+                .w_full()
+                .items_center()
+                .gap(space::S3);
+            if let Some(language) = entry.language {
+                line = line.child(ui::lang_badge(
+                    t,
+                    language == Language::Ja,
+                    s.language_name(language),
+                ));
+            }
+            line = line
+                .child(
+                    text(format_when(entry.created_at_ms, ja_locale))
+                        .key("home-recent-when")
+                        .font(type_::NUMERIC_SMALL)
+                        .color(t.ink3),
+                )
+                .child(
+                    text(body)
+                        .key("home-recent-text")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(type_::BODY)
+                        .color(t.ink)
+                        .wrap()
+                        .max_lines(2),
+                )
+                .child(ui::icon_button(
+                    t,
+                    format!("home-recent-copy-{index}"),
+                    "⧉",
+                    s.common.copy,
+                    copy.is_empty(),
+                    move |main: &mut Main| main.copy(&copy),
+                ));
+            Some(
+                col()
+                    .key(format!("home-recent-{index}"))
+                    .w_full()
+                    .padding(space::S3)
+                    .child(line),
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        return col().key("home-recent").w_full();
+    }
+    col()
+        .key("home-recent")
+        .w_full()
+        .gap(space::S1)
+        .child(
+            row()
+                .key("home-recent-head")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(ui::section_header(t, s.home.recent.to_owned()))
+                .child(ui::button(
+                    t,
+                    "home-recent-all",
+                    s.home.recent_all,
+                    false,
+                    false,
+                    |main: &mut Main| main.set_tab(crate::main_window::Tab::History),
+                )),
+        )
+        .child(ui::panel(t).children(rows))
 }
 
 /// The hero card: the saved time, today's count and the last fortnight's bars.

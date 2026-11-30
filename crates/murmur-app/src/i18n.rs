@@ -91,6 +91,8 @@ pub struct HomeText {
     pub empty_title: &'static str,
     pub none_yet: &'static str,
     pub load_error: &'static str,
+    pub recent: &'static str,
+    pub recent_all: &'static str,
 }
 
 /// The History screen.
@@ -657,6 +659,8 @@ pub static EN: Strings = Strings {
         empty_title: "Nothing dictated yet",
         none_yet: "No data yet",
         load_error: "The dashboard could not be loaded.",
+        recent: "Recent",
+        recent_all: "See all",
     },
     history: HistoryText {
         title: "History",
@@ -976,6 +980,8 @@ pub static JA: Strings = Strings {
         empty_title: "まだ記録がありません",
         none_yet: "まだありません",
         load_error: "ダッシュボードを読み込めませんでした。",
+        recent: "最近の記録",
+        recent_all: "すべて見る",
     },
     history: HistoryText {
         title: "履歴",

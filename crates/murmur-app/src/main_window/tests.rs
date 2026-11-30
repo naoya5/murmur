@@ -254,6 +254,25 @@ fn home_shows_the_saved_time_the_totals_and_the_daily_chart() {
         text.contains('3'),
         "today's three dictations are on the screen"
     );
+    // The newest three are previewed with their copy button, and the preview stops at three.
+    assert!(
+        screen.has("home-recent-0"),
+        "the newest transcript is shown"
+    );
+    assert!(screen.has("home-recent-2"), "three of them");
+    assert!(!screen.has("home-recent-3"), "and no more than three");
+    assert!(
+        screen.has("home-recent-copy-0"),
+        "each row carries its own copy"
+    );
+}
+
+#[test]
+fn home_offers_no_preview_before_the_first_dictation() {
+    // No rows: the empty state stands in for the whole screen, preview included.
+    let screen = Screen::open("home-empty", &[]);
+    assert!(screen.has("screen-home"));
+    assert!(!screen.has("home-recent-0"), "nothing to preview yet");
 }
 
 #[test]
