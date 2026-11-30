@@ -186,14 +186,30 @@ fn microphone_step(main: &Main, t: Tokens) -> El {
             ));
         }
         Permission::NotDetermined => {
-            column = column.child(ui::button(
-                t,
-                "onboard-mic-allow",
-                s.onboarding.allow_mic,
-                true,
-                false,
-                |main: &mut Main| main.request_microphone(),
-            ));
+            column = column.child(
+                row()
+                    .key("onboard-mic-actions")
+                    .items_center()
+                    .gap(space::S2)
+                    .child(ui::button(
+                        t,
+                        "onboard-mic-allow",
+                        s.onboarding.allow_mic,
+                        true,
+                        false,
+                        |main: &mut Main| main.request_microphone(),
+                    ))
+                    .child(ui::button(
+                        t,
+                        "onboard-mic-open",
+                        s.settings.open_system_settings,
+                        false,
+                        false,
+                        |main: &mut Main| {
+                            main.open_pane(murmur_runtime::platform::macos::PrivacyPane::Microphone)
+                        },
+                    )),
+            );
         }
     }
     column

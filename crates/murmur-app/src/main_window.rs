@@ -434,12 +434,15 @@ impl Main {
         self.reload();
     }
 
-    /// Opens the System Settings pane of one permission.
+    /// Opens the System Settings pane of one permission and polls briefly for the grant.
     pub fn open_pane(&mut self, pane: PrivacyPane) {
         macos::open_privacy_pane(pane);
+        self.watch_permissions();
     }
 
-    /// Asks macOS for the microphone; the system prompt shows on the first ask.
+    /// Asks macOS for the microphone; the system prompt shows on the first ask. If macOS refuses
+    /// to show the prompt (still `NotDetermined`, common for unsigned/accessory dev runs), opens
+    /// the Microphone privacy pane so the user is never stuck.
     pub fn request_microphone(&mut self) {
         let Some(handle) = self.handle() else {
             // A headless window cannot show the prompt; the read still reports the state.
@@ -449,7 +452,15 @@ impl Main {
         task::spawn(async move {
             let answer = macos::request_microphone().await;
             tracing::info!(?answer, "microphone permission answered");
-            handle.update(move |main: &mut Main, _tx| main.reload());
+            if answer == macos::Permission::NotDetermined {
+                macos::open_privacy_pane(PrivacyPane::Microphone);
+            }
+            handle.update(move |main: &mut Main, _tx| {
+                main.reload();
+                if answer != macos::Permission::Granted {
+                    main.watch_permissions();
+                }
+            });
         });
     }
 
@@ -457,12 +468,41 @@ impl Main {
     pub fn request_accessibility(&mut self) {
         macos::request_accessibility();
         self.reload();
+        self.watch_permissions();
     }
 
     /// Asks macOS for Screen Recording, for the annotations experiment.
     pub fn request_screen_recording(&mut self) {
         macos::request_screen_recording();
         self.reload();
+        self.watch_permissions();
+    }
+
+    /// Re-reads permissions once a second for up to 30 s (G5) after opening a privacy pane, so a
+    /// grant in System Settings unlocks the Next button as soon as the user flips the switch.
+    fn watch_permissions(&self) {
+        let Some(handle) = self.handle() else {
+            return;
+        };
+        task::spawn(async move {
+            let mut last = (
+                macos::microphone_permission(),
+                macos::accessibility_trusted(),
+                macos::screen_recording_granted(),
+            );
+            for _ in 0..30 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let now = (
+                    macos::microphone_permission(),
+                    macos::accessibility_trusted(),
+                    macos::screen_recording_granted(),
+                );
+                if now != last {
+                    last = now;
+                    handle.update(|main: &mut Main, _tx| main.reload());
+                }
+            }
+        });
     }
 
     /// Transcribes a failed or recovered row again from its audio file.
