@@ -10,6 +10,22 @@ use crate::theme::{Tokens, rgb, space, text as type_};
 /// The height of the plot area, in points, above the day labels.
 pub const PLOT_H: f32 = 132.0;
 
+/// The diameter of the trend's glowing dot, in points.
+const DOT: f32 = 14.0;
+
+/// The space between the dot and its tip, and the tip's height, in points.
+const TIP_GAP: f32 = 6.0;
+const TIP_H: f32 = 40.0;
+
+/// A row that holds `child` at `fraction` (0..1) of the free space across it.
+fn at_fraction(fraction: f32, child: El) -> El {
+    let fraction = fraction.clamp(0.0, 1.0);
+    row()
+        .child(el().grow(fraction))
+        .child(child)
+        .child(el().grow(1.0 - fraction))
+}
+
 /// One column: a bar and the day it counts.
 pub struct Bar {
     /// The date, already formatted for its language.
@@ -102,21 +118,16 @@ pub fn trend_chart<S: 'static>(
             .stroke_path(&line, 4.0, LineCap::Round, rgb(255, 148, 60, 0.22))
             .stroke_path(&line, 1.8, LineCap::Round, rgb(255, 236, 214, 0.92));
 
-        // Active (hovered or latest) day indicator: vertical line + glowing amber dot.
+        // Active (hovered or latest) day indicator: a vertical line here, and the glowing dot as
+        // an element over the canvas. The view box stretches only across, so a dot drawn in it
+        // would come out as a wide oval.
         let ax = xs[active_idx];
         let ay = ys[active_idx];
-        shape = shape
-            .stroke(
-                vec![[ax, ay + 5.0], [ax, vh - pad_bottom]],
-                1.0,
-                rgb(255, 196, 138, 0.26),
-            )
-            .rounded_rect(
-                [ax - 7.0, ay - 7.0, 14.0, 14.0],
-                7.0,
-                rgb(255, 148, 60, 0.30),
-            )
-            .rounded_rect([ax - 3.5, ay - 3.5, 7.0, 7.0], 3.5, t.accent_hi);
+        shape = shape.stroke(
+            vec![[ax, ay + 5.0], [ax, vh - pad_bottom]],
+            1.0,
+            rgb(255, 196, 138, 0.26),
+        );
 
         if let Some(bar) = bars.get(active_idx) {
             tip = Some((ax / vw, ay, bar.value, bar.label.clone()));
@@ -189,12 +200,6 @@ pub fn trend_chart<S: 'static>(
 
     // Floating glass tooltip for the active day (value + date), mirroring `Charts.tsx`.
     if let Some((x_frac, ay, value, date_label)) = tip {
-        let tip_y = if ay < 42.0 {
-            ay + 12.0
-        } else {
-            (ay - 44.0).max(4.0)
-        };
-        let align_right = x_frac > 0.78;
         let tip_card = col()
             .key("trend-tip")
             .px(8.0)
@@ -216,18 +221,39 @@ pub fn trend_chart<S: 'static>(
                     .a11y_hidden(),
             )
             .a11y_hidden();
-        let positioned = if align_right {
-            row()
-                .w_full()
-                .justify_end()
-                .pr(14.0)
-                .absolute(0.0, tip_y)
-                .child(tip_card)
+        // The tip sits beside the dot on the side with more room, centred on it, so it never
+        // covers the line that runs into the dot.
+        let side = DOT + TIP_GAP;
+        let (left, right) = if x_frac > 0.5 {
+            (None, Some(side))
         } else {
-            let left = (x_frac * 480.0 - 24.0).clamp(8.0, 400.0);
-            el().absolute(left, tip_y).child(tip_card)
+            (Some(side), None)
         };
-        plot_box = plot_box.child(positioned);
+        let dot = el()
+            .key("trend-dot")
+            .w(DOT)
+            .h(DOT)
+            .radius(DOT * 0.5)
+            .fill(rgb(255, 148, 60, 0.30))
+            .items_center()
+            .justify_center()
+            .child(
+                el().w(DOT * 0.5)
+                    .h(DOT * 0.5)
+                    .radius(DOT * 0.25)
+                    .fill(t.accent_hi),
+            )
+            .child(tip_card.pin(left, Some(DOT * 0.5 - TIP_H * 0.5), right, None))
+            .a11y_hidden();
+        // The plot's width is known only after layout, so the dot sits in a row split by two
+        // growing spacers in the ratio `x_frac : 1 - x_frac`. The row is widened by half a dot on
+        // each side, which puts the dot's centre on the point exactly.
+        plot_box = plot_box.child(at_fraction(x_frac, dot).pin(
+            Some(-DOT * 0.5),
+            Some(ay - DOT * 0.5),
+            Some(-DOT * 0.5),
+            None,
+        ));
     }
 
     col()
