@@ -243,7 +243,10 @@ fn a_history_change_reloads_the_window() {
     // The path `RuneHost::history_changed` takes: the window re-reads its snapshot, so a row the
     // controller just wrote appears without the window being rebuilt.
     let mut screen = Screen::open("reload", &[]);
-    assert!(!screen.has("home-recent-0"), "nothing to preview yet");
+    assert!(
+        !screen.has("home-chart"),
+        "empty state before the first row"
+    );
     screen
         .services
         .store()
@@ -252,8 +255,8 @@ fn a_history_change_reloads_the_window() {
     screen.rt.update(|main: &mut Main, _tx| main.refresh());
     screen.settle();
     assert!(
-        screen.has("home-recent-0"),
-        "the new row reached the preview"
+        screen.has("home-chart"),
+        "the new row moved Home out of the empty state"
     );
     let total = screen
         .rt
@@ -306,25 +309,18 @@ fn home_shows_the_saved_time_the_totals_and_the_daily_chart() {
         text.contains('3'),
         "today's three dictations are on the screen"
     );
-    // The newest three are previewed with their copy button, and the preview stops at three.
     assert!(
-        screen.has("home-recent-0"),
-        "the newest transcript is shown"
-    );
-    assert!(screen.has("home-recent-2"), "three of them");
-    assert!(!screen.has("home-recent-3"), "and no more than three");
-    assert!(
-        screen.has("home-recent-copy-0"),
-        "each row carries its own copy"
+        !screen.has("home-recent"),
+        "Home keeps the original layout without a recent transcripts list"
     );
 }
 
 #[test]
 fn home_offers_no_preview_before_the_first_dictation() {
-    // No rows: the empty state stands in for the whole screen, preview included.
+    // No rows: the empty state stands in for the whole screen.
     let screen = Screen::open("home-empty", &[]);
     assert!(screen.has("screen-home"));
-    assert!(!screen.has("home-recent-0"), "nothing to preview yet");
+    assert!(!screen.has("home-chart"), "no chart before the first row");
 }
 
 #[test]

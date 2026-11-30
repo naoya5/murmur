@@ -64,8 +64,10 @@ pub fn view(main: &Main, t: Tokens) -> El {
     };
     let panel = col()
         .key("onboard-panel")
-        .w(540.0)
-        .h(520.0)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .max_h(640.0)
         .padding(space::S6)
         .gap(space::S4)
         .radius(radius::PANEL)
@@ -80,6 +82,8 @@ pub fn view(main: &Main, t: Tokens) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                .justify_center()
+                .items_center()
                 .gap(space::S3)
                 .scroll(rune::ScrollSpec::default())
                 .child(body),
@@ -89,33 +93,38 @@ pub fn view(main: &Main, t: Tokens) -> El {
         .key("onboard")
         .w_full()
         .h_full()
-        .center()
-        .padding(space::S6)
+        .justify_center()
+        .pt(36.0)
+        .px(space::S6)
+        .pb(space::S6)
         .child(panel)
 }
 
-/// The four progress dots, centered like the original `Onboarding.tsx`.
+/// The four progress dots, centered like `.onboard__steps` in `src/styles.css`.
 fn steps(t: Tokens, current: usize) -> El {
     let mut dots = row()
         .key("onboard-steps")
         .w_full()
         .justify_center()
         .items_center()
-        .gap(space::S2);
+        .gap(6.0)
+        .pt(space::S1)
+        .pb(space::S2);
     for index in 0..STEPS {
         let done = index < current;
         let here = index == current;
         dots = dots.child(
             el().key(format!("onboard-step-{index}"))
-                .h(3.0)
-                .w(28.0)
-                .radius(radius::FULL)
-                .fill(if done || here {
+                .h(6.0)
+                .w(if here { 20.0 } else { 6.0 })
+                .radius(3.0)
+                .fill(if here {
                     t.accent
+                } else if done {
+                    t.accent_line
                 } else {
                     t.fill_active
                 })
-                .opacity(if done { 0.55 } else { 1.0 })
                 .a11y_hidden(),
         );
     }
@@ -354,6 +363,7 @@ fn model_step(main: &Main, t: Tokens) -> El {
     let mut rows = col()
         .key("onboard-model-rows")
         .w_full()
+        .max_w(460.0)
         .padding(space::S3)
         .gap(space::S2)
         .radius(radius::SM)
@@ -629,6 +639,8 @@ fn footer(main: &Main, t: Tokens) -> El {
     row()
         .key("onboard-footer")
         .w_full()
+        .pt(space::S4)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
         .items_center()
         .justify_between()
         .child(if step > 0 {

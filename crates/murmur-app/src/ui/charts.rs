@@ -243,8 +243,8 @@ pub fn trend_chart<S: 'static>(
 /// 20-week activity heatmap (up to 140 days, 20 columns of 7 rows, Sunday on top), matching
 /// `Heatmap` in `src/components/Charts.tsx`.
 pub fn heatmap(t: Tokens, key: &'static str, label: &str, days: &[DayPoint], ja: bool) -> El {
-    let cell = 11.0_f32;
-    let gap = 3.0_f32;
+    let cell = 16.0_f32;
+    let gap = 4.0_f32;
     let step = cell + gap;
     let offset = days
         .first()
@@ -294,11 +294,11 @@ pub fn heatmap(t: Tokens, key: &'static str, label: &str, days: &[DayPoint], ja:
     }
 
     let grid_w = (col_count as f32 * step - gap).max(cell);
-    let mut month_row = el().key("heatmap-months").w(grid_w).h(14.0);
+    let mut month_row = el().key("heatmap-months").w(grid_w).h(18.0);
     for (col_idx, m_label) in months {
         month_row = month_row.child(
             text(m_label)
-                .font(type_::CAPTION)
+                .font(type_::SMALL)
                 .color(t.ink3)
                 .absolute(col_idx as f32 * step, 0.0)
                 .a11y_hidden(),

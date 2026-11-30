@@ -5,7 +5,7 @@
 
 use rune::{Color, El, LineCap, Shape, canvas, el};
 
-use crate::theme::{Tokens, radius};
+use crate::theme::Tokens;
 
 /// The Lucide icons used across Murmur's views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,14 +123,14 @@ pub fn icon(kind: Icon, size: f32, color: Color) -> El {
     .a11y_hidden()
 }
 
-/// The 48x48 ember glass icon tile at the top of each Onboarding step.
+/// The 60x60 ember glass icon tile at the top of each Onboarding step, matching `.onboard__icon`.
 pub fn icon_badge(t: Tokens, kind: Icon) -> El {
     el().key("onboard-icon")
-        .size(48.0, 48.0)
+        .size(60.0, 60.0)
         .center()
-        .radius(radius::CARD)
+        .radius(18.0)
         .fill(t.accent_soft)
         .border(1.0, t.accent_line)
-        .child(icon(kind, 22.0, t.accent))
+        .child(icon(kind, 26.0, t.accent_hi))
         .a11y_hidden()
 }

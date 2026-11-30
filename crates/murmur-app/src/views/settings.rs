@@ -1131,19 +1131,33 @@ fn about(main: &Main, t: Tokens) -> El {
         ui::card_row(t, "about-engine", s.settings.engine, engine),
         ui::card_row(t, "about-schema", s.settings.schema, schema),
     ];
-    let mut licenses = col().key("about-licenses").w_full().gap(space::S1);
+    let mut license_rows = vec![license_row(
+        t,
+        "about-license-speech-cpp",
+        "speech.cpp",
+        "MIT",
+        None,
+    )];
     for entry in CATALOG {
-        let line = match format_attribution(entry.attribution, entry.license) {
-            Some(credit) => format!("{}: {credit}", entry.display_name),
-            None => format!("{}: {}", entry.display_name, entry.license),
+        let detail = match format_attribution(entry.attribution, entry.license) {
+            Some(credit) => format!("{}. {credit}", entry.license),
+            None => entry.license.to_owned(),
         };
-        licenses = licenses.child(
-            text(line)
-                .key(format!("about-license-{}", entry.id))
-                .font(type_::CAPTION)
-                .color(t.ink3),
-        );
+        license_rows.push(license_row(
+            t,
+            format!("about-license-{}", entry.id),
+            entry.display_name,
+            &detail,
+            Some(entry.repository),
+        ));
     }
+    license_rows.push(license_row(
+        t,
+        "about-license-lucide",
+        "Lucide",
+        "ISC",
+        None,
+    ));
     let onboarding = ui::link_row_with_icon(
         t,
         Some(ui::Icon::Info),
@@ -1169,7 +1183,43 @@ fn about(main: &Main, t: Tokens) -> El {
         .child(ui::group(t, Some(s.settings.about), credits))
         .child(updates_group(main, t))
         .child(ui::padded_panel(t).child(onboarding))
-        .child(ui::group(t, None, vec![licenses]))
+        .child(ui::group(t, Some(s.models.license), license_rows))
+}
+
+/// One license attribution row inside the About tab's license group.
+fn license_row(
+    t: Tokens,
+    key: impl Into<String>,
+    name: &str,
+    detail: &str,
+    repo: Option<&str>,
+) -> El {
+    let mut item = col()
+        .key(key)
+        .w_full()
+        .padding(space::S3)
+        .gap(2.0)
+        .child(
+            text(name.to_owned())
+                .font(type_::BODY_STRONG)
+                .color(t.ink)
+                .wrap(),
+        )
+        .child(
+            text(detail.to_owned())
+                .font(type_::SMALL)
+                .color(t.ink2)
+                .wrap(),
+        );
+    if let Some(repo) = repo {
+        item = item.child(
+            text(repo.to_owned())
+                .font(type_::CAPTION)
+                .color(t.ink3)
+                .wrap(),
+        );
+    }
+    item
 }
 
 /// The About tab's update group: the status, the check button, the install button and the notes.
