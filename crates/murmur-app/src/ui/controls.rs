@@ -89,18 +89,25 @@ pub fn icon_button<S: 'static>(
 pub fn toggle(t: Tokens, on: bool) -> El {
     let (w, h, k) = (36.0, 20.0, 16.0);
     let inset = (h - k) / 2.0;
-    el().key("switch")
+    let mut track = el()
+        .key("switch")
         .size(w, h)
         .radius(radius::FULL)
-        .fill(if on { t.accent } else { t.fill_active })
         .border(1.0, if on { t.accent_line } else { t.hairline })
-        .motion(Spring::new(0.34, 0.9))
+        .motion(Spring::new(0.34, 0.9));
+    track = if on {
+        track.gradient(t.accent_hi, t.accent_lo)
+    } else {
+        track.fill(t.fill_active)
+    };
+    track
         .child(
             el().key("knob")
                 .size(k, k)
                 .absolute(if on { w - k - inset } else { inset }, inset)
                 .radius(radius::FULL)
-                .fill(if on { t.accent_ink } else { t.ink2 })
+                .fill(crate::theme::rgb(255, 250, 244, 0.96))
+                .shadow(1.0, 3.0, t.shadow)
                 .lead(Spring::new(0.3, 0.8), Spring::new(0.3, 0.85))
                 .a11y_hidden(),
         )
@@ -302,10 +309,20 @@ pub fn key_recorder<S: 'static>(
     } else {
         for (index, token) in tokens.into_iter().enumerate() {
             face = face.child(
-                text(token)
-                    .key(format!("key-{index}"))
-                    .font(type_::NUMERIC_SMALL)
-                    .color(t.ink)
+                el().key(format!("key-{index}"))
+                    .h(20.0)
+                    .min_w(20.0)
+                    .px(5.0)
+                    .center()
+                    .radius(5.0)
+                    .fill(t.fill)
+                    .border(1.0, t.hairline)
+                    .child(
+                        text(token)
+                            .font(type_::NUMERIC_SMALL)
+                            .color(t.ink)
+                            .a11y_hidden(),
+                    )
                     .a11y_hidden(),
             );
         }
@@ -482,15 +499,18 @@ pub fn tabs<S: 'static>(
                 .focusable(true)
                 .h(34.0)
                 .px(space::S3)
+                .justify_between()
                 .items_center()
-                .gap(space::S1)
-                .radius(radius::SM)
-                .hover(t.fill)
                 .on_press(move |s: &mut S| pick(s, index))
+                .child(el().h(2.0).a11y_hidden())
                 .child(
                     text((*option).to_owned())
                         .key("label")
-                        .font(type_::SMALL)
+                        .font(if chosen {
+                            type_::BODY_STRONG
+                        } else {
+                            type_::BODY
+                        })
                         .color(if chosen { t.ink } else { t.ink2 })
                         .a11y_hidden(),
                 )

@@ -19,15 +19,15 @@ mod controls;
 mod overlays;
 mod primitives;
 
-pub use charts::{Bar, bar_chart};
+pub use charts::{Bar, bar_chart, heatmap, trend_chart};
 pub use controls::{
     Recorded, button, card_row, icon_button, key_recorder, link_row, note_row, number_field,
     segmented, select, setting_row, tabs, toggle,
 };
 pub use overlays::{Banner, Confirm, Toast, sheet, toast_text, toasts, update_banner};
 pub use primitives::{
-    alpha, badge, dot, empty_state, error_text, group, hint, lang_badge, lead, padded_panel, panel,
-    progress, rule, section_header, status_pill, view_header,
+    alpha, badge, dot, empty_state, error_text, group, group_with_badge, hint, lang_badge, lead,
+    padded_panel, panel, progress, rule, section_header, status_pill, view_header,
 };
 
 use rune_kit::Kit;

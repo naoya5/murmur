@@ -294,7 +294,14 @@ fn home_shows_the_saved_time_the_totals_and_the_daily_chart() {
         "the characters card is drawn"
     );
     assert!(screen.has("home-chart"), "the daily chart is drawn");
-    assert!(screen.has("bar-13"), "the chart has a bar for each day");
+    assert!(
+        screen.has("trend-canvas"),
+        "the trend spline canvas is drawn"
+    );
+    assert!(
+        screen.has("home-heatmap"),
+        "the 20-week activity heatmap is drawn"
+    );
     assert!(
         text.contains('3'),
         "today's three dictations are on the screen"

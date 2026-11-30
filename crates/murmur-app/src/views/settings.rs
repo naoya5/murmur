@@ -567,93 +567,38 @@ fn recording(main: &Main, t: Tokens) -> El {
         ),
     ));
     let recording_group = ui::group(t, Some(s.settings.recording), rows);
-    col()
+    let mut panel = col()
         .key("settings-tab-panel")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(space::S4)
         .scroll(rune::ScrollSpec::default())
-        .child(recording_group)
-        .child(experimental(main, t))
+        .child(recording_group);
+    for group in experimental_groups(main, t) {
+        panel = panel.child(group);
+    }
+    panel
 }
 
-/// The Experimental group: annotations, cleanup and translation, each off by default.
-fn experimental(main: &Main, t: Tokens) -> El {
+/// The three Experimental cards: annotations, cleanup and translation, each in its own group
+/// matching the original Settings layout.
+fn experimental_groups(main: &Main, t: Tokens) -> Vec<El> {
     let s = main.t();
     let settings = main.settings();
-    let mut rows: Vec<El> = vec![ui::note_row(
-        t,
-        "settings-experimental-title",
-        s.settings.experimental_title.to_owned(),
-    )];
-    rows.push(switch_row(
-        t,
-        "settings-refine",
-        s.settings.refine,
-        Some(s.settings.refine_hint),
-        settings.refine_enabled,
-        |settings, on| settings.refine_enabled = on,
-    ));
-    if settings.refine_enabled {
-        rows.push(switch_row(
-            t,
-            "settings-refine-lists",
-            s.settings.refine_lists,
-            Some(s.settings.refine_lists_hint),
-            settings.refine_lists,
-            |settings, on| settings.refine_lists = on,
-        ));
-        rows.push(cleanup_model_row(main, t));
-        rows.push(ui::note_row(
-            t,
-            "settings-refine-note",
-            s.settings.refine_note.to_owned(),
-        ));
-    }
-    rows.push(switch_row(
-        t,
-        "settings-translate",
-        s.settings.translate,
-        Some(s.settings.translate_hint),
-        settings.translate_enabled,
-        |settings, on| settings.translate_enabled = on,
-    ));
-    if settings.translate_enabled {
-        let translate = settings.translate_hotkey.clone();
-        rows.push(recorder_row(
-            t,
-            main,
-            "settings-translate-hotkey",
-            s.settings.translate_hotkey,
-            s.settings.translate_hotkey_hint,
-            Some(&translate),
-            Recorder::Translate,
-            false,
-            |main: &mut Main, recorded: Option<String>| {
-                if let Some(accelerator) = recorded {
-                    main.save(move |settings| settings.translate_hotkey = accelerator);
-                }
-            },
-        ));
-        rows.push(translate_models_row(main, t));
-        rows.push(ui::note_row(
-            t,
-            "settings-translate-note",
-            s.settings.translate_note.to_owned(),
-        ));
-    }
-    rows.push(switch_row(
+
+    // 1. Screen annotations (with the Experimental header + badge).
+    let mut ann_rows = vec![switch_row(
         t,
         "settings-annotations",
         s.settings.annotations_toggle,
         Some(s.settings.annotations_hint),
         settings.annotations_enabled,
         |settings, on| settings.annotations_enabled = on,
-    ));
+    )];
     if settings.annotations_enabled {
         let annotations = settings.annotations_hotkey.clone();
-        rows.push(recorder_row(
+        ann_rows.push(recorder_row(
             t,
             main,
             "settings-annotations-hotkey",
@@ -668,8 +613,8 @@ fn experimental(main: &Main, t: Tokens) -> El {
                 }
             },
         ));
-        rows.push(annotations_permission_row(main, t));
-        rows.push(row_plain(
+        ann_rows.push(annotations_permission_row(main, t));
+        ann_rows.push(row_plain(
             t,
             "settings-annotations-retention",
             s.settings.annotations_retention,
@@ -687,13 +632,87 @@ fn experimental(main: &Main, t: Tokens) -> El {
                 },
             ),
         ));
-        rows.push(ui::note_row(
+    }
+    ann_rows.push(ui::note_row(
+        t,
+        "settings-annotations-note",
+        s.settings.annotations_storage_note.to_owned(),
+    ));
+    let ann_group = ui::group_with_badge(
+        t,
+        Some(s.settings.experimental_title),
+        Some(ui::badge(
             t,
-            "settings-annotations-note",
-            s.settings.annotations_storage_note.to_owned(),
+            "settings-experimental-badge",
+            s.settings.experimental_badge,
+            crate::theme::Tone::Accent,
+        )),
+        ann_rows,
+    );
+
+    // 2. Cleanup (LLM).
+    let mut refine_rows = vec![switch_row(
+        t,
+        "settings-refine",
+        s.settings.refine,
+        Some(s.settings.refine_hint),
+        settings.refine_enabled,
+        |settings, on| settings.refine_enabled = on,
+    )];
+    if settings.refine_enabled {
+        refine_rows.push(cleanup_model_row(main, t));
+        refine_rows.push(switch_row(
+            t,
+            "settings-refine-lists",
+            s.settings.refine_lists,
+            Some(s.settings.refine_lists_hint),
+            settings.refine_lists,
+            |settings, on| settings.refine_lists = on,
         ));
     }
-    ui::group(t, Some(s.settings.experimental_badge), rows)
+    refine_rows.push(ui::note_row(
+        t,
+        "settings-refine-note",
+        s.settings.refine_note.to_owned(),
+    ));
+    let refine_group = ui::group(t, None, refine_rows);
+
+    // 3. Translation (JA -> EN).
+    let mut translate_rows = vec![switch_row(
+        t,
+        "settings-translate",
+        s.settings.translate,
+        Some(s.settings.translate_hint),
+        settings.translate_enabled,
+        |settings, on| settings.translate_enabled = on,
+    )];
+    if settings.translate_enabled {
+        let translate = settings.translate_hotkey.clone();
+        translate_rows.push(recorder_row(
+            t,
+            main,
+            "settings-translate-hotkey",
+            s.settings.translate_hotkey,
+            s.settings.translate_hotkey_hint,
+            Some(&translate),
+            Recorder::Translate,
+            false,
+            |main: &mut Main, recorded: Option<String>| {
+                if let Some(accelerator) = recorded {
+                    main.save(move |settings| settings.translate_hotkey = accelerator);
+                }
+            },
+        ));
+        translate_rows.push(translate_models_row(main, t));
+    }
+    translate_rows.push(ui::note_row(
+        t,
+        "settings-translate-note",
+        s.settings.translate_note.to_owned(),
+    ));
+    let translate_group = ui::group(t, None, translate_rows);
+
+    vec![ann_group, refine_group, translate_group]
 }
 
 /// Whether the cleanup model is on this Mac, and why its sidecar did not start.

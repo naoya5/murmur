@@ -126,6 +126,16 @@ pub fn section_header(t: Tokens, title: impl Into<String>) -> El {
 
 /// A titled group: the header, then one card holding `rows` with a hairline between them.
 pub fn group(t: Tokens, title: Option<&str>, rows: impl IntoIterator<Item = El>) -> El {
+    group_with_badge(t, title, None, rows)
+}
+
+/// A titled group with an optional badge next to the section title (such as Experimental).
+pub fn group_with_badge(
+    t: Tokens,
+    title: Option<&str>,
+    badge_el: Option<El>,
+    rows: impl IntoIterator<Item = El>,
+) -> El {
     let rows: Vec<El> = rows.into_iter().collect();
     let count = rows.len();
     let mut card = panel(t);
@@ -149,7 +159,15 @@ pub fn group(t: Tokens, title: Option<&str>, rows: impl IntoIterator<Item = El>)
         .w_full()
         .gap(space::S2);
     if let Some(title) = title {
-        column = column.child(section_header(t, title));
+        let mut head = row()
+            .key("group-head")
+            .items_center()
+            .gap(space::S2)
+            .child(section_header(t, title));
+        if let Some(badge_el) = badge_el {
+            head = head.child(badge_el);
+        }
+        column = column.child(head);
     }
     column.child(card)
 }

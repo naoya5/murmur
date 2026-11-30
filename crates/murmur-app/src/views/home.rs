@@ -20,7 +20,7 @@ use crate::ui::{self, Bar};
 pub fn view(main: &Main, t: Tokens) -> El {
     let s = main.t();
     let hotkey = crate::hotkey::display_accelerator(&main.settings().hotkey);
-    let mut screen = col()
+    let screen = col()
         .key("screen-home")
         .w_full()
         .grow(1.0)
@@ -72,10 +72,7 @@ pub fn view(main: &Main, t: Tokens) -> El {
             Some(&s.home_empty_body(&hotkey)),
         )));
     }
-    screen = screen.child(hero(t, main, dashboard));
     screen.child(
-        // The three sections together are taller than a short window, so the body scrolls; a
-        // scroll container needs a bounded height, which the screen's own `grow` gives it.
         col()
             .key("home-body")
             .w_full()
@@ -83,7 +80,9 @@ pub fn view(main: &Main, t: Tokens) -> El {
             .min_h(0.0)
             .gap(space::S4)
             .scroll(ScrollSpec::default())
+            .child(hero(t, main, dashboard))
             .child(totals(t, main, dashboard))
+            .child(activity(t, main, dashboard))
             .child(recent(t, main)),
     )
 }
@@ -198,8 +197,7 @@ fn hero(t: Tokens, main: &Main, dashboard: &Dashboard) -> El {
     }
     let summary = col()
         .key("hero-summary")
-        .grow(1.0)
-        .min_w(0.0)
+        .w_full()
         .gap(space::S2)
         .child(
             row()
@@ -229,18 +227,16 @@ fn hero(t: Tokens, main: &Main, dashboard: &Dashboard) -> El {
             .key("hero-sub")
             .font(type_::SMALL)
             .color(t.ink3)
-            .wrap()
-            .max_w(320.0),
+            .wrap(),
         );
     let chart = col()
         .key("hero-chart")
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
+        .w_full()
         .gap(space::S2)
-        .padding(space::S3)
+        .padding(space::S4)
         .radius(radius::CARD)
         .fill(t.well)
+        .border(1.0, t.hairline)
         .child(
             row()
                 .key("chart-head")
@@ -262,16 +258,16 @@ fn hero(t: Tokens, main: &Main, dashboard: &Dashboard) -> El {
                         .a11y_hidden(),
                 ),
         )
-        .child(ui::bar_chart(
+        .child(ui::trend_chart(
             t,
             "home-chart",
             &format!("{}, {}", s.home.last_14, s.home.per_day),
             &bars(dashboard),
         ));
-    row()
+    col()
         .key("hero")
         .w_full()
-        .gap(space::S5)
+        .gap(space::S4)
         .padding(space::S5)
         .fill(t.card())
         .radius(radius::CARD)
@@ -326,75 +322,136 @@ fn totals(t: Tokens, main: &Main, dashboard: &Dashboard) -> El {
     } else {
         None
     };
-    let mut grid = row().key("home-totals").w_full().gap(space::S3);
-    grid = grid.child(stat(
-        t,
-        "stat-sessions",
-        s.home.sessions,
-        &format_number(u64::from(dashboard.total_sessions), ja),
-        None,
-    ));
-    grid = grid.child(stat(
-        t,
-        "stat-words",
-        s.home.words,
-        &format_number(u64::from(dashboard.total_latin_words), ja),
-        None,
-    ));
-    grid = grid.child(stat(
-        t,
-        "stat-characters",
-        s.home.characters,
-        &format_number(u64::from(dashboard.total_cjk_chars), ja),
-        None,
-    ));
-    grid = grid.child(stat(
-        t,
-        "stat-rate",
-        s.home.speaking_rate,
-        &rate_value,
-        rate_unit,
-    ));
-    grid = grid.child(stat(
-        t,
-        "stat-latency",
-        s.home.latency,
-        &match dashboard.median_latency_ms {
-            Some(ms) => format_number(ms, ja),
-            None => "-".to_owned(),
-        },
-        dashboard.median_latency_ms.map(|_| s.units.ms),
-    ));
-    grid = grid.child(stat(
-        t,
-        "stat-streak",
-        s.home.streak,
-        &format_number(u64::from(dashboard.streak_days), ja),
-        Some(if dashboard.streak_days == 1 {
-            s.home.day
-        } else {
-            s.home.days
-        }),
-    ));
+    let row_top = row()
+        .key("home-totals-top")
+        .w_full()
+        .gap(space::S3)
+        .child(stat(
+            t,
+            "stat-sessions",
+            s.home.sessions,
+            &format_number(u64::from(dashboard.total_sessions), ja),
+            None,
+            None,
+        ))
+        .child(stat(
+            t,
+            "stat-words",
+            s.home.words,
+            &format_number(u64::from(dashboard.total_latin_words), ja),
+            None,
+            None,
+        ))
+        .child(stat(
+            t,
+            "stat-characters",
+            s.home.characters,
+            &format_number(u64::from(dashboard.total_cjk_chars), ja),
+            None,
+            None,
+        ));
+    let rate_sub = match (rate_ja, rate_en) {
+        (Some(_), Some(en)) => Some(format!("{} {}", format_number(en as u64, ja), s.home.wpm)),
+        _ => None,
+    };
+    let row_bottom = row()
+        .key("home-totals-bottom")
+        .w_full()
+        .gap(space::S3)
+        .child(stat(
+            t,
+            "stat-rate",
+            s.home.speaking_rate,
+            &rate_value,
+            rate_unit,
+            rate_sub.as_deref(),
+        ))
+        .child(stat(
+            t,
+            "stat-latency",
+            s.home.latency,
+            &match dashboard.median_latency_ms {
+                Some(ms) => format_number(ms, ja),
+                None => "-".to_owned(),
+            },
+            dashboard.median_latency_ms.map(|_| s.units.ms),
+            Some(s.home.latency_hint),
+        ))
+        .child(stat(
+            t,
+            "stat-streak",
+            s.home.streak,
+            &format_number(u64::from(dashboard.streak_days), ja),
+            Some(if dashboard.streak_days == 1 {
+                s.home.day
+            } else {
+                s.home.days
+            }),
+            None,
+        ));
     col()
         .key("home-grid")
         .w_full()
         .gap(space::S3)
-        .child(grid)
-        .child(ui::hint(
+        .child(row_top)
+        .child(row_bottom)
+}
+
+/// The 20-week activity heatmap card under the stats grid.
+fn activity(t: Tokens, main: &Main, dashboard: &Dashboard) -> El {
+    let s = main.t();
+    let ja = s.locale.tight();
+    col()
+        .key("home-activity")
+        .w_full()
+        .gap(space::S3)
+        .padding(space::S4)
+        .radius(radius::CARD)
+        .fill(t.card())
+        .border(1.0, t.card_border())
+        .child(
+            row()
+                .key("activity-head")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(s.home.activity.to_owned())
+                        .key("activity-title")
+                        .font(type_::SMALL)
+                        .color(t.ink),
+                )
+                .child(
+                    text(s.home.last_weeks.to_owned())
+                        .key("activity-meta")
+                        .font(type_::CAPTION)
+                        .color(t.ink3),
+                ),
+        )
+        .child(ui::heatmap(
             t,
-            format!("{} · {}", s.home.latency_hint, s.home.none_yet),
+            "home-heatmap",
+            &format!("{}, {}", s.home.activity, s.home.last_weeks),
+            &dashboard.heatmap,
+            ja,
         ))
 }
 
 /// One totals card.
-fn stat(t: Tokens, key: &'static str, label: &str, value: &str, unit: Option<&str>) -> El {
-    col()
+fn stat(
+    t: Tokens,
+    key: &'static str,
+    label: &str,
+    value: &str,
+    unit: Option<&str>,
+    sub: Option<&str>,
+) -> El {
+    let mut card = col()
         .key(key)
         .grow(1.0)
         .min_w(0.0)
         .gap(space::S1)
-        .padding(space::S3)
+        .padding(space::S4)
         .radius(radius::CARD)
         .fill(t.card())
         .border(1.0, t.card_border())
@@ -421,7 +478,16 @@ fn stat(t: Tokens, key: &'static str, label: &str, value: &str, unit: Option<&st
                         .font(type_::CAPTION)
                         .color(t.ink3)
                 })),
-        )
+        );
+    if let Some(sub) = sub {
+        card = card.child(
+            text(sub.to_owned())
+                .key("stat-sub")
+                .font(type_::CAPTION)
+                .color(t.ink3),
+        );
+    }
+    card
 }
 
 #[cfg(test)]

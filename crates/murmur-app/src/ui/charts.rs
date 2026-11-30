@@ -1,16 +1,14 @@
-//! The Home screen's chart: one bar a day, hand drawn on `rune` elements.
-//!
-//! A port of `src/components/Charts.tsx`'s `Trend` onto elements rather than SVG paths: the app
-//! still adds no chart library, and a bar is a box a headless test can measure. The CSS drew a
-//! line of light over an amber haze; a bar per day reads better at the sizes the panel has and
-//! costs one element instead of a path, a gradient and a blur.
+//! The Home screen's charts: the 14-day smooth trend spline and the 20-week activity heatmap,
+//! matching the original React `src/components/Charts.tsx` hand-drawn visuals on `rune` canvases.
 
-use rune::{Align, El, col, el, row, text};
+use chrono::{Datelike, NaiveDate};
+use murmur_core::metrics::DayPoint;
+use rune::{Align, Color, El, LineCap, Path, Shape, canvas, col, el, row, text};
 
-use crate::theme::{Tokens, space, text as type_};
+use crate::theme::{Tokens, rgb, space, text as type_};
 
 /// The height of the plot area, in points, above the day labels.
-pub const PLOT_H: f32 = 96.0;
+pub const PLOT_H: f32 = 132.0;
 
 /// One column: a bar and the day it counts.
 pub struct Bar {
@@ -19,6 +17,247 @@ pub struct Bar {
     pub value: u32,
     /// What the bar shows as a sentence, for assistive technology and a test.
     pub detail: String,
+}
+
+/// Smooth monotone-ish cubic spline over the last 14 days, with an amber haze underneath and
+/// a glowing dot on the latest day, matching `Trend` in `src/components/Charts.tsx`.
+pub fn trend_chart(t: Tokens, key: &'static str, label: &str, bars: &[Bar]) -> El {
+    let vw = 480.0_f32;
+    let vh = PLOT_H;
+    let pad_top = 16.0_f32;
+    let pad_bottom = 6.0_f32;
+    let pad_x = 8.0_f32;
+    let n = bars.len();
+
+    let mut shape = Shape::new().view_box(vw, vh);
+    if n > 0 {
+        let max = bars.iter().map(|b| b.value).max().unwrap_or(0).max(1) as f32;
+        let span = (vw - pad_x * 2.0).max(1.0);
+        let x_at = |i: usize| -> f32 {
+            if n == 1 {
+                vw * 0.5
+            } else {
+                pad_x + (i as f32 / (n - 1) as f32) * span
+            }
+        };
+        let y_at =
+            |v: u32| -> f32 { pad_top + (1.0 - v as f32 / max) * (vh - pad_top - pad_bottom) };
+
+        let xs: Vec<f32> = (0..n).map(x_at).collect();
+        let ys: Vec<f32> = bars.iter().map(|b| y_at(b.value)).collect();
+
+        // Subtle horizontal mid-line and baseline.
+        let mid_y = (pad_top + vh - pad_bottom) * 0.5;
+        shape = shape
+            .stroke(
+                vec![[pad_x, mid_y], [vw - pad_x, mid_y]],
+                1.0,
+                rgb(255, 238, 220, 0.05),
+            )
+            .stroke(
+                vec![[pad_x, vh - pad_bottom], [vw - pad_x, vh - pad_bottom]],
+                1.0,
+                rgb(255, 238, 220, 0.08),
+            );
+
+        // Smooth cubic path (tension 0.22, vertically clamped so curves never dip below baseline).
+        let clamp_y = |y: f32| y.clamp(pad_top, vh - pad_bottom);
+        let mut line = Path::new().move_to([xs[0], ys[0]]);
+        let mut area = Path::new().move_to([xs[0], ys[0]]);
+        for i in 0..n.saturating_sub(1) {
+            let x0 = xs[i.saturating_sub(1)];
+            let y0 = ys[i.saturating_sub(1)];
+            let x1 = xs[i];
+            let y1 = ys[i];
+            let x2 = xs[i + 1];
+            let y2 = ys[i + 1];
+            let x3 = xs[(i + 2).min(n - 1)];
+            let y3 = ys[(i + 2).min(n - 1)];
+            let tension = 0.22;
+            let c1 = [x1 + (x2 - x0) * tension, clamp_y(y1 + (y2 - y0) * tension)];
+            let c2 = [x2 - (x3 - x1) * tension, clamp_y(y2 - (y3 - y1) * tension)];
+            line = line.cubic_to(c1, c2, [x2, y2]);
+            area = area.cubic_to(c1, c2, [x2, y2]);
+        }
+        area = area
+            .line_to([xs[n - 1], vh - pad_bottom])
+            .line_to([xs[0], vh - pad_bottom])
+            .close();
+
+        // Layered warm amber haze under the curve + luminous ember line.
+        shape = shape
+            .fill_path(&area, rgb(255, 148, 60, 0.14))
+            .stroke_path(&line, 4.0, LineCap::Round, rgb(255, 148, 60, 0.22))
+            .stroke_path(&line, 1.8, LineCap::Round, rgb(255, 236, 214, 0.92));
+
+        // Active (latest) day indicator: subtle vertical line + glowing amber dot.
+        let lx = xs[n - 1];
+        let ly = ys[n - 1];
+        shape = shape
+            .stroke(
+                vec![[lx, ly + 5.0], [lx, vh - pad_bottom]],
+                1.0,
+                rgb(255, 196, 138, 0.22),
+            )
+            .rounded_rect(
+                [lx - 7.0, ly - 7.0, 14.0, 14.0],
+                7.0,
+                rgb(255, 148, 60, 0.28),
+            )
+            .rounded_rect([lx - 3.5, ly - 3.5, 7.0, 7.0], 3.5, t.accent_hi);
+    }
+
+    let first_label = bars.first().map(|b| b.label.clone()).unwrap_or_default();
+    let mid_label = bars
+        .get(n / 2)
+        .filter(|_| n > 2)
+        .map(|b| b.label.clone())
+        .unwrap_or_default();
+    let last_label = bars
+        .last()
+        .filter(|_| n > 1)
+        .map(|b| b.label.clone())
+        .unwrap_or_default();
+
+    let mut axis = row()
+        .key("plot-axis")
+        .w_full()
+        .justify_between()
+        .px(4.0)
+        .child(
+            text(first_label)
+                .key("axis-first")
+                .font(type_::CAPTION)
+                .color(t.ink3)
+                .a11y_hidden(),
+        );
+    if !mid_label.is_empty() {
+        axis = axis.child(
+            text(mid_label)
+                .key("axis-mid")
+                .font(type_::CAPTION)
+                .color(t.ink3)
+                .a11y_hidden(),
+        );
+    }
+    if !last_label.is_empty() {
+        axis = axis.child(
+            text(last_label)
+                .key("axis-last")
+                .font(type_::CAPTION)
+                .color(t.ink3)
+                .a11y_hidden(),
+        );
+    }
+
+    col()
+        .key(key)
+        .role("img")
+        .label(label.to_owned())
+        .w_full()
+        .gap(space::S1)
+        .child(canvas(shape).key("trend-canvas").w_full().h(PLOT_H))
+        .child(axis)
+}
+
+/// 20-week activity heatmap (up to 140 days, 20 columns of 7 rows, Sunday on top), matching
+/// `Heatmap` in `src/components/Charts.tsx`.
+pub fn heatmap(t: Tokens, key: &'static str, label: &str, days: &[DayPoint], ja: bool) -> El {
+    let cell = 11.0_f32;
+    let gap = 3.0_f32;
+    let step = cell + gap;
+    let offset = days
+        .first()
+        .and_then(|d| NaiveDate::parse_from_str(&d.date, "%Y-%m-%d").ok())
+        .map(|d| d.weekday().num_days_from_sunday() as usize)
+        .unwrap_or(0);
+    let col_count = (days.len() + offset).div_ceil(7).max(1);
+    let max = days.iter().map(|d| d.sessions).max().unwrap_or(0);
+
+    // Collect month labels positioned by week column.
+    let mut months: Vec<(usize, String)> = Vec::new();
+    let mut last_month: Option<u32> = None;
+    for (i, d) in days.iter().enumerate() {
+        let Ok(date) = NaiveDate::parse_from_str(&d.date, "%Y-%m-%d") else {
+            continue;
+        };
+        let col_idx = (i + offset) / 7;
+        if last_month != Some(date.month()) && date.day() <= 7 {
+            last_month = Some(date.month());
+            let far_enough = months
+                .last()
+                .map(|(prev_col, _)| col_idx.saturating_sub(*prev_col) > 2)
+                .unwrap_or(true);
+            if far_enough {
+                let text_label = if ja {
+                    format!("{}月", date.month())
+                } else {
+                    match date.month() {
+                        1 => "Jan",
+                        2 => "Feb",
+                        3 => "Mar",
+                        4 => "Apr",
+                        5 => "May",
+                        6 => "Jun",
+                        7 => "Jul",
+                        8 => "Aug",
+                        9 => "Sep",
+                        10 => "Oct",
+                        11 => "Nov",
+                        _ => "Dec",
+                    }
+                    .to_owned()
+                };
+                months.push((col_idx, text_label));
+            }
+        }
+    }
+
+    let grid_w = (col_count as f32 * step - gap).max(cell);
+    let mut month_row = el().key("heatmap-months").w(grid_w).h(14.0);
+    for (col_idx, m_label) in months {
+        month_row = month_row.child(
+            text(m_label)
+                .font(type_::CAPTION)
+                .color(t.ink3)
+                .absolute(col_idx as f32 * step, 0.0)
+                .a11y_hidden(),
+        );
+    }
+
+    let grid_h = 7.0 * step - gap;
+    let mut shape = Shape::new().view_box(grid_w, grid_h);
+    for (i, d) in days.iter().enumerate() {
+        let col_idx = (i + offset) / 7;
+        let row_idx = (i + offset) % 7;
+        let level = if d.sessions == 0 || max == 0 {
+            0
+        } else {
+            (((d.sessions as f32 / max as f32) * 4.0).ceil() as u32).clamp(1, 4)
+        };
+        let color: Color = match level {
+            0 => rgb(255, 240, 225, 0.045),
+            1 => rgb(255, 157, 77, 0.24),
+            2 => rgb(255, 157, 77, 0.48),
+            3 => rgb(255, 168, 92, 0.74),
+            _ => rgb(255, 196, 138, 0.96),
+        };
+        shape = shape.rounded_rect(
+            [col_idx as f32 * step, row_idx as f32 * step, cell, cell],
+            3.0,
+            color,
+        );
+    }
+
+    col()
+        .key(key)
+        .role("img")
+        .label(label.to_owned())
+        .w_full()
+        .items_center()
+        .gap(space::S1)
+        .child(month_row)
+        .child(canvas(shape).key("heatmap-canvas").size(grid_w, grid_h))
 }
 
 /// A bar chart of at most fourteen days, oldest on the left, with the value of the tallest day
