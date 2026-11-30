@@ -658,6 +658,10 @@ pub fn select<S: 'static>(
     column
 }
 
+/// The narrowest a number field's value box draws, in points: room for three digits and the
+/// longest unit.
+const VALUE_MIN_W: f32 = 92.0;
+
 /// A number field: the value with its unit, between two steppers. This is what the settings
 /// screens need from `NumberField.tsx`.
 #[allow(clippy::too_many_arguments)]
@@ -705,8 +709,12 @@ pub fn number_field<S: 'static>(
             row()
                 .key("value")
                 .h(geometry::CONTROL_H)
+                // One width for every field, so the steppers of a column line up whatever the
+                // unit ("words/min" against "chars/min").
+                .min_w(VALUE_MIN_W)
                 .px(space::S2)
                 .center_y()
+                .justify_center()
                 .gap(3.0)
                 .radius(radius::SM)
                 .fill(t.well)
