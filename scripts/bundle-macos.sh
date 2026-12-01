@@ -207,6 +207,14 @@ fi
 if [ "$WANT_DMG" -eq 1 ]; then
   dmg="$out/Murmur_${version}_${host%%-*}.dmg"
   rm -f "$dmg"
-  hdiutil create -quiet -volname "$APP_NAME" -srcfolder "$app" -ov -format UDZO "$dmg"
+  # The volume holds the app and a link to /Applications, so the user installs by dragging one
+  # onto the other.
+  stage="$out/dmg-stage"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  cp -R "$app" "$stage/"
+  ln -s /Applications "$stage/Applications"
+  hdiutil create -quiet -volname "$APP_NAME" -srcfolder "$stage" -ov -format UDZO "$dmg"
+  rm -rf "$stage"
   printf 'Created %s\n' "${dmg#"$root/"}"
 fi
