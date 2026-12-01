@@ -18,6 +18,7 @@
 //! unloads the model before the process ends (Metal aborts while one is loaded).
 
 pub mod autostart;
+pub mod debug;
 pub mod format;
 pub mod host;
 pub mod hotkey;
@@ -102,6 +103,12 @@ pub fn run() {
     }
 
     spawn_idle_unload(&shell);
+    debug::install(
+        shell.runtime.handle(),
+        Arc::clone(&shell.host) as Host,
+        Arc::clone(&shell.services),
+        shell.controller.clone(),
+    );
 
     // The background update check: it runs only while the user's setting is on, and it never
     // blocks start-up (it waits `START_DELAY` and then asks every six hours).
@@ -120,7 +127,9 @@ pub fn run() {
     let ui_ja = host.ui_ja();
     // A finished onboarding means the app runs from the menu bar alone, as it does under Tauri;
     // a fresh install opens the window on the onboarding screen.
-    let main_visible_at_start = !services.settings().onboarding_completed;
+    // A debug build can ask for one screen at start (`debug::initial_view`).
+    let debug_view = debug::initial_view();
+    let main_visible_at_start = !services.settings().onboarding_completed || debug_view.is_some();
     let window_services = Arc::clone(&services);
     // The window holds the host weakly: the host holds this window's handle, and a strong link
     // would keep both alive forever.
@@ -149,6 +158,9 @@ pub fn run() {
             let handle = handle.clone();
             move |main: &mut Main, _tx| main.attach_handle(handle)
         });
+        if let Some(tab) = debug_view {
+            handle.update(move |main: &mut Main, _tx| main.set_tab(tab));
+        }
         host.attach_main(handle);
         let window = WindowSpec::from_app("murmur-main", app).options(WindowOptions {
             transparent: true,

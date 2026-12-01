@@ -230,8 +230,9 @@ and on request the DMG and the updater tarball. No Tauri CLI and no Node are inv
   the annotations hotkey; `MURMUR_DEBUG_SCREEN=png-dir:<dir>` plays PNGs as the screen; `MURMUR_DEBUG_POINTER=<json>`
   plays Shift presses and strokes from a script instead of the real keys;
   `MURMUR_DEBUG_COMPOSE_DELAY_MS=<n>` delays the compose step to hit its timeout; SIGINFO flips the
-  `annotations_enabled` setting. Release builds ignore all of them. The signal triggers are the shell's and
-  the Rune shell does not install them yet, so `scripts/e2e.sh` still drives the Tauri-era shell (G13).
+  `annotations_enabled` setting. Release builds ignore all of them. The signal triggers are the shell's
+  (`crates/murmur-app/src/debug.rs`), as is `MURMUR_DEBUG_VIEW=<screen>`, which opens the main window on
+  that screen at start.
 - speech.cpp comes from the fork [naoya5/speech.cpp](https://github.com/naoya5/speech.cpp), branch
   `murmur/mapped-weights-0.10.0`: release 0.10.0 plus one commit that keeps a loaded model's weights in the model
   file's mapped pages on Metal and the CPU instead of copying them. The copy was 641 MB of the app's 744 MB footprint
