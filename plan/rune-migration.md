@@ -280,7 +280,8 @@ Go / No-Go 基準:
 
 ### 8.8 既知の残課題
 
-- [ ] `scripts/e2e.sh` は Tauri 時代のデバッグ用フック（`SIGUSR1` / `SIGUSR2`、
-      `MURMUR_DEBUG_*`、`target/debug/murmur`）を前提にしており、Rune シェルにはまだ移植していない。
-      Rune シェル側に同じフックを実装するか、E2E スクリプトを Rune 版に書き換えるまで、E2E の
-      自動実行はできない（`crates/murmur-runtime/src/debug.rs` のヘッダにも記載）
+- [x] `scripts/e2e.sh` を Rune シェルへ移植した。デバッグ用フック（`SIGUSR1` / `SIGUSR2` /
+      `SIGINFO`、`MURMUR_DEBUG_HOTKEY`、`MURMUR_DEBUG_VIEW`）は `crates/murmur-app/src/debug.rs`、
+      対象バイナリは `target/debug/murmur-app`。既定のケースは 77/77 が通った。
+- [ ] アノテーション群（`scripts/e2e.sh annotations`）は、スクリプトを動かすターミナルに
+      「画面収録」の権限がある環境で通るか確かめる
