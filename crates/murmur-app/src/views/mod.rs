@@ -77,16 +77,11 @@ pub struct PageRequest {
 pub struct Snapshot {
     pub dashboard: Option<Dashboard>,
     pub history: Option<HistoryPage>,
-    /// The newest few transcripts, for Home's preview.
-    pub recent: Vec<TranscriptRow>,
     pub models: Vec<ModelInfo>,
     pub permissions: Permissions,
     pub refiner: RefinerStatus,
     pub error: Option<String>,
 }
-
-/// How many transcripts Home previews.
-pub const RECENT: u32 = 3;
 
 /// The rows a history page shows, as `historyPaging.ts` sizes them.
 pub const PAGE_SIZE: u32 = 20;
@@ -151,9 +146,6 @@ pub fn load(services: &Arc<App>, page: &PageRequest) -> Snapshot {
             None
         }
     };
-    // Home's preview reads the newest rows whatever page the History screen is on. A failure here
-    // leaves the preview empty: the dashboard's own error already says what went wrong.
-    let recent = store.list("", RECENT, 0).unwrap_or_default();
     let catalogue: Vec<ModelInfo> = {
         let statuses = services.models().statuses();
         murmur_core::catalog::CATALOG
@@ -178,7 +170,6 @@ pub fn load(services: &Arc<App>, page: &PageRequest) -> Snapshot {
     Snapshot {
         dashboard,
         history,
-        recent,
         models: catalogue,
         permissions: Permissions::read(),
         refiner: services.refiner().status(),

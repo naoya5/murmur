@@ -98,7 +98,7 @@ use llama_cpp_2::{
     },
     llama_backend::LlamaBackend,
     llama_batch::LlamaBatch,
-    model::{LlamaChatMessage, LlamaModel, params::LlamaModelParams},
+    model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel, params::LlamaModelParams},
     sampling::LlamaSampler,
     token::LlamaToken,
 };
@@ -489,6 +489,8 @@ fn worker(rx: mpsc::Receiver<Job>, active: Active) {
             }
         };
         let architecture = model.meta_val_str("general.architecture").ok();
+        // Read once per model load: the template does not change while the model is open.
+        let chat_template = model.chat_template(None).ok();
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(NonZeroU32::new(ctx_size))
             .with_n_batch(256)
@@ -522,6 +524,7 @@ fn worker(rx: mpsc::Receiver<Job>, active: Active) {
             let result = handle(
                 &model,
                 architecture.as_deref(),
+                chat_template.as_ref(),
                 &mut context,
                 &mut prefix_state,
                 &next,
@@ -533,13 +536,12 @@ fn worker(rx: mpsc::Receiver<Job>, active: Active) {
 
 fn render(
     model: &LlamaModel,
+    chat_template: Option<&LlamaChatTemplate>,
     messages: &[Message],
     generation: bool,
     no_think: bool,
 ) -> Result<Vec<LlamaToken>> {
-    let template = model
-        .chat_template(None)
-        .map_err(|_| "missing_chat_template")?;
+    let template = chat_template.ok_or("missing_chat_template")?;
     let chat = messages
         .iter()
         .map(|message| {
@@ -548,7 +550,7 @@ fn render(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut text = model
-        .apply_chat_template(&template, &chat, generation)
+        .apply_chat_template(template, &chat, generation)
         .map_err(|_| "chat_template_failed")?;
     if generation && no_think {
         text = disable_qwen_thinking(text)?;
@@ -588,7 +590,8 @@ fn decode(
 ) -> Result<()> {
     for (chunk_index, chunk) in tokens.chunks(64).enumerate() {
         job.check()?;
-        let mut batch = LlamaBatch::new(64, 1);
+        // Exactly the tokens of this step: a single-token generation step needs one slot, not 64.
+        let mut batch = LlamaBatch::new(chunk.len(), 1);
         for (index, token) in chunk.iter().enumerate() {
             let position = offset + chunk_index * 64 + index;
             let position = i32::try_from(position).map_err(|_| "context_overflow")?;
@@ -603,6 +606,7 @@ fn decode(
 
 fn warm(
     model: &LlamaModel,
+    chat_template: Option<&LlamaChatTemplate>,
     context: &mut LlamaContext<'_>,
     prefix_state: &mut PrefixState,
     messages: Vec<Message>,
@@ -611,7 +615,7 @@ fn warm(
     if let Some(count) = prefix_state.warm_hit(&messages) {
         return Ok(count);
     }
-    let tokens = render(model, &messages, false, false)?;
+    let tokens = render(model, chat_template, &messages, false, false)?;
     if tokens.is_empty() || tokens.len() >= context.n_ctx() as usize {
         return Err("invalid_prompt_length");
     }
@@ -630,6 +634,7 @@ fn warm(
 fn handle(
     model: &LlamaModel,
     architecture: Option<&str>,
+    chat_template: Option<&LlamaChatTemplate>,
     context: &mut LlamaContext<'_>,
     prefix_state: &mut PrefixState,
     job: &Job,
@@ -639,7 +644,7 @@ fn handle(
         Op::Warm { input } => {
             let started = Instant::now();
             let messages = input.resolve(false)?;
-            let count = warm(model, context, prefix_state, messages, job)?;
+            let count = warm(model, chat_template, context, prefix_state, messages, job)?;
             Ok(
                 json!({"ok":true,"error":null,"prompt_ms":started.elapsed().as_secs_f64()*1000.0,
                 "prompt_tokens":count,"cached_tokens":count,"generated_tokens":0}),
@@ -661,7 +666,7 @@ fn handle(
             let messages = input.resolve(true)?;
             let architecture = architecture.ok_or("missing_architecture")?;
             let no_think = no_think_mode(architecture, *no_think)?;
-            let tokens = render(model, &messages, true, no_think)?;
+            let tokens = render(model, chat_template, &messages, true, no_think)?;
             if tokens.is_empty() || tokens.len() + *max_tokens as usize > context.n_ctx() as usize {
                 return Err("context_overflow");
             }
@@ -683,7 +688,7 @@ fn handle(
             let prompt_ms = started.elapsed().as_secs_f64() * 1000.0;
             let generation = Instant::now();
             let mut sampler = LlamaSampler::greedy();
-            let mut generated = Vec::new();
+            let mut generated = Vec::with_capacity((*max_tokens as usize).min(256));
             let mut stop_reason = "max_tokens";
             for index in 0..*max_tokens as usize {
                 job.check()?;
