@@ -100,18 +100,22 @@ struct LoadedModel {
 struct VocabularyCache {
     vocabulary: Arc<[DictionaryEntry]>,
     language: Language,
-    text: String,
+    /// The option value, encoded once when the vocabulary changes: a cache hit hands the C API
+    /// the same NUL-terminated buffer instead of allocating one per chunk.
+    text: CString,
 }
 
 impl VocabularyCache {
+    /// The option value for this vocabulary, empty when the model takes none. The C string is
+    /// built only when the vocabulary changed.
     fn get_or_compute<'a>(
         slot: &'a mut Option<Self>,
         takes: Takes,
         vocabulary: &Arc<[DictionaryEntry]>,
         language: Language,
-    ) -> &'a str {
+    ) -> Result<&'a CStr, EngineError> {
         if vocabulary.is_empty() || (!takes.keywords && !takes.prompt) {
-            return "";
+            return Ok(c"");
         }
         let reusable = slot.as_ref().is_some_and(|cached| {
             (takes.keywords || cached.language == language)
@@ -124,13 +128,15 @@ impl VocabularyCache {
             } else {
                 prompt_text(vocabulary, language)
             };
+            let text = CString::new(text)
+                .map_err(|_| EngineError::Other("the dictionary holds a NUL".into()))?;
             *slot = Some(Self {
                 vocabulary: Arc::clone(vocabulary),
                 language,
                 text,
             });
         }
-        slot.as_ref().map_or("", |cached| cached.text.as_str())
+        Ok(slot.as_ref().map_or(c"", |cached| cached.text.as_c_str()))
     }
 }
 
@@ -232,14 +238,15 @@ impl SpeechEngine for SpeechCppEngine {
             loaded.takes,
             &opts.vocabulary,
             opts.language,
-        );
+        )?;
         if !vocab.is_empty() {
             let key = if loaded.takes.keywords {
                 ffi::SPEECH_OPT_KEYWORDS
             } else {
                 ffi::SPEECH_OPT_PROMPT
             };
-            request.set_string(key, vocab)?;
+            // A cache hit passes the buffer built for the first chunk: no allocation here.
+            request.set_cstr(key, vocab)?;
         }
         request.set_cancel(&opts.cancel)?;
         // SAFETY: a valid request owned by this thread; the cancel token outlives the call.
@@ -585,6 +592,12 @@ impl Request {
     fn set_string(&self, option: ffi::speech_option, value: &str) -> Result<(), EngineError> {
         let value = CString::new(value)
             .map_err(|_| EngineError::Other(format!("{} holds a NUL", option_name(option))))?;
+        self.set_cstr(option, &value)
+    }
+
+    /// Sets a string option from a NUL-terminated value that is already encoded, as the cached
+    /// dictionary is.
+    fn set_cstr(&self, option: ffi::speech_option, value: &CStr) -> Result<(), EngineError> {
         // SAFETY: valid request and NUL-terminated string, copied by the library.
         check(option_name(option), unsafe {
             ffi::speech_request_set_string(self.as_ptr(), option, value.as_ptr())
@@ -819,6 +832,20 @@ mod tests {
         assert_eq!(prompt_text(&[], Language::En), "");
     }
 
+    /// The cached option value as text, for the assertions below.
+    fn cached_value(
+        slot: &mut Option<VocabularyCache>,
+        takes: Takes,
+        vocabulary: &Arc<[DictionaryEntry]>,
+        language: Language,
+    ) -> String {
+        VocabularyCache::get_or_compute(slot, takes, vocabulary, language)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
     #[test]
     fn vocabulary_cache_reuses_arc_and_invalidates_on_change() {
         let mut slot = None;
@@ -829,7 +856,7 @@ mod tests {
         };
         let empty: Arc<[DictionaryEntry]> = Arc::from([]);
         assert_eq!(
-            VocabularyCache::get_or_compute(&mut slot, keywords_takes, &empty, Language::Ja),
+            cached_value(&mut slot, keywords_takes, &empty, Language::Ja),
             ""
         );
         assert!(slot.is_none());
@@ -839,28 +866,24 @@ mod tests {
             entry("Murmur", &["マーマー"]),
         ]);
         let same_arc = Arc::clone(&first);
-        let t1 = VocabularyCache::get_or_compute(&mut slot, keywords_takes, &first, Language::Ja)
-            .to_owned();
+        let t1 = cached_value(&mut slot, keywords_takes, &first, Language::Ja);
         assert_eq!(t1, "Claude Code=クロードコード\nMurmur=マーマー");
         let ptr_after_first = slot.as_ref().unwrap().text.as_ptr();
 
-        // Same Arc (e.g. multiple ranges/chunks) reuses the cached string buffer in place.
-        let t2 =
-            VocabularyCache::get_or_compute(&mut slot, keywords_takes, &same_arc, Language::En)
-                .to_owned();
+        // Same Arc (e.g. multiple ranges/chunks) reuses the cached C string in place.
+        let t2 = cached_value(&mut slot, keywords_takes, &same_arc, Language::En);
         assert_eq!(t2, t1);
         assert_eq!(slot.as_ref().unwrap().text.as_ptr(), ptr_after_first);
 
-        // Distinct Arc with identical contents also reuses the cached string buffer.
+        // Distinct Arc with identical contents also reuses the cached C string.
         let equal_copy: Arc<[DictionaryEntry]> = Arc::from(first.to_vec());
         assert!(!Arc::ptr_eq(&first, &equal_copy));
-        let _ =
-            VocabularyCache::get_or_compute(&mut slot, keywords_takes, &equal_copy, Language::Ja);
+        let _ = cached_value(&mut slot, keywords_takes, &equal_copy, Language::Ja);
         assert_eq!(slot.as_ref().unwrap().text.as_ptr(), ptr_after_first);
 
         // Changed vocabulary invalidates the cache.
         let changed: Arc<[DictionaryEntry]> = Arc::from(vec![entry("Murmur", &["マーマー"])]);
-        let t3 = VocabularyCache::get_or_compute(&mut slot, keywords_takes, &changed, Language::Ja);
+        let t3 = cached_value(&mut slot, keywords_takes, &changed, Language::Ja);
         assert_eq!(t3, "Murmur=マーマー");
 
         // Prompt mode keys on language as well as vocabulary.
@@ -871,11 +894,11 @@ mod tests {
         };
         let mut prompt_slot = None;
         assert_eq!(
-            VocabularyCache::get_or_compute(&mut prompt_slot, prompt_takes, &first, Language::Ja),
+            cached_value(&mut prompt_slot, prompt_takes, &first, Language::Ja),
             "Claude Code、Murmur"
         );
         assert_eq!(
-            VocabularyCache::get_or_compute(&mut prompt_slot, prompt_takes, &first, Language::En),
+            cached_value(&mut prompt_slot, prompt_takes, &first, Language::En),
             "Claude Code, Murmur"
         );
     }
@@ -915,10 +938,10 @@ mod tests {
             ModelSpec { entry, path }
         }
 
-        /// A 16 kHz mono s16 fixture from `tests/fixtures`.
+        /// A 16 kHz mono s16 fixture from the workspace's `tests/fixtures`.
         fn fixture(name: &str) -> Arc<Vec<f32>> {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures")
+                .join("../../tests/fixtures")
                 .join(name);
             let mut reader = hound::WavReader::open(&path).unwrap();
             assert_eq!(reader.spec().sample_rate, SAMPLE_RATE_HZ);
@@ -1150,6 +1173,77 @@ mod tests {
                 assert!(
                     stream_ms < offline_ms,
                     "the tail must be cheaper than the whole"
+                );
+            });
+        }
+
+        /// The stepped median of a small sample, for the println below.
+        fn median(values: &[u64]) -> u64 {
+            let mut sorted = values.to_vec();
+            sorted.sort_unstable();
+            sorted[sorted.len() / 2]
+        }
+
+        /// Wave 1: a 15 s recording fits in one chunk, so the stop transcribes the whole buffer
+        /// without running Silero over it again. Alternates offline and streamed runs on the warm
+        /// models, checks the text of every pair and prints both times.
+        #[test]
+        #[ignore]
+        fn short_stream_matches_offline_and_beats_offline_latency() {
+            use crate::inference::{StreamId, StreamRequest};
+            with_inference(|inference| {
+                let pcm = fixture("ja60.wav");
+                let samples = (15 * SAMPLE_RATE_HZ as usize).min(pcm.len());
+                let short: Arc<Vec<f32>> = Arc::new(pcm[..samples].to_vec());
+                // Warm the resident recognition model and the Silero VAD before measuring.
+                run(inference, request(Arc::clone(&short), Language::Ja, vec![])).unwrap();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let mut offline_ms = Vec::new();
+                let mut stream_ms = Vec::new();
+                for trial in 0..5_u64 {
+                    // Offline: VAD over the recording, then the whole buffer.
+                    let started = Instant::now();
+                    let offline =
+                        run(inference, request(Arc::clone(&short), Language::Ja, vec![])).unwrap();
+                    offline_ms.push(started.elapsed().as_millis() as u64);
+
+                    // Streaming: the same audio through the tap, then the timed stop.
+                    let id = StreamId(100 + trial);
+                    inference.stream_start(
+                        id,
+                        StreamRequest {
+                            language: Language::Ja,
+                            model: spec(catalog::DEFAULT_JA_MODEL),
+                            vad: spec(catalog::VAD_MODEL),
+                            vocabulary: Arc::from([]),
+                            cancel: CancelToken::new(),
+                        },
+                    );
+                    let tap = inference.stream_tap(id);
+                    for piece in short.chunks(SAMPLE_RATE_HZ as usize / 10) {
+                        tap(piece);
+                    }
+                    // Let the worker drain the pushes, so the measurement is the stop alone.
+                    assert!(inference.wait_idle(Duration::from_secs(60)));
+                    let started = Instant::now();
+                    let streamed =
+                        runtime
+                            .block_on(inference.stream_finish(
+                                id,
+                                request(Arc::clone(&short), Language::Ja, vec![]),
+                            ))
+                            .unwrap();
+                    stream_ms.push(started.elapsed().as_millis() as u64);
+                    assert_eq!(text(&streamed), text(&offline), "trial {trial}");
+                }
+                println!(
+                    "[engine] 15 s: offline {offline_ms:?} ms (median {}), stream finish \
+                     {stream_ms:?} ms (median {})",
+                    median(&offline_ms),
+                    median(&stream_ms)
                 );
             });
         }

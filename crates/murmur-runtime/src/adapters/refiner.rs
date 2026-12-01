@@ -24,11 +24,12 @@
 //! `murmur_core::refine`; `crate::refine_session` makes the calls.
 
 use std::io::{BufRead, BufReader, Write};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -115,6 +116,11 @@ struct Inner {
 #[derive(Default)]
 struct Sidecar {
     slot: Mutex<Slot>,
+    /// Held by a caller between its second `try_lock` and its wait, and by a caller that is
+    /// releasing the slot, so no release slips between a check and a wait (no lost wake-up).
+    slot_wait: Mutex<()>,
+    /// Signalled when a slot is released (`SlotGuard`).
+    slot_cv: Condvar,
     /// Each model has its own lifecycle: stopping translation must not end shared cleanup calls.
     lifecycle: Mutex<CancelToken>,
     /// The process runs with its model loaded. Read without the slot (`ready`).
@@ -738,7 +744,7 @@ impl Refiner {
         let deadline = Instant::now() + wait;
         for &step in steps {
             let sidecar = self.inner.sidecar(step);
-            match lock_slot(&sidecar.slot, deadline, None, None) {
+            match lock_slot(sidecar, deadline, None, None) {
                 Ok(mut slot) => {
                     if slot.process.is_some() {
                         self.inner.drop_process(step, &mut slot, false);
@@ -766,19 +772,66 @@ impl Refiner {
     }
 }
 
+/// Wakes waiters on `slot_cv` when dropped. Kept after `MutexGuard` in [`SlotGuard`] so Rust
+/// releases the slot mutex before notifying.
+struct SlotNotify<'a>(&'a Sidecar);
+
+impl Drop for SlotNotify<'_> {
+    fn drop(&mut self) {
+        // The wait lock is taken after, never before, a slot lock, so there is no lock cycle
+        // (`try_lock` never blocks either).
+        let _waiting = lock_ignoring_poison(&self.0.slot_wait);
+        self.0.slot_cv.notify_all();
+    }
+}
+
+/// A step's slot held by one call. It is a `Slot` (the derefs go straight through), and it wakes
+/// the callers waiting for the slot when it is let go, so a call that waits for a warm-up to
+/// finish resumes at once instead of at the next poll tick.
+struct SlotGuard<'a> {
+    /// Declared before `_notify`: Rust drops fields in order, so the mutex unlocks first.
+    guard: MutexGuard<'a, Slot>,
+    _notify: SlotNotify<'a>,
+}
+
+impl<'a> SlotGuard<'a> {
+    fn new(guard: MutexGuard<'a, Slot>, sidecar: &'a Sidecar) -> SlotGuard<'a> {
+        SlotGuard {
+            guard,
+            _notify: SlotNotify(sidecar),
+        }
+    }
+}
+
+impl Deref for SlotGuard<'_> {
+    type Target = Slot;
+
+    fn deref(&self) -> &Slot {
+        &self.guard
+    }
+}
+
+impl DerefMut for SlotGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Slot {
+        &mut self.guard
+    }
+}
+
 /// Waits for a process slot until `deadline`, the session's cancel or the end of the lifecycle.
 fn lock_slot<'a>(
-    slot: &'a Mutex<Slot>,
+    sidecar: &'a Sidecar,
     deadline: Instant,
     session: Option<&CancelToken>,
     lifecycle: Option<&CancelToken>,
-) -> Result<MutexGuard<'a, Slot>, RefineError> {
+) -> Result<SlotGuard<'a>, RefineError> {
     loop {
-        match slot.try_lock() {
-            Ok(guard) => return Ok(guard),
+        match sidecar.slot.try_lock() {
+            Ok(guard) => return Ok(SlotGuard::new(guard, sidecar)),
             // A panic while holding the slot leaves at worst a dead process, which the next call
             // notices.
-            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                return Ok(SlotGuard::new(poisoned.into_inner(), sidecar));
+            }
             Err(TryLockError::WouldBlock) => {}
         }
         if session.is_some_and(CancelToken::is_cancelled) {
@@ -790,7 +843,26 @@ fn lock_slot<'a>(
         if Instant::now() >= deadline {
             return Err(RefineError::Timeout);
         }
-        thread::sleep(POLL);
+        // Hold the wait lock across the second check and the wait: a slot released between them
+        // cannot lose its wake-up, since its release takes this lock before signalling.
+        let waiting = lock_ignoring_poison(&sidecar.slot_wait);
+        match sidecar.slot.try_lock() {
+            Ok(guard) => {
+                drop(waiting);
+                return Ok(SlotGuard::new(guard, sidecar));
+            }
+            Err(TryLockError::Poisoned(poisoned)) => {
+                drop(waiting);
+                return Ok(SlotGuard::new(poisoned.into_inner(), sidecar));
+            }
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(RefineError::Timeout);
+        }
+        // A timeout keeps a cancel or a deadline that no release answers from waiting forever.
+        let _ = sidecar.slot_cv.wait_timeout(waiting, POLL.min(remaining));
     }
 }
 
@@ -847,9 +919,9 @@ impl RefinerHandle {
         &self,
         step: RefineKind,
         session: Option<&CancelToken>,
-    ) -> Result<MutexGuard<'_, Slot>, RefineError> {
+    ) -> Result<SlotGuard<'_>, RefineError> {
         let slot = lock_slot(
-            &self.sidecar(step).slot,
+            self.sidecar(step),
             Instant::now() + SLOT_WAIT,
             session,
             Some(self.lifecycle(step)),
@@ -1770,6 +1842,71 @@ done
         );
         assert!(is_plain_code("backend_init_failed"));
         assert!(!is_plain_code("Bad code: 会議"));
+    }
+
+    /// A caller waits on the slot itself: a release wakes it at once, not at the next poll tick.
+    #[test]
+    fn releasing_the_slot_wakes_a_waiter_at_once() {
+        let sidecar = Sidecar::default();
+        thread::scope(|scope| {
+            let held = SlotGuard::new(lock_ignoring_poison(&sidecar.slot), &sidecar);
+            let waiter = scope.spawn(|| {
+                lock_slot(&sidecar, Instant::now() + SLOT_WAIT, None, None)
+                    .map(|slot| slot.last_used)
+            });
+            // Held long enough that a polling waiter is inside its sleep: the wake-up below is
+            // the release's, with room for a loaded host.
+            thread::sleep(POLL * 3);
+            let released = Instant::now();
+            drop(held);
+            let woken = waiter.join().unwrap();
+            assert!(woken.is_ok());
+            assert!(
+                released.elapsed() < POLL,
+                "the waiter woke {:?} after the release",
+                released.elapsed()
+            );
+        });
+    }
+
+    /// A slot that stays taken still answers the waiters' cancel, lifecycle and deadline.
+    #[test]
+    fn a_blocked_waiter_honours_its_cancel_lifecycle_and_deadline() {
+        let sidecar = Sidecar::default();
+        thread::scope(|scope| {
+            let _held = SlotGuard::new(lock_ignoring_poison(&sidecar.slot), &sidecar);
+            let started = Instant::now();
+            assert_eq!(
+                lock_slot(&sidecar, started + POLL * 2, None, None).err(),
+                Some(RefineError::Timeout)
+            );
+            assert!(started.elapsed() < POLL * 20);
+            let session = CancelToken::new();
+            let lifecycle = CancelToken::new();
+            let cancelling = session.clone();
+            scope.spawn(move || {
+                thread::sleep(POLL * 3);
+                cancelling.cancel();
+            });
+            let waiting = Instant::now();
+            assert_eq!(
+                lock_slot(
+                    &sidecar,
+                    Instant::now() + SLOT_WAIT,
+                    Some(&session),
+                    Some(&lifecycle)
+                )
+                .err(),
+                Some(RefineError::Cancelled)
+            );
+            assert!(waiting.elapsed() < POLL * 20);
+            // A lifecycle that ended before the wait answers at once.
+            lifecycle.cancel();
+            assert_eq!(
+                lock_slot(&sidecar, Instant::now() + SLOT_WAIT, None, Some(&lifecycle)).err(),
+                Some(RefineError::Unavailable(STOPPED.to_owned()))
+            );
+        });
     }
 
     fn real_refiner() -> Refiner {

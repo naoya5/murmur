@@ -6,7 +6,7 @@
 //! is in the core machine. No text reaches the log (G7).
 
 use murmur_core::ports::{CancelToken, RefineError, TextRefiner};
-use murmur_core::refine::{self, Glossary, Next, RefinePlan, Run, RunReport};
+use murmur_core::refine::{self, Glossary, Next, RefineKind, RefinePlan, Run, RunReport};
 
 /// Runs the calls of a refine session on the rule-formatted `text`. `on_loading` is called before
 /// a call whose model is not loaded yet, so the machine can give the session the load budget.
@@ -35,13 +35,25 @@ pub fn drive(
     }
 }
 
+/// Starts and warms one step's model. The caller may run it beside another step's, since each
+/// step has its own sidecar process. A failure only means the session's call starts or loads the
+/// model itself.
+pub fn warm_step(
+    step: RefineKind,
+    lists: bool,
+    glossary: &Glossary,
+    refiner: &mut dyn TextRefiner,
+) {
+    if let Err(error) = refiner.warm(step, &refine::prefix(step, glossary, lists)) {
+        tracing::info!(step = step.code(), %error, "refine warm-up did not finish");
+    }
+}
+
 /// Starts and warms every model a session of `kind` may need (a translation may clean first,
-/// E3). A failure only means the session's call starts or loads the model itself.
+/// E3), one step after the other.
 pub fn warm(plan: RefinePlan, glossary: &Glossary, refiner: &mut dyn TextRefiner) {
     for step in refine::warm_steps(plan.kind) {
-        if let Err(error) = refiner.warm(*step, &refine::prefix(*step, glossary, plan.lists)) {
-            tracing::info!(step = step.code(), %error, "refine warm-up did not finish");
-        }
+        warm_step(*step, plan.lists, glossary, refiner);
     }
 }
 

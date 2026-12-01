@@ -11,9 +11,9 @@
 //! The streaming VAD makes regions final as the silences arrive, `pipeline::IncrementalPlan` packs
 //! them into the same chunks the offline plan would cut, and each closed chunk is transcribed at
 //! once, between the pushes. At stop, `stream_finish` transcribes only the tail. A recording that
-//! fits in one chunk (30 s) discards the partial work and goes through the offline path exactly as
-//! before, so short dictations keep their full-context accuracy. Any streaming error falls back to
-//! the offline path too.
+//! fits in one chunk (30 s) discards the partial work and transcribes the whole buffer at stop:
+//! the same full context the offline path gives short dictations, without a second Silero pass
+//! over the recording. Any streaming error falls back to the offline path.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -347,8 +347,8 @@ impl Inference {
     }
 
     /// Ends the stream with the complete audio and returns the whole text. Every push made before
-    /// this call is coalesced in the stream buffer. An unknown or broken stream, and a
-    /// recording that fits in one chunk, go through `transcribe` instead.
+    /// this call is coalesced in the stream buffer. An unknown or broken stream goes through
+    /// `transcribe` instead; a recording that fits in one chunk is transcribed whole here.
     pub async fn stream_finish(
         &self,
         id: StreamId,
@@ -816,7 +816,9 @@ impl Worker {
                 cancel: req.cancel,
             },
             plan: IncrementalPlan::new(),
-            pcm: Vec::with_capacity(murmur_core::SAMPLE_RATE_HZ as usize * 120),
+            // 15 s: a typical dictation with no reallocation, and 8x less upfront memory than the
+            // recording limit.
+            pcm: Vec::with_capacity(murmur_core::SAMPLE_RATE_HZ as usize * 15),
             texts: Vec::new(),
             languages: Vec::new(),
             ahead_ms: 0,
@@ -970,8 +972,51 @@ impl Worker {
         let total = req.pcm.len();
         let chunks = match stream.plan.finish(total, &tail) {
             Finish::WholeBuffer => {
-                // Short recording: full context in one piece, exactly the offline path.
-                return self.transcribe(req);
+                // Short recording: full context in one piece. The plan proved speech and the
+                // recording fits in one chunk, so the offline plan can only be the whole buffer
+                // too: transcribe it here instead of running Silero over the whole recording
+                // again (`transcribe` would), which costs as much as the recognition itself.
+                if total == 0 {
+                    return Ok(self.no_speech(&stream.model, 0));
+                }
+                self.ensure_model(&stream.model)
+                    .map_err(InferenceError::ModelLoad)?;
+                let Some(engine) = self.engine.as_mut() else {
+                    return Err(InferenceError::ModelLoad(EngineError::NotLoaded));
+                };
+                let ahead_ms = stream.ahead_ms;
+                // Whatever closed before the stop is not the whole context: its text is dropped
+                // with the stream.
+                let discarded = stream.texts.len();
+                let mut texts = Vec::with_capacity(1);
+                let mut languages = Vec::new();
+                let opts = TranscribeOptions {
+                    language: req.language,
+                    vocabulary: req.vocabulary,
+                    cancel: req.cancel,
+                };
+                let whole = Range {
+                    start: 0,
+                    end: total,
+                };
+                Self::transcribe_chunks(
+                    engine,
+                    &req.pcm,
+                    &[whole],
+                    &opts,
+                    &mut texts,
+                    &mut languages,
+                )?;
+                let tail_ms = started.elapsed().as_millis() as u64;
+                tracing::info!(
+                    stream = id.0,
+                    chunks_discarded = discarded,
+                    ahead_ms,
+                    tail_ms,
+                    samples = total,
+                    "stream finished on the whole buffer"
+                );
+                return Ok(Self::output(engine, &texts, languages, tail_ms));
             }
             Finish::NoSpeech => return Ok(self.no_speech(&stream.model, 0)),
             Finish::Tail(chunks) => chunks,
@@ -1022,6 +1067,8 @@ mod tests {
     static UNLOADS: AtomicUsize = AtomicUsize::new(0);
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     static VAD_LOADS: AtomicUsize = AtomicUsize::new(0);
+    /// Whole-recording `regions` calls: the streaming path must not re-run it at stop.
+    static VAD_REGIONS_CALLS: AtomicUsize = AtomicUsize::new(0);
     static SILENT_CALLS: AtomicUsize = AtomicUsize::new(0);
     static SILENT_SAMPLES: AtomicUsize = AtomicUsize::new(0);
     type EngineGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
@@ -1129,6 +1176,7 @@ mod tests {
 
     impl VoiceDetector for FakeVad {
         fn regions(&mut self, pcm: &[f32]) -> Result<Vec<SpeechRegion>, EngineError> {
+            VAD_REGIONS_CALLS.fetch_add(1, Ordering::SeqCst);
             Ok(detect(pcm))
         }
         fn stream_start(&mut self) -> Result<(), EngineError> {
@@ -1656,6 +1704,37 @@ mod tests {
             .block_on(inference.stream_finish(id, request(pcm, catalog::DEFAULT_JA_MODEL)))
             .unwrap();
         assert_eq!(out.raw.unwrap().text, "w320000");
+    }
+
+    /// Wave 1: a short recording never re-runs the whole-buffer Silero pass at stop. The stream's
+    /// own detection proved speech and the plan fits one chunk, so the stop is the recognition
+    /// alone.
+    #[test]
+    fn short_stream_finish_does_not_rerun_the_offline_vad() {
+        let _serial = serial();
+        let inference = Inference::spawn(engines, vads);
+        let rate = 16_000;
+        let mut pcm = vec![0.0; 20 * rate];
+        pcm[rate..5 * rate].fill(0.5);
+        pcm[8 * rate..19 * rate].fill(0.5);
+        let id = StreamId(20);
+        let before = VAD_REGIONS_CALLS.load(Ordering::SeqCst);
+        inference.stream_start(
+            id,
+            stream_request(catalog::DEFAULT_JA_MODEL, CancelToken::new()),
+        );
+        push_all(&inference, id, &pcm);
+        let out = rt()
+            .block_on(inference.stream_finish(id, request(pcm, catalog::DEFAULT_JA_MODEL)))
+            .unwrap();
+        // Still the whole buffer in one piece, as the offline path would transcribe it.
+        assert_eq!(out.raw.unwrap().text, "w320000");
+        assert_eq!(
+            VAD_REGIONS_CALLS.load(Ordering::SeqCst) - before,
+            0,
+            "the offline whole-recording VAD must not run again at stop"
+        );
+        inference.shutdown(Duration::from_secs(10));
     }
 
     #[test]

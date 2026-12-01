@@ -617,7 +617,7 @@ impl Controller {
         let kind = plan.kind;
         // Take the lifecycle before checking settings: an off transition either retires this
         // handle or is already visible below. A delayed warm effect cannot restart an off model.
-        let mut refiner = self.services.refiner().handle();
+        let refiner = self.services.refiner().handle();
         let settings = self.services.settings();
         let Some(ctx) = self.sessions.get_mut(&session) else {
             return;
@@ -637,9 +637,17 @@ impl Controller {
             RefineKind::Translate => settings.translate_enabled,
         };
         if enabled {
-            task::spawn_blocking(move || {
-                crate::refine_session::warm(plan, &glossary, &mut refiner);
-            });
+            // One blocking task per step: the steps are separate sidecar processes, so a
+            // translation starts and loads its cleanup model beside its own while the user speaks.
+            for step in refine::warm_steps(plan.kind) {
+                let step = *step;
+                let lists = plan.lists;
+                let mut refiner = refiner.clone();
+                let glossary = glossary.clone();
+                task::spawn_blocking(move || {
+                    crate::refine_session::warm_step(step, lists, &glossary, &mut refiner);
+                });
+            }
         }
     }
 

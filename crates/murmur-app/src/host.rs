@@ -265,7 +265,6 @@ impl RuntimeHost for RuneHost {
                 main.refresh();
             });
         }
-        self.refresh_tray();
     }
 
     fn overlay_state(&self, state: OverlayPhase) {

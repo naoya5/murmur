@@ -386,7 +386,12 @@ impl Main {
             |main: &mut Main, result: Result<Settings, ApplyError>| match result {
                 Ok(settings) => {
                     main.settings_changed(&settings);
-                    main.reload();
+                    // With a window handle, `RuneHost::settings_changed` already schedules
+                    // `refresh()`. Without one (headless tests with `SilentHost`), refresh inline
+                    // here.
+                    if main.handle().is_none() {
+                        main.refresh();
+                    }
                 }
                 Err(error) => {
                     if let Some(services) = main.services.clone() {
@@ -434,7 +439,7 @@ impl Main {
 
     /// Re-reads the permissions, after the user granted one in System Settings.
     pub fn refresh_permissions(&mut self) {
-        self.reload();
+        self.refresh();
     }
 
     /// Opens the System Settings pane of one permission and polls briefly for the grant.
@@ -449,7 +454,7 @@ impl Main {
     pub fn request_microphone(&mut self) {
         let Some(handle) = self.handle() else {
             // A headless window cannot show the prompt; the read still reports the state.
-            self.reload();
+            self.refresh();
             return;
         };
         task::spawn(async move {
@@ -459,7 +464,7 @@ impl Main {
                 macos::open_privacy_pane(PrivacyPane::Microphone);
             }
             handle.update(move |main: &mut Main, _tx| {
-                main.reload();
+                main.refresh();
                 if answer != macos::Permission::Granted {
                     main.watch_permissions();
                 }
@@ -470,14 +475,14 @@ impl Main {
     /// Shows the Accessibility prompt, which also registers Murmur in the list.
     pub fn request_accessibility(&mut self) {
         macos::request_accessibility();
-        self.reload();
+        self.refresh();
         self.watch_permissions();
     }
 
     /// Asks macOS for Screen Recording, for the annotations experiment.
     pub fn request_screen_recording(&mut self) {
         macos::request_screen_recording();
-        self.reload();
+        self.refresh();
         self.watch_permissions();
     }
 
@@ -502,7 +507,7 @@ impl Main {
                 );
                 if now != last {
                     last = now;
-                    handle.update(|main: &mut Main, _tx| main.reload());
+                    handle.update(|main: &mut Main, _tx| main.refresh());
                 }
             }
         });
@@ -526,7 +531,7 @@ impl Main {
                 match outcome {
                     Ok(_) => {
                         // The row's text and status changed: the page and the totals both move.
-                        main.reload();
+                        main.refresh();
                     }
                     Err(error) => {
                         let sentence = retry_error_text(&error, main.strings);
@@ -544,13 +549,17 @@ impl Main {
         };
         let store = services.store().clone();
         self.run(
-            move || store.delete(&id).map_err(|error| error.to_string()),
-            |main: &mut Main, result: Result<Option<String>, String>| match result {
-                Ok(audio) => {
-                    remove_audio(audio);
+            move || {
+                let audio = store.delete(&id).map_err(|error| error.to_string())?;
+                // Off the UI thread: removing a file can wait on the disk.
+                remove_audio(audio);
+                Ok(())
+            },
+            |main: &mut Main, result: Result<(), String>| match result {
+                Ok(()) => {
                     let sentence = main.strings.common.deleted;
                     main.toast(sentence);
-                    main.reload();
+                    main.refresh();
                 }
                 Err(error) => main.toast(error),
             },
@@ -564,14 +573,18 @@ impl Main {
         };
         let store = services.store().clone();
         self.run(
-            move || store.delete_all().map_err(|error| error.to_string()),
-            |main: &mut Main, result: Result<Vec<String>, String>| match result {
-                Ok(paths) => {
-                    for path in paths {
-                        remove_audio(Some(path));
-                    }
+            move || {
+                let paths = store.delete_all().map_err(|error| error.to_string())?;
+                // Off the UI thread: removing the files can wait on the disk.
+                for path in paths {
+                    remove_audio(Some(path));
+                }
+                Ok(())
+            },
+            |main: &mut Main, result: Result<(), String>| match result {
+                Ok(()) => {
                     main.history.offset = 0;
-                    main.reload();
+                    main.refresh();
                 }
                 Err(error) => main.toast(error),
             },
@@ -590,7 +603,7 @@ impl Main {
                 Ok(()) => {
                     let sentence = main.strings.common.done;
                     main.toast(sentence);
-                    main.reload();
+                    main.refresh();
                 }
                 Err(error) => main.toast(error),
             },
@@ -629,7 +642,7 @@ impl Main {
                     let sentence = main.download_error(&failure);
                     main.models.errors.insert(finish_id, sentence);
                 }
-                main.reload();
+                main.refresh();
             });
         });
     }
@@ -639,7 +652,7 @@ impl Main {
         if let Some(services) = &self.services {
             services.models().cancel(&id);
         }
-        self.reload();
+        self.refresh();
     }
 
     /// Deletes a model from this Mac, stopping the inference thread if it is loaded.
@@ -665,7 +678,7 @@ impl Main {
                 Ok(()) => {
                     let sentence = main.strings.common.deleted;
                     main.toast(sentence);
-                    main.reload();
+                    main.refresh();
                 }
                 Err(error) => main.toast(error),
             },

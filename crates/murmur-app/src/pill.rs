@@ -176,8 +176,13 @@ impl Pill {
             level,
             SMOOTH_DECAY,
         );
-        self.bars.remove(0);
-        self.bars.push(smoothed);
+        // Shifted in place: a remove and a push would move every bar, thirty times a second.
+        if !self.bars.is_empty() {
+            self.bars.copy_within(1.., 0);
+            if let Some(last) = self.bars.last_mut() {
+                *last = smoothed;
+            }
+        }
     }
 
     /// A capsule click: hand it to the controller, if the shell installed a handler.

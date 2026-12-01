@@ -119,6 +119,9 @@ struct Shared {
     stop_converter: AtomicBool,
     /// Set by the stream error callback (or never, for the WAV device).
     failed: AtomicBool,
+    /// The PCM buffer was taken (`stop`, or a converter timeout): every later append is refused.
+    /// Set under the `pcm` lock, so the converter reads it without locking.
+    fenced: AtomicBool,
     /// Microseconds from `start` to the first callback; `u64::MAX` until it happens.
     first_callback_us: AtomicU64,
     /// Held only while the converter waits, so that setting `stop_converter` under it wakes the
@@ -130,11 +133,13 @@ struct Shared {
 impl Shared {
     fn new() -> Shared {
         Shared {
-            pcm: Mutex::new(Some(Vec::new())),
+            // 15 s: a typical dictation with no reallocation on the converter thread.
+            pcm: Mutex::new(Some(Vec::with_capacity(TARGET_RATE as usize * 15))),
             paused: AtomicBool::new(false),
             stop_owner: AtomicBool::new(false),
             stop_converter: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            fenced: AtomicBool::new(false),
             first_callback_us: AtomicU64::new(u64::MAX),
             converter_wake: Mutex::new(()),
             converter_wake_cv: Condvar::new(),
@@ -308,12 +313,16 @@ fn finish_converter(
             return Err(AudioError::Device("audio converter thread ended".into()));
         }
     }
-    Ok(shared
+    let mut captured = shared
         .pcm
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-        .unwrap_or_default())
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stopped = captured.take().unwrap_or_default();
+    // Fenced while the lock is still held: a converter that already appended sees the flag right
+    // after its own lock, and every later append finds the buffer gone.
+    shared.fenced.store(true, Ordering::Release);
+    drop(captured);
+    Ok(stopped)
 }
 
 impl Drop for Recorder {
@@ -357,12 +366,12 @@ pub fn read_spool(path: &Path) -> Result<Vec<f32>, AudioError> {
     File::open(path)
         .and_then(|mut f| f.read_to_end(&mut bytes))
         .map_err(|e| AudioError::Io(e.to_string()))?;
-    Ok(bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
-        .collect())
+    // Two bytes a sample: size the output once instead of growing it while converting.
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for b in bytes.as_chunks::<2>().0 {
+        out.push(f32::from(i16::from_le_bytes(*b)) / 32768.0);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -432,7 +441,7 @@ fn open_device(
     let (prod, cons) = HeapRb::<f32>::new(rate as usize * channels * RING_SECONDS).split();
     let shared = Arc::clone(shared);
     let stream = match format {
-        SampleFormat::F32 => build_stream::<f32>(&device, config, prod, shared, started, channels),
+        SampleFormat::F32 => build_stream_f32(&device, config, prod, shared, started, channels),
         SampleFormat::I16 => build_stream::<i16>(&device, config, prod, shared, started, channels),
         SampleFormat::I32 => build_stream::<i32>(&device, config, prod, shared, started, channels),
         SampleFormat::U16 => build_stream::<u16>(&device, config, prod, shared, started, channels),
@@ -456,17 +465,18 @@ fn open_device(
     ))
 }
 
-fn build_stream<T>(
+/// Builds the input stream: marks the first callback, honours the pause flag and hands the
+/// samples to `on_data`. The error callback reports a lost device.
+fn build_input<T, F>(
     device: &cpal::Device,
     config: StreamConfig,
-    mut prod: HeapProd<f32>,
     shared: Arc<Shared>,
     started: Instant,
-    channels: usize,
+    mut on_data: F,
 ) -> Result<Stream, cpal::Error>
 where
-    T: SizedSample,
-    f32: FromSample<T>,
+    T: SizedSample + 'static,
+    F: FnMut(&[T]) + Send + 'static,
 {
     let err_shared = Arc::clone(&shared);
     device.build_input_stream(
@@ -477,7 +487,7 @@ where
             if shared.paused.load(Ordering::Relaxed) {
                 return;
             }
-            push_converted(&mut prod, data, channels);
+            on_data(data);
         },
         move |e: cpal::Error| {
             if e.kind() != cpal::ErrorKind::DeviceChanged {
@@ -488,7 +498,41 @@ where
     )
 }
 
-/// Converts to f32 through a stack buffer and pushes whole frames only. Drops audio if the ring is full.
+/// The usual device format: aligned 32-bit float samples go straight into the ring, with no
+/// intermediate copy on the real-time thread.
+fn build_stream_f32(
+    device: &cpal::Device,
+    config: StreamConfig,
+    mut prod: HeapProd<f32>,
+    shared: Arc<Shared>,
+    started: Instant,
+    channels: usize,
+) -> Result<Stream, cpal::Error> {
+    build_input(device, config, shared, started, move |data: &[f32]| {
+        push_frames(&mut prod, data, channels);
+    })
+}
+
+/// Any other sample format: converted to f32 through the stack buffer, then pushed.
+fn build_stream<T>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    mut prod: HeapProd<f32>,
+    shared: Arc<Shared>,
+    started: Instant,
+    channels: usize,
+) -> Result<Stream, cpal::Error>
+where
+    T: SizedSample + 'static,
+    f32: FromSample<T>,
+{
+    build_input(device, config, shared, started, move |data: &[T]| {
+        push_converted(&mut prod, data, channels);
+    })
+}
+
+/// Non-`f32` formats: converts to f32 through a stack buffer and pushes whole frames only. Drops
+/// audio if the ring is full.
 fn push_converted<T>(prod: &mut HeapProd<f32>, data: &[T], channels: usize)
 where
     T: SizedSample,
@@ -630,12 +674,7 @@ fn converter_main(
     let mut first_error: Option<AudioError> = None;
 
     loop {
-        if shared
-            .pcm
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_none()
-        {
+        if shared.fenced.load(Ordering::Acquire) {
             return Ok(());
         }
         // Read the flag before draining: the owner is already gone when it is set, so one more drain is final.
@@ -667,11 +706,7 @@ fn converter_main(
         }
         if shared.failed.load(Ordering::Acquire)
             && !disconnected_sent
-            && shared
-                .pcm
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_some()
+            && !shared.fenced.load(Ordering::Acquire)
         {
             disconnected_sent = true;
             on_event(AudioEvent::Disconnected);
@@ -761,13 +796,8 @@ fn append(
     if let Err(e) = spool.write_all(bytes) {
         first_error.get_or_insert(AudioError::Io(e.to_string()));
     }
-    // Re-check after writing the spool: a converter timeout fences late level events by taking `pcm`.
-    if shared
-        .pcm
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some()
-    {
+    // A converter timeout takes `pcm` and fences, so late level events stop here without a lock.
+    if !shared.fenced.load(Ordering::Acquire) {
         meter.feed(converted, |level| on_event(AudioEvent::Level(level)));
         true
     } else {
@@ -789,6 +819,15 @@ fn downmix_into(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
         out.extend_from_slice(interleaved);
         return;
     }
+    out.reserve(interleaved.len() / channels);
+    if channels == 2 {
+        // The usual input: average each pair. A trailing unpaired sample is dropped, as
+        // `chunks_exact(2)` does.
+        for frame in interleaved.as_chunks::<2>().0 {
+            out.push((frame[0] + frame[1]) * 0.5);
+        }
+        return;
+    }
     let inv = 1.0 / channels as f32;
     out.extend(
         interleaved
@@ -804,6 +843,8 @@ struct Converter {
     resampler: Option<Fft<f32>>,
     /// Mono samples at the source rate waiting for a full resampler chunk.
     pending: Vec<f32>,
+    /// How much of `pending` is consumed: a cursor, so that a consume does not shift the rest.
+    pending_offset: usize,
     out_buf: Vec<f32>,
     tail_buf: Vec<f32>,
     /// Output frames still to drop (the resampler's start-up delay).
@@ -832,17 +873,38 @@ impl Converter {
             let delay = rs.output_delay();
             (Some(rs), buf, delay)
         };
+        let pending = if resampler.is_some() {
+            Vec::with_capacity(RESAMPLE_CHUNK * 4)
+        } else {
+            Vec::new()
+        };
         Ok(Converter {
             channels,
             source_rate,
             resampler,
-            pending: Vec::new(),
+            pending,
+            pending_offset: 0,
             out_buf,
             tail_buf: Vec::new(),
             delay_left,
             in_frames: 0,
             out_frames: 0,
         })
+    }
+
+    /// Forgets `n` consumed samples of `pending`, shifting the rest only when the cursor is worth
+    /// a move. Associated rather than a method: the caller already borrows the resampler.
+    fn consume(pending: &mut Vec<f32>, pending_offset: &mut usize, n: usize) {
+        *pending_offset += n;
+        if *pending_offset == pending.len() {
+            pending.clear();
+            *pending_offset = 0;
+        } else if *pending_offset >= RESAMPLE_CHUNK * 4
+            || (*pending_offset >= RESAMPLE_CHUNK && *pending_offset >= pending.len() / 2)
+        {
+            pending.drain(..*pending_offset);
+            *pending_offset = 0;
+        }
     }
 
     /// Takes interleaved source samples (whole frames) and appends finished 16 kHz mono samples to `out`.
@@ -857,10 +919,12 @@ impl Converter {
         downmix_into(interleaved, self.channels, &mut self.pending);
         loop {
             let need = rs.input_frames_next();
-            if self.pending.len() < need {
+            // Unconsumed samples at the cursor; only `pending` is borrowed, not the whole converter.
+            let ready = &self.pending[self.pending_offset..];
+            if ready.len() < need {
                 return Ok(());
             }
-            let input = InterleavedSlice::new(&self.pending[..need], 1, need)
+            let input = InterleavedSlice::new(&ready[..need], 1, need)
                 .map_err(|e| AudioError::Device(e.to_string()))?;
             let cap = self.out_buf.len();
             let mut output = InterleavedSlice::new_mut(&mut self.out_buf, 1, cap)
@@ -874,7 +938,7 @@ impl Converter {
                 &mut self.out_frames,
                 out,
             );
-            self.pending.drain(..read);
+            Self::consume(&mut self.pending, &mut self.pending_offset, read);
         }
     }
 
@@ -892,10 +956,11 @@ impl Converter {
                 break;
             }
             let need = rs.input_frames_next();
-            let partial = self.pending.len().min(need);
+            let partial = (self.pending.len() - self.pending_offset).min(need);
             self.tail_buf.clear();
             self.tail_buf.resize(need, 0.0);
-            self.tail_buf[..partial].copy_from_slice(&self.pending[..partial]);
+            self.tail_buf[..partial]
+                .copy_from_slice(&self.pending[self.pending_offset..self.pending_offset + partial]);
             let input = InterleavedSlice::new(&self.tail_buf, 1, need)
                 .map_err(|e| AudioError::Device(e.to_string()))?;
             let cap = self.out_buf.len();
@@ -914,7 +979,7 @@ impl Converter {
                 &mut self.out_frames,
                 out,
             );
-            self.pending.drain(..partial);
+            Self::consume(&mut self.pending, &mut self.pending_offset, partial);
         }
         out.truncate(limit);
         Ok(())
@@ -1138,6 +1203,64 @@ mod tests {
         assert!((stereo16k[0] - 0.3).abs() < 1e-6 && (stereo16k[1] + 0.3).abs() < 1e-6);
         let six = convert_all(16_000, 6, &[1.0; 12], 2);
         assert_eq!(six, vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn downmix_stereo_averages_pairs_and_drops_a_stray_sample() {
+        let frames = [(0.8_f32, 0.4_f32), (-0.6, 0.1), (0.25, -1.0), (0.0, 0.0)];
+        let mut interleaved = Vec::new();
+        for (left, right) in frames {
+            interleaved.extend_from_slice(&[left, right]);
+        }
+        // An unpaired last sample has no frame: dropped, as `chunks_exact(2)` does.
+        interleaved.push(0.9);
+        let mut out = Vec::new();
+        downmix_into(&interleaved, 2, &mut out);
+        let expected: Vec<f32> = frames.iter().map(|(l, r)| (l + r) * 0.5).collect();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn converter_cursor_matches_one_large_block_and_drains() {
+        // 3 s of 48 kHz stereo, fed in small irregular blocks: the cursor must give exactly the
+        // samples one large block gives.
+        let rate = 48_000_u32;
+        let frames = 3 * rate as usize;
+        let source: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let s = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / rate as f32).sin();
+                [s, s]
+            })
+            .collect();
+        let blocks = [37_usize, 256, 1500];
+        let mut converter = Converter::new(rate, 2).unwrap();
+        let mut out = Vec::new();
+        let mut at = 0;
+        let mut block = 0;
+        while at < frames {
+            let n = blocks[block % blocks.len()].min(frames - at);
+            converter
+                .push(&source[at * 2..(at + n) * 2], &mut out)
+                .unwrap();
+            at += n;
+            block += 1;
+        }
+        converter.finish(&mut out).unwrap();
+        assert!(
+            converter.pending.is_empty() && converter.pending_offset == 0,
+            "cursor not drained: {} samples at offset {}",
+            converter.pending.len(),
+            converter.pending_offset
+        );
+
+        let whole = convert_all(rate, 2, &source, frames);
+        assert_eq!(out.len(), whole.len());
+        let diff = out
+            .iter()
+            .zip(&whole)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(diff < 1e-6, "max diff {diff}");
     }
 
     #[test]
