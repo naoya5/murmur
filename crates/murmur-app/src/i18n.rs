@@ -1,0 +1,1295 @@
+//! SOT: ui-strings
+//!
+//! What: every string the Rune main window shows, in English and Japanese, keyed by screen, plus
+//! the few helpers that build a sentence around a number, a size or an accelerator.
+//! Why: this table is the product's copy and the only one; a second, diverging table in the shell
+//! would let two screens say different things. It was ported section for section from the React
+//! UI's `src/i18n.ts`, which Phase 4B removed, so a missing line is a compile error rather than a
+//! blank label.
+//! Where: `crate::views::*` and `crate::ui::*` read it through `Main::t` (`Strings`), picked from
+//! `settings.ui_language` in `crate::main_window`; `Strings` holds only `&'static str`, so the two
+//! tables are `static` and a screen borrows one.
+
+use murmur_core::Language;
+use murmur_core::settings::UiLanguage;
+
+/// The two languages the UI has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Locale {
+    En,
+    Ja,
+}
+
+impl Locale {
+    /// Whether sentences join their parts without a space, as Japanese does.
+    pub fn tight(self) -> bool {
+        matches!(self, Locale::Ja)
+    }
+}
+
+/// The app, the navigation and the words every screen shares.
+#[derive(Clone, Copy)]
+pub struct Common {
+    pub app_name: &'static str,
+    pub ok: &'static str,
+    pub cancel: &'static str,
+    pub save: &'static str,
+    pub delete: &'static str,
+    pub done: &'static str,
+    pub back: &'static str,
+    pub next: &'static str,
+    pub skip: &'static str,
+    pub retry: &'static str,
+    pub close: &'static str,
+    pub copy: &'static str,
+    pub edit: &'static str,
+    pub add: &'static str,
+    pub on: &'static str,
+    pub off: &'static str,
+    pub never: &'static str,
+    pub loading: &'static str,
+    pub copied: &'static str,
+    pub deleted: &'static str,
+    pub saved: &'static str,
+    pub japanese: &'static str,
+    pub english: &'static str,
+    pub both: &'static str,
+    pub system: &'static str,
+    pub failed: &'static str,
+}
+
+/// The sidebar's labels.
+#[derive(Clone, Copy)]
+pub struct Nav {
+    pub home: &'static str,
+    pub history: &'static str,
+    pub dictionary: &'static str,
+    pub models: &'static str,
+    pub settings: &'static str,
+}
+
+/// The Home screen.
+#[derive(Clone, Copy)]
+pub struct HomeText {
+    pub title: &'static str,
+    pub time_saved: &'static str,
+    pub sessions: &'static str,
+    pub words: &'static str,
+    pub characters: &'static str,
+    pub speaking_rate: &'static str,
+    pub wpm: &'static str,
+    pub cpm: &'static str,
+    pub latency: &'static str,
+    pub latency_hint: &'static str,
+    pub streak: &'static str,
+    pub day: &'static str,
+    pub days: &'static str,
+    pub activity: &'static str,
+    pub last_weeks: &'static str,
+    pub last_14: &'static str,
+    pub per_day: &'static str,
+    pub empty_title: &'static str,
+    pub none_yet: &'static str,
+    pub load_error: &'static str,
+    pub recent: &'static str,
+    pub recent_all: &'static str,
+}
+
+/// The History screen.
+#[derive(Clone, Copy)]
+pub struct HistoryText {
+    pub title: &'static str,
+    pub search: &'static str,
+    pub clear_all: &'static str,
+    pub clear_title: &'static str,
+    pub clear_body: &'static str,
+    pub clear_confirm: &'static str,
+    pub empty_title: &'static str,
+    pub empty_body: &'static str,
+    pub no_match: &'static str,
+    pub no_match_body: &'static str,
+    pub expand: &'static str,
+    pub collapse: &'static str,
+    pub prev: &'static str,
+    pub next: &'static str,
+    pub status_failed: &'static str,
+    pub status_recovered: &'static str,
+    pub retrying: &'static str,
+    pub retry_failed: &'static str,
+    pub retry_not_found: &'static str,
+    pub retry_audio_missing: &'static str,
+    pub retry_model_missing: &'static str,
+    pub retry_no_speech: &'static str,
+    pub load_error: &'static str,
+    pub refine_translate: &'static str,
+    pub refine_clean: &'static str,
+    pub refine_skipped: &'static str,
+    pub refine_failed_translate: &'static str,
+    pub refine_failed_clean: &'static str,
+    pub show_before_translate: &'static str,
+    pub show_before_clean: &'static str,
+    pub hide_before_translate: &'static str,
+    pub hide_before_clean: &'static str,
+    pub copy_before_translate: &'static str,
+    pub copy_before_clean: &'static str,
+    pub failure_timeout: &'static str,
+    pub failure_empty_result: &'static str,
+    pub failure_model_missing: &'static str,
+    pub failure_model_load_failed: &'static str,
+    pub failure_engine: &'static str,
+    pub failure_audio: &'static str,
+}
+
+/// The Dictionary screen.
+#[derive(Clone, Copy)]
+pub struct DictionaryText {
+    pub title: &'static str,
+    pub lead: &'static str,
+    pub explain: &'static str,
+    pub add_entry: &'static str,
+    pub written: &'static str,
+    pub written_placeholder: &'static str,
+    pub readings: &'static str,
+    pub readings_placeholder: &'static str,
+    pub readings_hint: &'static str,
+    pub scope: &'static str,
+    pub empty_title: &'static str,
+    pub empty_body: &'static str,
+    pub delete_body: &'static str,
+    pub need_written: &'static str,
+}
+
+/// The Models screen.
+#[derive(Clone, Copy)]
+pub struct ModelsText {
+    pub title: &'static str,
+    pub lead: &'static str,
+    pub for_japanese: &'static str,
+    pub for_english: &'static str,
+    pub helper: &'static str,
+    pub helper_hint: &'static str,
+    pub installed: &'static str,
+    pub not_installed: &'static str,
+    pub in_use: &'static str,
+    pub download: &'static str,
+    pub downloading: &'static str,
+    pub cancel: &'static str,
+    pub delete: &'static str,
+    pub tier_standard: &'static str,
+    pub tier_light: &'static str,
+    pub tier_multilingual: &'static str,
+    pub license: &'static str,
+    pub delete_body: &'static str,
+    pub delete_in_use: &'static str,
+    pub error_offline: &'static str,
+    pub error_disk: &'static str,
+    pub error_generic: &'static str,
+    pub load_error: &'static str,
+    pub refine: &'static str,
+    pub refine_hint: &'static str,
+    pub task_translate: &'static str,
+    pub task_clean: &'static str,
+    pub memory: &'static str,
+}
+
+/// The Settings screen, including the three experimental sections.
+#[derive(Clone, Copy)]
+pub struct SettingsText {
+    pub title: &'static str,
+    pub general: &'static str,
+    pub recording: &'static str,
+    pub output: &'static str,
+    pub text: &'static str,
+    pub stats: &'static str,
+    pub privacy: &'static str,
+    pub privacy_tab: &'static str,
+    pub about: &'static str,
+    pub ui_language: &'static str,
+    pub ui_language_hint: &'static str,
+    pub launch_at_login: &'static str,
+    pub auto_check_updates: &'static str,
+    pub auto_check_updates_hint: &'static str,
+    pub sounds: &'static str,
+    pub hotkey: &'static str,
+    pub hotkey_hint: &'static str,
+    pub alternate_hotkey: &'static str,
+    pub alternate_hotkey_hint: &'static str,
+    pub record_mode: &'static str,
+    pub toggle: &'static str,
+    pub push_to_talk: &'static str,
+    pub microphone: &'static str,
+    pub system_default: &'static str,
+    pub language: &'static str,
+    pub language_hint: &'static str,
+    pub model: &'static str,
+    pub manage_models: &'static str,
+    pub unload_model: &'static str,
+    pub unload_model_hint: &'static str,
+    pub keep_loaded: &'static str,
+    pub minutes: &'static str,
+    pub auto_paste: &'static str,
+    pub auto_paste_hint: &'static str,
+    pub restore_clipboard: &'static str,
+    pub restore_clipboard_hint: &'static str,
+    pub remove_fillers: &'static str,
+    pub remove_fillers_hint: &'static str,
+    pub final_punctuation: &'static str,
+    pub dictionary: &'static str,
+    pub open_dictionary: &'static str,
+    pub typing_wpm: &'static str,
+    pub typing_cpm: &'static str,
+    pub typing_hint: &'static str,
+    pub reset_stats: &'static str,
+    pub reset_title: &'static str,
+    pub reset_body: &'static str,
+    pub reset_confirm: &'static str,
+    pub retention: &'static str,
+    pub forever: &'static str,
+    pub for_days: &'static str,
+    pub days: &'static str,
+    pub permissions: &'static str,
+    pub mic_permission: &'static str,
+    pub accessibility_permission: &'static str,
+    pub accessibility_hint: &'static str,
+    pub granted: &'static str,
+    pub denied: &'static str,
+    pub not_determined: &'static str,
+    pub allow: &'static str,
+    pub open_system_settings: &'static str,
+    pub data_dir: &'static str,
+    pub privacy_note: &'static str,
+    pub version: &'static str,
+    pub updates: &'static str,
+    pub check_for_updates: &'static str,
+    pub checking: &'static str,
+    pub up_to_date: &'static str,
+    pub installing: &'static str,
+    pub install_and_restart: &'static str,
+    pub update_check_failed: &'static str,
+    pub update_install_failed: &'static str,
+    pub release_notes: &'static str,
+    pub dismiss: &'static str,
+    pub engine: &'static str,
+    pub schema: &'static str,
+    pub show_onboarding: &'static str,
+    pub show_onboarding_action: &'static str,
+    pub onboarding_done: &'static str,
+    pub save_failed: &'static str,
+    pub apply_invalid: &'static str,
+    pub apply_hotkey: &'static str,
+    pub apply_autostart: &'static str,
+    pub apply_save: &'static str,
+    pub experimental_title: &'static str,
+    pub experimental_badge: &'static str,
+    pub annotations_toggle: &'static str,
+    pub annotations_hint: &'static str,
+    pub annotations_storage_note: &'static str,
+    pub annotations_hotkey: &'static str,
+    pub annotations_hotkey_hint: &'static str,
+    pub annotations_permission: &'static str,
+    pub annotations_permission_hint: &'static str,
+    pub annotations_retention: &'static str,
+    pub annotations_retention_hint: &'static str,
+    pub refine: &'static str,
+    pub refine_hint: &'static str,
+    pub refine_lists: &'static str,
+    pub refine_lists_hint: &'static str,
+    pub refine_note: &'static str,
+    pub refine_model_missing: &'static str,
+    pub refine_start_failed: &'static str,
+    pub translate: &'static str,
+    pub translate_hint: &'static str,
+    pub translate_hotkey: &'static str,
+    pub translate_hotkey_hint: &'static str,
+    pub translate_models: &'static str,
+    pub translate_models_ready: &'static str,
+    pub translate_models_missing: &'static str,
+    pub open_models: &'static str,
+    pub translate_start_failed: &'static str,
+    pub clean_start_failed: &'static str,
+    pub translate_note: &'static str,
+}
+
+/// The first-run guide.
+#[derive(Clone, Copy)]
+pub struct OnboardingText {
+    pub welcome: &'static str,
+    pub welcome_text: &'static str,
+    pub step_mic: &'static str,
+    pub step_mic_text: &'static str,
+    pub allow_mic: &'static str,
+    pub mic_granted: &'static str,
+    pub mic_denied: &'static str,
+    pub step_ax: &'static str,
+    pub step_ax_text: &'static str,
+    pub allow_ax: &'static str,
+    pub ax_granted: &'static str,
+    pub ax_pending: &'static str,
+    pub step_model: &'static str,
+    pub choose_language: &'static str,
+    pub download_all: &'static str,
+    pub model_ready: &'static str,
+    pub step_test: &'static str,
+    pub test_placeholder: &'static str,
+    pub test_copy_only: &'static str,
+    pub test_success: &'static str,
+    pub start_with_button: &'static str,
+    pub finish: &'static str,
+}
+
+/// The hotkey recorder.
+#[derive(Clone, Copy)]
+pub struct HotkeyText {
+    pub press_keys: &'static str,
+    pub none: &'static str,
+    pub modifiers_only: &'static str,
+    pub esc_to_cancel: &'static str,
+}
+
+/// The unit words the duration formatter joins.
+#[derive(Clone, Copy)]
+pub struct Units {
+    pub hours: &'static str,
+    pub minutes: &'static str,
+    pub seconds: &'static str,
+    pub ms: &'static str,
+}
+
+/// Every string the Rune window shows, in one language.
+#[derive(Clone, Copy)]
+pub struct Strings {
+    pub locale: Locale,
+    pub common: Common,
+    pub nav: Nav,
+    pub home: HomeText,
+    pub history: HistoryText,
+    pub dictionary: DictionaryText,
+    pub models: ModelsText,
+    pub settings: SettingsText,
+    pub onboarding: OnboardingText,
+    pub hotkey: HotkeyText,
+    pub units: Units,
+}
+
+impl Strings {
+    /// "1 today" / "3 today".
+    pub fn today(&self, n: u32) -> String {
+        match self.locale {
+            Locale::En if n == 1 => "1 today".to_owned(),
+            Locale::En => format!("{n} today"),
+            Locale::Ja => format!("今日 {n} 回"),
+        }
+    }
+
+    /// The sentence under the hero number on Home.
+    pub fn time_saved_sub(&self, spoke: &str, typed: &str) -> String {
+        match self.locale {
+            Locale::En => {
+                format!("You spoke for {spoke}. Typing the same text would take about {typed}.")
+            }
+            Locale::Ja => format!("話した時間は {spoke}。同じ文を打つと約 {typed} かかります。"),
+        }
+    }
+
+    /// What to do when the history is empty.
+    pub fn home_empty_body(&self, hotkey: &str) -> String {
+        match self.locale {
+            Locale::En => format!(
+                "Put the cursor in any text field, press {hotkey} and say something. Your first \
+                 result lands here."
+            ),
+            Locale::Ja => format!(
+                "入力欄にカーソルを置いて {hotkey} を押し、話してください。最初の結果がここに表示されます。"
+            ),
+        }
+    }
+
+    /// "1 to 20 of 340" / "340 件中 1 から 20".
+    pub fn page_of(&self, from: u32, to: u32, total: u32) -> String {
+        match self.locale {
+            Locale::En => format!("{from} to {to} of {total}"),
+            Locale::Ja => format!("{total} 件中 {from} から {to}"),
+        }
+    }
+
+    /// "1 word" / "3 words" / "3 語".
+    pub fn entry_count(&self, n: usize) -> String {
+        match self.locale {
+            Locale::En if n == 1 => "1 word".to_owned(),
+            Locale::En => format!("{n} words"),
+            Locale::Ja => format!("{n} 語"),
+        }
+    }
+
+    /// `Remove "<word>"?`.
+    pub fn dictionary_delete_title(&self, word: &str) -> String {
+        match self.locale {
+            Locale::En => format!("Remove \"{word}\"?"),
+            Locale::Ja => format!("「{word}」を削除しますか?"),
+        }
+    }
+
+    /// `Use for <language>`.
+    pub fn choose_for(&self, language: &str) -> String {
+        match self.locale {
+            Locale::En => format!("Use for {language}"),
+            Locale::Ja => format!("{language}に使う"),
+        }
+    }
+
+    /// `Used for <language>`.
+    pub fn used_for(&self, language: &str) -> String {
+        match self.locale {
+            Locale::En => format!("Used for {language}"),
+            Locale::Ja => format!("{language}で使用中"),
+        }
+    }
+
+    /// `Delete <name>?`.
+    pub fn model_delete_title(&self, name: &str) -> String {
+        match self.locale {
+            Locale::En => format!("Delete {name}?"),
+            Locale::Ja => format!("{name} を削除しますか?"),
+        }
+    }
+
+    /// `<rate>/s`.
+    pub fn rate(&self, per_second: &str) -> String {
+        match self.locale {
+            Locale::En => format!("{per_second}/s"),
+            Locale::Ja => format!("{per_second}/秒"),
+        }
+    }
+
+    /// `About <size> of memory in use`.
+    pub fn memory(&self, size: &str) -> String {
+        match self.locale {
+            Locale::En => format!("About {size} of memory in use"),
+            Locale::Ja => format!("使用中のメモリ 約 {size}"),
+        }
+    }
+
+    /// `after <n> min` / `<n> 分後`.
+    pub fn unload_after(&self, minutes: u32) -> String {
+        match self.locale {
+            Locale::En => format!("after {minutes} min"),
+            Locale::Ja => format!("{minutes} 分後"),
+        }
+    }
+
+    /// The model sentence on the onboarding's third step.
+    pub fn step_model_text(&self, language: &str) -> String {
+        match self.locale {
+            Locale::En => format!(
+                "Download the {language} model and the small helper model. Everything runs on \
+                 your Mac."
+            ),
+            Locale::Ja => format!(
+                "{language}のモデルと、小さな補助モデルをダウンロードします。すべてこの Mac で動きます。"
+            ),
+        }
+    }
+
+    /// The sentence on the onboarding's fourth step.
+    pub fn step_test_text(&self, hotkey: &str) -> String {
+        match self.locale {
+            Locale::En => format!(
+                "Click the box below, press {hotkey} and say something. Press {hotkey} again to \
+                 stop."
+            ),
+            Locale::Ja => format!(
+                "下の欄をクリックして {hotkey} を押し、話してください。もう一度 {hotkey} を押すと止まります。"
+            ),
+        }
+    }
+
+    /// `<name> is downloaded.`
+    pub fn refine_model_ready(&self, name: &str) -> String {
+        match self.locale {
+            Locale::En => format!("{name} is downloaded."),
+            Locale::Ja => format!("{name} はダウンロード済みです。"),
+        }
+    }
+
+    /// `Download the cleanup model (<size>) first.`
+    pub fn refine_model_missing(&self, size: &str) -> String {
+        match self.locale {
+            Locale::En => format!("Download the cleanup model ({size}) first."),
+            Locale::Ja => format!("先に整形のモデル ({size}) をダウンロードしてください。"),
+        }
+    }
+
+    /// `The cleanup model could not start (<code>).`
+    pub fn refine_start_failed(&self, code: &str) -> String {
+        match self.locale {
+            Locale::En => format!(
+                "The cleanup model could not start ({code}). The rule-formatted text is used \
+                 until it starts."
+            ),
+            Locale::Ja => format!(
+                "整形のモデルを起動できませんでした ({code})。起動できるまで、ルールで整えた文を使います。"
+            ),
+        }
+    }
+
+    /// `The translation model could not start (<code>).`
+    pub fn translate_start_failed(&self, code: &str) -> String {
+        match self.locale {
+            Locale::En => format!(
+                "The translation model could not start ({code}). Translations copy the Japanese \
+                 until it starts."
+            ),
+            Locale::Ja => format!(
+                "翻訳のモデルを起動できませんでした ({code})。起動できるまで、翻訳の代わりに日本語をコピーします。"
+            ),
+        }
+    }
+
+    /// `The cleanup model of a translation could not start (<code>).`
+    pub fn clean_start_failed(&self, code: &str) -> String {
+        match self.locale {
+            Locale::En => format!(
+                "The cleanup model could not start ({code}). Texts are translated without cleanup \
+                 until it starts."
+            ),
+            Locale::Ja => format!(
+                "整形のモデルを起動できませんでした ({code})。起動できるまで、整形しないで訳します。"
+            ),
+        }
+    }
+
+    /// `Download the translation and cleanup models (<size>) first.`
+    pub fn translate_models_missing(&self, size: &str) -> String {
+        match self.locale {
+            Locale::En => format!("Download the translation and cleanup models ({size}) first."),
+            Locale::Ja => {
+                format!("先に翻訳と整形のモデル ({size}) をダウンロードしてください。")
+            }
+        }
+    }
+
+    /// The name of a spoken language in this UI language.
+    pub fn language_name(&self, language: Language) -> &'static str {
+        match language {
+            Language::Ja => self.common.japanese,
+            Language::En => self.common.english,
+        }
+    }
+
+    /// The "<n> words" hint on the Settings screen's dictionary row.
+    pub fn dictionary_hint(&self, n: usize) -> String {
+        self.entry_count(n)
+    }
+
+    /// `Version <version> is available`, as the banner and the About row say it.
+    pub fn update_available(&self, version: &str) -> String {
+        match self.locale {
+            Locale::En => format!("Version {version} is available"),
+            Locale::Ja => format!("バージョン {version} が利用できます"),
+        }
+    }
+
+    /// The sentence under an update that failed: what it could not do, and why.
+    pub fn update_failed(&self, error: &crate::updater::UpdateError) -> String {
+        let head = if error.kind() == "check" {
+            self.settings.update_check_failed
+        } else {
+            self.settings.update_install_failed
+        };
+        format!("{head}. {}", error.message())
+    }
+}
+
+/// The English table.
+pub static EN: Strings = Strings {
+    locale: Locale::En,
+    common: Common {
+        app_name: "Murmur",
+        ok: "OK",
+        cancel: "Cancel",
+        save: "Save",
+        delete: "Delete",
+        done: "Done",
+        back: "Back",
+        next: "Next",
+        skip: "Skip for now",
+        retry: "Retry",
+        close: "Close",
+        copy: "Copy",
+        edit: "Edit",
+        add: "Add",
+        on: "On",
+        off: "Off",
+        never: "Never",
+        loading: "Loading",
+        copied: "Copied",
+        deleted: "Deleted",
+        saved: "Saved",
+        japanese: "Japanese",
+        english: "English",
+        both: "Both",
+        system: "System",
+        failed: "Something went wrong",
+    },
+    nav: Nav {
+        home: "Home",
+        history: "History",
+        dictionary: "Dictionary",
+        models: "Models",
+        settings: "Settings",
+    },
+    home: HomeText {
+        title: "Home",
+        time_saved: "Time saved by speaking",
+        sessions: "Dictations",
+        words: "Words",
+        characters: "Characters",
+        speaking_rate: "Speaking rate",
+        wpm: "words/min",
+        cpm: "chars/min",
+        latency: "Latency",
+        latency_hint: "median, stop to clipboard",
+        streak: "Streak",
+        day: "day",
+        days: "days",
+        activity: "Activity",
+        last_weeks: "Last 20 weeks",
+        last_14: "Last 14 days",
+        per_day: "dictations per day",
+        empty_title: "Nothing dictated yet",
+        none_yet: "No data yet",
+        load_error: "The dashboard could not be loaded.",
+        recent: "Recent",
+        recent_all: "See all",
+    },
+    history: HistoryText {
+        title: "History",
+        search: "Search",
+        clear_all: "Clear all",
+        clear_title: "Clear the whole history?",
+        clear_body: "Every transcript and saved audio is removed from this Mac. Your dictation \
+                     totals stay.",
+        clear_confirm: "Clear history",
+        empty_title: "No dictations yet",
+        empty_body: "Results appear here the moment they are pasted.",
+        no_match: "Nothing matches",
+        no_match_body: "Try another word, or clear the search.",
+        expand: "Show more",
+        collapse: "Show less",
+        prev: "Newer",
+        next: "Older",
+        status_failed: "Failed",
+        status_recovered: "Recovered",
+        retrying: "Retrying",
+        retry_failed: "Retry did not work",
+        retry_not_found: "This entry no longer exists.",
+        retry_audio_missing: "The audio of this entry was already removed.",
+        retry_model_missing: "Download the model for this language first.",
+        retry_no_speech: "No speech was found in the audio.",
+        load_error: "The history could not be loaded.",
+        refine_translate: "Translated",
+        refine_clean: "Cleaned up",
+        refine_skipped: "Cleanup skipped",
+        refine_failed_translate: "Not translated",
+        refine_failed_clean: "Not cleaned up",
+        show_before_translate: "Show the Japanese",
+        show_before_clean: "Show the text before cleanup",
+        hide_before_translate: "Hide the Japanese",
+        hide_before_clean: "Hide the text before cleanup",
+        copy_before_translate: "Copy the Japanese",
+        copy_before_clean: "Copy the text before cleanup",
+        failure_timeout: "Transcription took too long",
+        failure_empty_result: "The model returned no text",
+        failure_model_missing: "Model not downloaded",
+        failure_model_load_failed: "The model could not be loaded",
+        failure_engine: "Engine error",
+        failure_audio: "The audio could not be read",
+    },
+    dictionary: DictionaryText {
+        title: "Dictionary",
+        lead: "Words Murmur should write your way: names, products, jargon.",
+        explain: "Give each word its written form and how it sounds. Example: Claude Code sounds \
+                  like クロードコード.",
+        add_entry: "Add word",
+        written: "Written as",
+        written_placeholder: "Claude Code",
+        readings: "Sounds like",
+        readings_placeholder: "クロードコード",
+        readings_hint: "Press Return after each reading. For English, type the spelling that gets \
+                        heard instead, like cloud code.",
+        scope: "Applies to",
+        empty_title: "No words yet",
+        empty_body: "Add names and terms the model gets wrong, and they are written your way next \
+                     time.",
+        delete_body: "Future dictations write it the way the model hears it.",
+        need_written: "Enter the written form.",
+    },
+    models: ModelsText {
+        title: "Models",
+        lead: "Models run on this Mac. Nothing you say leaves it.",
+        for_japanese: "Japanese",
+        for_english: "English",
+        helper: "Helper",
+        helper_hint: "Finds where speech starts and stops. Needed for every language.",
+        installed: "Installed",
+        not_installed: "Not downloaded",
+        in_use: "In use",
+        download: "Download",
+        downloading: "Downloading",
+        cancel: "Cancel",
+        delete: "Delete",
+        tier_standard: "Standard",
+        tier_light: "Light",
+        tier_multilingual: "Multilingual",
+        license: "License",
+        delete_body: "You can download it again at any time.",
+        delete_in_use: "This model is in use. Choose another model first.",
+        error_offline: "No connection. Check the network and try again.",
+        error_disk: "Not enough free space on this Mac.",
+        error_generic: "The download did not finish.",
+        load_error: "The model list could not be loaded.",
+        refine: "Cleanup and translation",
+        refine_hint: "Dictation cleanup uses only the model marked Cleanup. Translation needs \
+                      both models.",
+        task_translate: "Translation",
+        task_clean: "Cleanup",
+        memory: "About <size> of memory in use",
+    },
+    settings: SettingsText {
+        title: "Settings",
+        general: "General",
+        recording: "Recording",
+        output: "Output",
+        text: "Text",
+        stats: "Dictation stats",
+        privacy: "Privacy and data",
+        privacy_tab: "Privacy",
+        about: "About",
+        ui_language: "Language of this app",
+        ui_language_hint: "System follows macOS.",
+        launch_at_login: "Open at login",
+        auto_check_updates: "Check for updates automatically",
+        auto_check_updates_hint: "The only network call besides model downloads.",
+        sounds: "Start and stop sounds",
+        hotkey: "Hotkey",
+        hotkey_hint: "Press it to start, press again to stop.",
+        alternate_hotkey: "Hotkey for the other language",
+        alternate_hotkey_hint: "Records in the language you are not using. Leave empty to skip.",
+        record_mode: "Record",
+        toggle: "Press to toggle",
+        push_to_talk: "Hold to talk",
+        microphone: "Microphone",
+        system_default: "System default",
+        language: "Spoken language",
+        language_hint: "Fixed for each recording. Pick the one you use most.",
+        model: "Model",
+        manage_models: "Manage models",
+        unload_model: "Unload the model when idle",
+        unload_model_hint: "Frees memory. The next dictation starts a little slower.",
+        keep_loaded: "Keep loaded",
+        minutes: "min",
+        auto_paste: "Paste automatically",
+        auto_paste_hint: "Off: the text is only copied. Press ⌘V yourself.",
+        restore_clipboard: "Restore the clipboard afterwards",
+        restore_clipboard_hint: "Puts back what was on the clipboard once the text is pasted.",
+        remove_fillers: "Remove fillers",
+        remove_fillers_hint: "Drops um, uh, えーと, あのー.",
+        final_punctuation: "End sentences with punctuation",
+        dictionary: "Dictionary",
+        open_dictionary: "Open",
+        typing_wpm: "Your typing speed, English",
+        typing_cpm: "Your typing speed, Japanese",
+        typing_hint: "Used to estimate the time you save.",
+        reset_stats: "Reset stats",
+        reset_title: "Reset the dictation stats?",
+        reset_body: "Totals, streak and charts start from zero. The history is kept.",
+        reset_confirm: "Reset",
+        retention: "Keep history",
+        forever: "Forever",
+        for_days: "For a number of days",
+        days: "days",
+        permissions: "Permissions",
+        mic_permission: "Microphone",
+        accessibility_permission: "Accessibility",
+        accessibility_hint: "Lets Murmur paste for you. Without it, the text is only copied.",
+        granted: "Allowed",
+        denied: "Denied",
+        not_determined: "Not asked yet",
+        allow: "Allow",
+        open_system_settings: "Open System Settings",
+        data_dir: "Data folder",
+        privacy_note: "Everything runs on this Mac. No audio or text leaves it. There is no \
+                       telemetry.",
+        version: "Version",
+        updates: "Updates",
+        check_for_updates: "Check for updates",
+        checking: "Checking",
+        up_to_date: "Murmur is up to date",
+        installing: "Installing",
+        install_and_restart: "Install and restart",
+        update_check_failed: "Could not reach GitHub to check for updates",
+        update_install_failed: "The update could not be installed",
+        release_notes: "What changed",
+        dismiss: "Not now",
+        engine: "Engine",
+        schema: "Settings format",
+        show_onboarding: "Show the welcome guide again",
+        show_onboarding_action: "Show",
+        onboarding_done: "Welcome guide completed",
+        save_failed: "Could not save",
+        apply_invalid: "Invalid value",
+        apply_hotkey: "This hotkey could not be registered",
+        apply_autostart: "Open at login could not be changed",
+        apply_save: "The settings could not be saved",
+        experimental_title: "Experimental",
+        experimental_badge: "Preview",
+        annotations_toggle: "Screen annotations",
+        annotations_hint: "Talk while you show your screen. Murmur pastes a few pictures and your \
+                           words into the app in front.",
+        annotations_storage_note: "Pictures of your screen are kept on this Mac for the number of \
+                                   days set here. The AI app you paste into receives them. While \
+                                   recording, ⇧ + click does not reach other apps.",
+        annotations_hotkey: "Annotation hotkey",
+        annotations_hotkey_hint: "Press it to start, press again to stop and paste.",
+        annotations_permission: "Screen Recording",
+        annotations_permission_hint: "Lets Murmur take pictures of your screen while you record.",
+        annotations_retention: "Keep pictures",
+        annotations_retention_hint: "Older ones are deleted on their own.",
+        refine: "Cleanup (LLM)",
+        refine_hint: "Light cleanup of Japanese dictation before pasting, using a model on this \
+                      Mac. English dictation is unchanged.",
+        refine_lists: "Bullet lists",
+        refine_lists_hint: "Ask the model to turn spoken lists into bullet points. Changes apply \
+                            to the next recording; translation is unchanged.",
+        refine_note: "Very short, unmarked texts and texts over 150 characters skip cleanup. If \
+                      cleanup fails, the rule-formatted text is used. The model stops after 5 \
+                      minutes without use.",
+        refine_model_missing: "Download the cleanup model first.",
+        refine_start_failed: "The cleanup model could not start.",
+        translate: "Translation (Japanese to English)",
+        translate_hint: "Speak Japanese with its own hotkey, and the English is pasted. Models on \
+                         this Mac do the translation.",
+        translate_hotkey: "Translation hotkey",
+        translate_hotkey_hint: "Records like the main hotkey. Speak Japanese with it.",
+        translate_models: "Models",
+        translate_models_ready: "Both models are downloaded.",
+        translate_models_missing: "Download the translation and cleanup models first.",
+        open_models: "Open Models",
+        translate_start_failed: "The translation model could not start.",
+        clean_start_failed: "The cleanup model could not start.",
+        translate_note: "Only Japanese to English. When a translation fails, nothing is pasted \
+                         and the Japanese is copied. The models stop after 5 minutes without use.",
+    },
+    onboarding: OnboardingText {
+        welcome: "Welcome to Murmur",
+        welcome_text: "Speak, and the words appear where your cursor is. Four quick steps and \
+                       you are set.",
+        step_mic: "Microphone",
+        step_mic_text: "Murmur listens only while you record, between the two presses of the \
+                        hotkey. Audio never leaves this Mac.",
+        allow_mic: "Allow microphone",
+        mic_granted: "Microphone allowed",
+        mic_denied: "Microphone is off for Murmur. Turn it on in System Settings.",
+        step_ax: "Automatic paste",
+        step_ax_text: "With the Accessibility permission, Murmur pastes the text for you. Without \
+                       it, the text is copied and you press ⌘V.",
+        allow_ax: "Allow in System Settings",
+        ax_granted: "Automatic paste is on",
+        ax_pending: "After you allow it, come back here.",
+        step_model: "Speech model",
+        choose_language: "I mostly speak",
+        download_all: "Download",
+        model_ready: "Models are ready",
+        step_test: "Try it",
+        test_placeholder: "Your words land here",
+        test_copy_only: "Automatic paste is off, so press ⌘V after the pill says Copied.",
+        test_success: "It works. You are ready.",
+        start_with_button: "Start recording",
+        finish: "Start using Murmur",
+    },
+    hotkey: HotkeyText {
+        press_keys: "Press keys",
+        none: "None",
+        modifiers_only: "Add a letter or key to the modifiers.",
+        esc_to_cancel: "Esc cancels",
+    },
+    units: Units {
+        hours: "h",
+        minutes: "min",
+        seconds: "s",
+        ms: "ms",
+    },
+};
+
+/// The Japanese table.
+pub static JA: Strings = Strings {
+    locale: Locale::Ja,
+    common: Common {
+        app_name: "Murmur",
+        ok: "OK",
+        cancel: "キャンセル",
+        save: "保存",
+        delete: "削除",
+        done: "完了",
+        back: "戻る",
+        next: "次へ",
+        skip: "あとで",
+        retry: "再試行",
+        close: "閉じる",
+        copy: "コピー",
+        edit: "編集",
+        add: "追加",
+        on: "オン",
+        off: "オフ",
+        never: "しない",
+        loading: "読み込み中",
+        copied: "コピーしました",
+        deleted: "削除しました",
+        saved: "保存しました",
+        japanese: "日本語",
+        english: "英語",
+        both: "両方",
+        system: "システム",
+        failed: "問題が起きました",
+    },
+    nav: Nav {
+        home: "ホーム",
+        history: "履歴",
+        dictionary: "辞書",
+        models: "モデル",
+        settings: "設定",
+    },
+    home: HomeText {
+        title: "ホーム",
+        time_saved: "話して節約した時間",
+        sessions: "回数",
+        words: "単語",
+        characters: "文字",
+        speaking_rate: "話す速さ",
+        wpm: "語/分",
+        cpm: "文字/分",
+        latency: "待ち時間",
+        latency_hint: "停止から貼り付けまで",
+        streak: "連続",
+        day: "日",
+        days: "日",
+        activity: "活動",
+        last_weeks: "直近 20 週",
+        last_14: "直近 14 日",
+        per_day: "1 日の回数",
+        empty_title: "まだ記録がありません",
+        none_yet: "まだありません",
+        load_error: "ダッシュボードを読み込めませんでした。",
+        recent: "最近の記録",
+        recent_all: "すべて見る",
+    },
+    history: HistoryText {
+        title: "履歴",
+        search: "検索",
+        clear_all: "すべて消去",
+        clear_title: "履歴をすべて消去しますか?",
+        clear_body: "文字起こしと保存した音声を、この Mac から削除します。通算の記録は残ります。",
+        clear_confirm: "消去",
+        empty_title: "まだ履歴がありません",
+        empty_body: "貼り付けた結果が、すぐにここに並びます。",
+        no_match: "見つかりません",
+        no_match_body: "別の言葉で探すか、検索を空にしてください。",
+        expand: "もっと見る",
+        collapse: "閉じる",
+        prev: "新しい方",
+        next: "古い方",
+        status_failed: "失敗",
+        status_recovered: "復旧",
+        retrying: "再試行中",
+        retry_failed: "再試行できませんでした",
+        retry_not_found: "この項目はもうありません。",
+        retry_audio_missing: "この項目の音声はすでに削除されています。",
+        retry_model_missing: "先にこの言語のモデルをダウンロードしてください。",
+        retry_no_speech: "音声に話し声が見つかりませんでした。",
+        load_error: "履歴を読み込めませんでした。",
+        refine_translate: "翻訳",
+        refine_clean: "整形",
+        refine_skipped: "整形を省略",
+        refine_failed_translate: "翻訳できず",
+        refine_failed_clean: "整形できず",
+        show_before_translate: "日本語を表示",
+        show_before_clean: "整形前の文を表示",
+        hide_before_translate: "日本語を隠す",
+        hide_before_clean: "整形前の文を隠す",
+        copy_before_translate: "日本語をコピー",
+        copy_before_clean: "整形前の文をコピー",
+        failure_timeout: "文字起こしに時間がかかりすぎました",
+        failure_empty_result: "モデルが文字を返しませんでした",
+        failure_model_missing: "モデルがありません",
+        failure_model_load_failed: "モデルを読み込めませんでした",
+        failure_engine: "エンジンのエラー",
+        failure_audio: "音声を読めませんでした",
+    },
+    dictionary: DictionaryText {
+        title: "辞書",
+        lead: "名前や製品名、専門用語を、あなたの書き方で書かせます。",
+        explain: "書き方と読みを登録します。例: Claude Code の読みは「クロードコード」。",
+        add_entry: "単語を追加",
+        written: "書き方",
+        written_placeholder: "Claude Code",
+        readings: "読み",
+        readings_placeholder: "クロードコード",
+        readings_hint: "読みごとに Return を押します。英語では、聞き違えられる綴り (cloud code など) を入れます。",
+        scope: "適用する言語",
+        empty_title: "まだ単語がありません",
+        empty_body: "モデルが間違える名前や用語を足すと、次からあなたの書き方で書きます。",
+        delete_body: "次からは、モデルが聞いたとおりに書きます。",
+        need_written: "書き方を入力してください。",
+    },
+    models: ModelsText {
+        title: "モデル",
+        lead: "モデルはこの Mac の中で動きます。話した内容は外に出ません。",
+        for_japanese: "日本語",
+        for_english: "英語",
+        helper: "補助",
+        helper_hint: "話し始めと終わりを見つけます。どの言語でも必要です。",
+        installed: "インストール済み",
+        not_installed: "未ダウンロード",
+        in_use: "使用中",
+        download: "ダウンロード",
+        downloading: "ダウンロード中",
+        cancel: "キャンセル",
+        delete: "削除",
+        tier_standard: "標準",
+        tier_light: "軽量",
+        tier_multilingual: "多言語",
+        license: "ライセンス",
+        delete_body: "いつでもまたダウンロードできます。",
+        delete_in_use: "このモデルは使用中です。先にほかのモデルを選んでください。",
+        error_offline: "接続できません。ネットワークを確認して、もう一度試してください。",
+        error_disk: "この Mac の空き容量が足りません。",
+        error_generic: "ダウンロードが完了しませんでした。",
+        load_error: "モデルの一覧を読み込めませんでした。",
+        refine: "整形と翻訳",
+        refine_hint: "音声入力の整形には「整形」のモデルだけを使います。翻訳には両方のモデルが必要です。",
+        task_translate: "翻訳",
+        task_clean: "整形",
+        memory: "使用中のメモリ 約 <size>",
+    },
+    settings: SettingsText {
+        title: "設定",
+        general: "一般",
+        recording: "録音",
+        output: "出力",
+        text: "テキスト",
+        stats: "記録",
+        privacy: "プライバシーとデータ",
+        privacy_tab: "プライバシー",
+        about: "このアプリについて",
+        ui_language: "このアプリの言語",
+        ui_language_hint: "「システム」は macOS に合わせます。",
+        launch_at_login: "ログイン時に開く",
+        auto_check_updates: "アップデートを自動で確認",
+        auto_check_updates_hint: "モデルのダウンロード以外で唯一の通信です。",
+        sounds: "開始と停止の音",
+        hotkey: "ホットキー",
+        hotkey_hint: "押すと開始、もう一度押すと停止します。",
+        alternate_hotkey: "もう一方の言語のホットキー",
+        alternate_hotkey_hint: "使っていない方の言語で録音します。空欄でもかまいません。",
+        record_mode: "録音の方法",
+        toggle: "押すたびに切り替え",
+        push_to_talk: "押している間だけ",
+        microphone: "マイク",
+        system_default: "システムの初期値",
+        language: "話す言語",
+        language_hint: "1 回の録音の間は固定です。よく使う方を選んでください。",
+        model: "モデル",
+        manage_models: "モデルを管理",
+        unload_model: "使わないときはモデルを解放",
+        unload_model_hint: "メモリを空けます。次の録音の開始が少し遅くなります。",
+        keep_loaded: "常に読み込む",
+        minutes: "分",
+        auto_paste: "自動で貼り付け",
+        auto_paste_hint: "オフのときはコピーだけします。⌘V で貼り付けてください。",
+        restore_clipboard: "貼り付け後にクリップボードを戻す",
+        restore_clipboard_hint: "貼り付けが終わったら、元のクリップボードの内容に戻します。",
+        remove_fillers: "つなぎ言葉を消す",
+        remove_fillers_hint: "えーと、あのー、um、uh を取り除きます。",
+        final_punctuation: "文末に句点を付ける",
+        dictionary: "辞書",
+        open_dictionary: "開く",
+        typing_wpm: "あなたのタイピング速度 (英語)",
+        typing_cpm: "あなたのタイピング速度 (日本語)",
+        typing_hint: "節約した時間の計算に使います。",
+        reset_stats: "記録をリセット",
+        reset_title: "記録をリセットしますか?",
+        reset_body: "通算、連続日数、グラフがゼロから始まります。履歴は残ります。",
+        reset_confirm: "リセット",
+        retention: "履歴を残す期間",
+        forever: "ずっと",
+        for_days: "日数を決める",
+        days: "日",
+        permissions: "権限",
+        mic_permission: "マイク",
+        accessibility_permission: "アクセシビリティ",
+        accessibility_hint: "自動で貼り付けるために使います。オフでもコピーはできます。",
+        granted: "許可済み",
+        denied: "拒否",
+        not_determined: "未確認",
+        allow: "許可",
+        open_system_settings: "システム設定を開く",
+        data_dir: "データの場所",
+        privacy_note: "すべてこの Mac の中で動きます。音声も文字も外に出ません。利用状況の送信もありません。",
+        version: "バージョン",
+        updates: "アップデート",
+        check_for_updates: "アップデートを確認",
+        checking: "確認中",
+        up_to_date: "最新のバージョンです",
+        installing: "インストール中",
+        install_and_restart: "インストールして再起動",
+        update_check_failed: "GitHub に接続できず、アップデートを確認できませんでした",
+        update_install_failed: "アップデートをインストールできませんでした",
+        release_notes: "変更点",
+        dismiss: "あとで",
+        engine: "エンジン",
+        schema: "設定の形式",
+        show_onboarding: "はじめての案内をもう一度見る",
+        show_onboarding_action: "表示",
+        onboarding_done: "はじめての案内は完了",
+        save_failed: "保存できません",
+        apply_invalid: "値が正しくありません",
+        apply_hotkey: "このホットキーは登録できませんでした",
+        apply_autostart: "ログイン時に開く設定を変えられませんでした",
+        apply_save: "設定を保存できませんでした",
+        experimental_title: "実験的な機能",
+        experimental_badge: "実験中",
+        annotations_toggle: "画面アノテーション",
+        annotations_hint: "画面を見せながら話すと、数枚の画像と話した内容を、前面のアプリに貼り付けます。",
+        annotations_storage_note: "画面の画像は、ここで決めた日数のあいだ、この Mac の中に保存されます。貼り付け先の AI アプリには画像が渡ります。録画中は、⇧ + クリックがほかのアプリに届きません。",
+        annotations_hotkey: "アノテーションのホットキー",
+        annotations_hotkey_hint: "押すと始まり、もう一度押すと止めて貼り付けます。",
+        annotations_permission: "画面収録",
+        annotations_permission_hint: "録画中に、画面の画像を撮るために必要です。",
+        annotations_retention: "画像の保存期間",
+        annotations_retention_hint: "古いものは自動で削除されます。",
+        refine: "整形 (LLM)",
+        refine_hint: "日本語の音声入力を、この Mac のモデルで控えめに整えてから貼り付けます。英語の音声入力は変わりません。",
+        refine_lists: "箇条書き",
+        refine_lists_hint: "順に挙げた項目を箇条書きにするようモデルに指示します。変更は次の録音から適用され、翻訳には影響しません。",
+        refine_note: "短い文は必要なときだけ整えます。150 文字を超える文や整形に失敗したときは、ルールで整えた文を使います。モデルは 5 分使わないと止まります。",
+        refine_model_missing: "先に整形のモデルをダウンロードしてください。",
+        refine_start_failed: "整形のモデルを起動できませんでした。",
+        translate: "翻訳 (日本語 → 英語)",
+        translate_hint: "専用のホットキーで日本語を話すと、英語に訳して貼り付けます。訳すのはこの Mac の中のモデルです。",
+        translate_hotkey: "翻訳のホットキー",
+        translate_hotkey_hint: "録音の仕方はメインのホットキーと同じです。日本語で話してください。",
+        translate_models: "モデル",
+        translate_models_ready: "2 つのモデルはダウンロード済みです。",
+        translate_models_missing: "先に翻訳と整形のモデルをダウンロードしてください。",
+        open_models: "モデルの画面へ",
+        translate_start_failed: "翻訳のモデルを起動できませんでした。",
+        clean_start_failed: "整形のモデルを起動できませんでした。",
+        translate_note: "訳すのは日本語から英語だけです。翻訳に失敗したときは貼り付けず、日本語をコピーします。モデルは 5 分使わないと止まります。",
+    },
+    onboarding: OnboardingText {
+        welcome: "Murmur へようこそ",
+        welcome_text: "話すと、カーソルの位置に文字が入ります。4 つの手順で準備は完了です。",
+        step_mic: "マイク",
+        step_mic_text: "Murmur が聞くのは録音中だけです。ホットキーを押してから、もう一度押すまでの間です。音声はこの Mac から出ません。",
+        allow_mic: "マイクを許可",
+        mic_granted: "マイクは許可済み",
+        mic_denied: "Murmur のマイクがオフです。システム設定でオンにしてください。",
+        step_ax: "自動の貼り付け",
+        step_ax_text: "アクセシビリティの権限があると、Murmur が代わりに貼り付けます。なければコピーだけして、⌘V で貼り付けます。",
+        allow_ax: "システム設定で許可",
+        ax_granted: "自動の貼り付けはオン",
+        ax_pending: "許可したら、ここに戻ってきてください。",
+        step_model: "音声モデル",
+        choose_language: "主に話す言語",
+        download_all: "ダウンロード",
+        model_ready: "モデルの準備ができました",
+        step_test: "試してみる",
+        test_placeholder: "ここに言葉が入ります",
+        test_copy_only: "自動の貼り付けはオフなので、ピルに「コピーしました」と出たら ⌘V を押してください。",
+        test_success: "できました。準備完了です。",
+        start_with_button: "録音を開始",
+        finish: "Murmur を使い始める",
+    },
+    hotkey: HotkeyText {
+        press_keys: "キーを押す",
+        none: "なし",
+        modifiers_only: "修飾キーに文字かキーを足してください。",
+        esc_to_cancel: "Esc で中止",
+    },
+    units: Units {
+        hours: "時間",
+        minutes: "分",
+        seconds: "秒",
+        ms: "ms",
+    },
+};
+
+/// The table for `locale`.
+pub fn strings(locale: Locale) -> &'static Strings {
+    match locale {
+        Locale::En => &EN,
+        Locale::Ja => &JA,
+    }
+}
+
+/// The UI language's table. `System` follows macOS through `sys-locale`, the same source the
+/// React app read from `navigator.language`.
+pub fn for_ui_language(ui: UiLanguage) -> &'static Strings {
+    strings(match ui {
+        UiLanguage::En => Locale::En,
+        UiLanguage::Ja => Locale::Ja,
+        UiLanguage::System => system_locale(),
+    })
+}
+
+/// The OS language, reduced to the two the UI has.
+pub fn system_locale() -> Locale {
+    match sys_locale::get_locale() {
+        Some(tag) if tag.to_ascii_lowercase().starts_with("ja") => Locale::Ja,
+        _ => Locale::En,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_tables_answer_the_same_screens() {
+        assert_eq!(EN.nav.settings, "Settings");
+        assert_eq!(JA.nav.settings, "設定");
+        assert_ne!(EN.home.title, JA.home.title);
+        assert_eq!(strings(Locale::Ja).locale, Locale::Ja);
+        assert_eq!(strings(Locale::En).common.app_name, "Murmur");
+    }
+
+    #[test]
+    fn the_counted_sentences_agree_with_their_locale() {
+        assert_eq!(EN.today(1), "1 today");
+        assert_eq!(EN.today(4), "4 today");
+        assert_eq!(JA.today(4), "今日 4 回");
+        assert_eq!(EN.entry_count(1), "1 word");
+        assert_eq!(EN.entry_count(3), "3 words");
+        assert_eq!(JA.entry_count(3), "3 語");
+        assert_eq!(EN.page_of(1, 20, 340), "1 to 20 of 340");
+        assert_eq!(JA.page_of(1, 20, 340), "340 件中 1 から 20");
+    }
+
+    #[test]
+    fn a_language_is_named_in_the_ui_language() {
+        assert_eq!(EN.language_name(Language::Ja), "Japanese");
+        assert_eq!(JA.language_name(Language::Ja), "日本語");
+        assert_eq!(JA.language_name(Language::En), "英語");
+    }
+
+    #[test]
+    fn the_ui_language_picks_the_table() {
+        assert_eq!(for_ui_language(UiLanguage::En).locale, Locale::En);
+        assert_eq!(for_ui_language(UiLanguage::Ja).locale, Locale::Ja);
+        // `System` resolves to one of the two, whatever the machine says.
+        assert!(matches!(
+            for_ui_language(UiLanguage::System).locale,
+            Locale::En | Locale::Ja
+        ));
+    }
+}

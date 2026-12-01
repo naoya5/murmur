@@ -9,7 +9,7 @@
 //! Why: the pictures and the wording decide whether an agent understands the bundle. Keeping
 //!      the rules pure (guardrail G1) makes them testable with numbers alone and lets the
 //!      constants be tuned from real recordings without touching an adapter.
-//! Where: `src-tauri/src/adapters/screen.rs` turns pictures into `ScreenSample`s (16 x 9 cell
+//! Where: `crates/murmur-runtime/src/adapters/screen.rs` turns pictures into `ScreenSample`s (16 x 9 cell
 //!        brightness), the drawing layer sends `InkStroke`s. While recording the adapter calls
 //!        `ink_samples` to learn which pictures to keep. At stop the controller runs
 //!        `select_keyframes` (`Effect::PlanKeyframes`), cuts the audio with

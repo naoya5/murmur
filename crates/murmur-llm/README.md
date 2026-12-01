@@ -22,23 +22,23 @@ The root `.cargo/config.toml` sets `GGML_METAL_EMBED_LIBRARY=OFF` and the macOS 
 target for every Cargo invocation from the repository. ggml compiles Metal shaders at build time,
 not in each running sidecar. The script builds release for the Rust host and stages these files:
 
-- `src-tauri/binaries/murmur-llm-<host-target-triple>`
-- `src-tauri/binaries/default.metallib` (minimum macOS 14)
-- `src-tauri/binaries/ggml-tensor.metallib` (minimum macOS 26, used only on suitable devices)
+- `target/sidecar/murmur-llm`
+- `target/sidecar/default.metallib` (minimum macOS 14)
+- `target/sidecar/ggml-tensor.metallib` (minimum macOS 26, used only on suitable devices)
 
-Tauri's `externalBin` entry is `binaries/murmur-llm`, without the suffix. The resources map must
-place each metallib at its Resources-root filename: dev copies them next to the executable in
-`target/debug/`, while the app bundle uses `Contents/Resources/`. Never put data files in
-`Contents/MacOS`. Both files are required even when the current GPU does not use tensor kernels.
+`scripts/bundle-macos.sh` copies `murmur-llm` into the bundle beside the shell (`Contents/MacOS/`)
+and puts each metallib in `Contents/Resources/`, which is where the sidecar looks for them. Never
+put data files in `Contents/MacOS`. Both libraries are required even when the current GPU does not
+use tensor kernels.
 Missing/unreadable libraries cause `metal_library_missing`; a failed GPU backend initialization
 (including a corrupt default library) causes `metal_library_load_failed`. There is no CPU or
 source-compile fallback. Known limit: ggml can still disable tensor kernels if a present tensor
 library cannot load on a tensor-capable GPU.
 
-Bundling/signing is owned by the app build. The sidecar does not need microphone or accessibility
-permissions. Only changed staged files are replaced, so an unchanged build does not trigger the
-dev watcher. This script builds only the host architecture; universal distribution needs separate
-architecture builds and packaging.
+Bundling and signing are owned by the app build (`scripts/bundle-macos.sh`). The sidecar does not
+need microphone or accessibility permissions. Only changed staged files are replaced, so an
+unchanged build does not trigger a rebuild. This script builds only the host architecture;
+universal distribution needs separate architecture builds and packaging.
 
 ## Checks
 
@@ -51,7 +51,7 @@ cargo test --manifest-path crates/murmur-llm/Cargo.toml
 These run without models. The real-model script is deliberately opt-in and never downloads:
 
 ```sh
-export MURMUR_SIDECAR_BINARY="$PWD/src-tauri/binaries/murmur-llm-$(rustc --print host-tuple)"
+export MURMUR_SIDECAR_BINARY="$PWD/target/sidecar/murmur-llm"
 python3 crates/murmur-llm/check.py checks
 python3 crates/murmur-llm/check.py messages
 python3 crates/murmur-llm/check.py qwen \

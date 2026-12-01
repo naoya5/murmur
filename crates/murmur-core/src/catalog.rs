@@ -3,8 +3,8 @@
 //!       revision, file, size, SHA-256, license, attribution and capabilities.
 //! Why: one table drives downloads, verification, the Models screen, the licenses screen and the
 //!      engine. Adding a model is a change to this file only.
-//! Where: download and verify in `src-tauri/src/adapters/models.rs`; load in
-//!        `src-tauri/src/adapters/engine.rs` (speech) and `src-tauri/src/adapters/refiner.rs`
+//! Where: download and verify in `crates/murmur-runtime/src/adapters/models.rs`; load in
+//!        `crates/murmur-runtime/src/adapters/engine.rs` (speech) and `crates/murmur-runtime/src/adapters/refiner.rs`
 //!        (the LLMs of the refine step, run by the murmur-llm sidecar). Speech values are copied
 //!        from speech.cpp v0.10.0 `tools/catalog/catalog.json` and the Hugging Face API (HANDOFF
 //!        7.2). Raise the speech.cpp version and these revisions together, then run the engine
@@ -12,7 +12,6 @@
 //!        default id together, then rerun the original and held-out evaluation sets.
 
 use serde::Serialize;
-use specta::Type;
 
 use crate::Language;
 use crate::refine::RefineKind;
@@ -26,7 +25,7 @@ pub const DEFAULT_TRANSLATE_MODEL: &str = "lfm2-350m-enjp-mt-q4_k_m";
 pub const DEFAULT_CLEAN_MODEL: &str = "qwen3.5-2b-q4_k_m";
 
 /// The model family decides how the engine adapter drives the model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Family {
     /// Parakeet TDT and Haas (FastConformer encoder + TDT decoder).
@@ -39,7 +38,7 @@ pub enum Family {
     Llm,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Recognition,
@@ -48,7 +47,7 @@ pub enum Role {
     Refinement,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Capabilities {
     /// Takes the dictionary as a custom vocabulary (Haas `keywords`).
     pub custom_vocabulary: bool,
@@ -60,7 +59,7 @@ pub struct Capabilities {
     pub language_id: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tier {
     /// The default for its language.
@@ -73,7 +72,7 @@ pub enum Tier {
     Internal,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ModelEntry {
     pub id: &'static str,
     pub display_name: &'static str,
@@ -84,7 +83,6 @@ pub struct ModelEntry {
     pub repository: &'static str,
     pub revision: &'static str,
     pub file: &'static str,
-    #[specta(type = f64)]
     pub bytes: u64,
     pub sha256: &'static str,
     pub license: &'static str,
@@ -96,7 +94,6 @@ pub struct ModelEntry {
     /// About how much memory the model takes while it runs (measured resident size of its
     /// sidecar, the mapped file included). Shown for the refine models;
     /// `None` where it was not measured.
-    #[specta(type = Option<f64>)]
     pub memory_bytes: Option<u64>,
 }
 

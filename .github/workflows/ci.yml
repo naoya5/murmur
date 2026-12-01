@@ -11,8 +11,9 @@ concurrency:
 
 jobs:
   check:
-    # macOS 26 image (Apple silicon): each Xcode on it is 26.x, and the sidecar's tensor
-    # metallib needs the macOS 26 SDK (scripts/build-sidecar.sh). macos-latest moves on its own.
+    # macOS 26 image (Apple silicon): the crates link AppKit, Metal, ScreenCaptureKit and
+    # CoreGraphics, and the sidecar's tensor metallib needs the macOS 26 SDK
+    # (scripts/build-sidecar.sh). macos-latest moves on its own.
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -33,16 +34,38 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - uses: pnpm/action-setup@v4
+      # scripts/check.sh: fmt, clippy, the workspace tests and scripts/guardrails.sh. The tests
+      # that need the speech models are #[ignore]d, so it runs without them.
+      - run: bash scripts/check.sh
+
+  sidecar:
+    # crates/murmur-llm is its own workspace and builds llama.cpp, so it runs beside the gate
+    # rather than inside it. Locally, `bash scripts/check.sh --sidecar` runs both.
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
         with:
-          version: 10
+          submodules: recursive
 
-      - uses: actions/setup-node@v4
+      - name: Install Metal Toolchain when missing
+        run: |
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk macosx metal --version
+
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: 24
-          cache: pnpm
+          components: rustfmt, clippy
 
-      - run: pnpm install --frozen-lockfile
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/murmur-llm -> target"
 
-      # Tests that need the speech models are #[ignore]d, so `pnpm check` runs without them.
-      - run: pnpm check
+      - name: Install cmake (llama.cpp build)
+        run: brew list cmake >/dev/null 2>&1 || brew install cmake
+
+      - run: cargo fmt --manifest-path crates/murmur-llm/Cargo.toml --check
+      - run: cargo clippy --manifest-path crates/murmur-llm/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path crates/murmur-llm/Cargo.toml

@@ -1,5 +1,17 @@
 #!/usr/bin/env bash
-# Build the isolated llama.cpp executable and stage Tauri's host-suffixed externalBin/resources.
+# Build the isolated llama.cpp executable and stage it, with its precompiled Metal libraries, in
+# target/sidecar/.
+#
+# What it produces (all inside Cargo's target directory, so nothing here is committed):
+#   target/sidecar/murmur-llm              the LLM sidecar `murmur-app` runs for Cleanup and
+#                                          Translation (refiner.rs looks for it beside the shell)
+#   target/sidecar/default.metallib        the Metal libraries it requires, copied beside it
+#   target/sidecar/ggml-tensor.metallib
+# scripts/bundle-macos.sh reads this folder when it assembles Murmur.app. A `cargo run -p
+# murmur-app` does not: an unbundled run finds no sidecar beside its executable, so Cleanup and
+# Translation stay off until the app is bundled.
+#
+# Prerequisite: the Metal Toolchain (xcodebuild -downloadComponent MetalToolchain).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
@@ -52,10 +64,12 @@ stage() {
     printf 'Staged %s\n' "${destination#"$root/"}"
   fi
 }
-mkdir -p "$root/src-tauri/binaries"
-stage "$target_dir/$host/release/murmur-llm" \
-  "$root/src-tauri/binaries/murmur-llm-$host" 755
+# The staged names carry no target triple: the bundle copies them beside the shell as
+# `murmur-llm`, `default.metallib` and `ggml-tensor.metallib`.
+stage_dir="$root/target/sidecar"
+mkdir -p "$stage_dir"
+stage "$target_dir/$host/release/murmur-llm" "$stage_dir/murmur-llm" 755
 for name in default.metallib ggml-tensor.metallib; do
-  stage "$native_bin/$name" "$root/src-tauri/binaries/$name" 644
+  stage "$native_bin/$name" "$stage_dir/$name" 644
 done
-printf 'Sidecar and precompiled Metal libraries ready for %s\n' "$host"
+printf 'Sidecar and precompiled Metal libraries ready in target/sidecar for %s\n' "$host"

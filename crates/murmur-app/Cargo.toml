@@ -1,0 +1,58 @@
+[package]
+name = "murmur-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Murmur's Rune shell: the recording pill, the menu bar tray and the login item."
+publish = false
+
+[lib]
+name = "murmur_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "murmur-app"
+path = "src/main.rs"
+
+[dependencies]
+murmur-core = { path = "../murmur-core" }
+# The backend runtime: every rule and every adapter, with no UI toolkit. The shell drives it
+# through `murmur_runtime::host::RuntimeHost` only.
+murmur-runtime = { path = "../murmur-runtime" }
+rune.workspace = true
+rune-kit.workspace = true
+
+# Assembly: the executor the runtime spawns on, logging and locale.
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+sys-locale = "0.3"
+
+# The menu bar icon is the existing template PNG, decoded to straight RGBA at start.
+png = "0.17"
+
+# History times and dates in the local zone, as the store already keeps its days.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+# The single-instance lock (an flock'd file) and, on macOS, the main-queue hop (G5: bounded).
+libc = "0.2"
+
+# The updater (`src/updater.rs`): the release manifest, its version and its minisign signature.
+# G11: the only crate besides `murmur-runtime` that may hold an HTTP client, because the updater
+# is the one network user outside model download.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy"] }
+minisign-verify = "0.3"
+semver = "1"
+base64 = "0.22"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+
+[lints]
+workspace = true

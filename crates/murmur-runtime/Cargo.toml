@@ -1,0 +1,69 @@
+[package]
+name = "murmur-runtime"
+description = "Murmur's backend runtime: capture, recognition, refine, history and settings, with no UI toolkit."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "murmur_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+murmur-core = { path = "../murmur-core" }
+# T2-6: the speech SDK, used by adapters/engine.rs alone (G2).
+speech-sys = { path = "../speech-sys" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+# T2-5: audio capture, resampling, WAV debug device.
+cpal = "0.18"
+rubato = "5"
+ringbuf = "0.6"
+hound = "3.5"
+
+# T3-1 / T3-2: history store and settings file.
+rusqlite = { version = "0.41", features = ["bundled"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tracing = "0.1"
+
+# Assembly: ids, hotkeys, clipboard.
+uuid = { version = "1", features = ["v4"] }
+global-hotkey = "0.8"
+arboard = { version = "3", default-features = false }
+
+# T4-1: model downloads (the only HTTP user, G11).
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.25"
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSDictionary", "NSValue", "NSObject", "NSArray", "NSError", "NSGeometry", "NSData"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSSound", "NSEvent", "NSWorkspace", "NSRunningApplication", "NSPasteboard"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
+# Annotations (experimental): screen pictures (ScreenCaptureKit, adapters/screen.rs only, G2),
+# pointer events (adapters/pointer.rs) and the contact sheet (CoreGraphics + CoreText + ImageIO).
+objc2-screen-capture-kit = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-foundation = "0.3"
+objc2-image-io = "0.3"
+objc2-core-text = "0.3"
+dispatch2 = "0.3"
+
+[dev-dependencies]
+# Test-only: a quiet subscriber for the sidecar tests (the shell owns the real logging).
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[lints]
+workspace = true

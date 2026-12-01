@@ -10,13 +10,12 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use specta::Type;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::Language;
 
 /// Word and character counts of one text.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counts {
     /// Words that contain at least one Latin letter or digit (`unicode_words`, CJK excluded).
     pub latin_words: u32,
@@ -61,7 +60,7 @@ pub fn saved_ms(counts: Counts, speech_ms: u64, speeds: TypingSpeeds) -> u64 {
 }
 
 /// Totals of one local day and one language, as the store keeps them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DayTotals {
     /// Days since 1970-01-01 in local time.
     pub day: i32,
@@ -69,11 +68,10 @@ pub struct DayTotals {
     pub sessions: u32,
     pub latin_words: u32,
     pub cjk_chars: u32,
-    #[specta(type = f64)]
     pub speech_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DayPoint {
     /// "YYYY-MM-DD".
     pub date: String,
@@ -83,23 +81,19 @@ pub struct DayPoint {
 }
 
 /// Everything the Home screen shows.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Dashboard {
     pub total_sessions: u32,
     pub total_latin_words: u32,
     pub total_cjk_chars: u32,
-    #[specta(type = f64)]
     pub total_speech_ms: u64,
-    #[specta(type = f64)]
     pub typing_ms: u64,
-    #[specta(type = f64)]
     pub saved_ms: u64,
     /// English words per minute of English speech. `None` before any English session.
     pub speaking_wpm_en: Option<f64>,
     /// Japanese characters per minute of Japanese speech. `None` before any Japanese session.
     pub speaking_cpm_ja: Option<f64>,
     /// Median of the recent stop-to-clipboard latencies, ms.
-    #[specta(type = Option<f64>)]
     pub median_latency_ms: Option<u64>,
     /// Consecutive days with at least one session, ending today (or yesterday if today has none).
     pub streak_days: u32,

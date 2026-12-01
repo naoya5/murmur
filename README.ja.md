@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="src-tauri/icons/app-icon.svg" width="112" height="112" alt="Murmur のアプリアイコン">
+  <img src="crates/murmur-app/assets/app-icon.svg" width="112" height="112" alt="Murmur のアプリアイコン">
 </p>
 
 <h1 align="center">Murmur</h1>
@@ -173,17 +173,18 @@ Murmur が保存するものは、すべて Mac の中にあります。
 
 ## ソースからビルド
 
-Metal Toolchain を入れた Xcode 26 以降、Rust 1.90 以降、Node.js 24、pnpm 10、CMake が必要です。
+Murmur は Rust と [Rune](https://github.com/anomalyco/rune) だけでできています (Node も WebView も
+ありません)。Metal Toolchain を入れた Xcode 26 以降、Rust 1.90 以降、CMake が必要です。
 
 ```sh
 git clone --recurse-submodules https://github.com/naoya5/murmur.git
 cd murmur
 brew install cmake
 xcodebuild -downloadComponent MetalToolchain   # `xcrun metal --version` が失敗するとき
-pnpm install
-pnpm tauri dev                                 # 開発モードで起動
-pnpm check                                     # lint、型、テスト、ガードレール
-CI=true pnpm tauri build                       # リリース用の .app と .dmg
+bash scripts/build-sidecar.sh                  # 言語モデルの補助プロセス (整形、翻訳)
+bash scripts/check.sh                          # fmt、clippy、テスト、ガードレール
+cargo run -p murmur-app                        # アプリを起動
+bash scripts/bundle-macos.sh --dmg             # 署名済みの .app と .dmg
 ```
 
 署名、エンドツーエンドのテスト、プルリクエストの流れは [CONTRIBUTING.md](CONTRIBUTING.md) (英語) に

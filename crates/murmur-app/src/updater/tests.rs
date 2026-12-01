@@ -1,0 +1,297 @@
+//! Offline tests for the updater: the manifest, the version comparison, the signature check and
+//! the state the About row shows. Nothing here opens a socket: `check` and `install` need the
+//! network, so their parts are tested separately (the body is parsed by `parse_manifest`, the
+//! artifact by `verify_signature`) and the wiring is covered by the main window's tests.
+//!
+//! The signature vectors are minisign-verify's own published ones: a real key, a real signature
+//! over `b"test"`. They prove both the success path and that a changed byte is refused.
+
+use super::*;
+
+/// The minisign public key file (comments included), base64-encoded as the release keeps it.
+const TEST_PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkgRTc2MjBGMTg0MkI0RTgxRgpSV1FmNkxSQ0dBOWk1M21sWWVjTzRJelQ1MVRHUHB2V3VjTlNDaDFDQk0wUVRhTG43M1k3R0ZPMw==";
+/// A minisign signature over `b"test"` by that key, base64-encoded as `latest.json` keeps it.
+const TEST_SIGNATURE: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIG1pbmlzaWduIHNlY3JldCBrZXkKUlVRZjZMUkNHQTlpNTU5cjNnN1YxcU55SkRBcEdpcDhNZnFjYWRJZ1Q5Q3VoVjNFTWhIb04xbUdUa1VpZEYvejdTcmxRZ1hkeThvZmpiN2JOSkp5bERPb2NyQ284S0x6WndvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNTU2MTkzMzM1CWZpbGU6dGVzdAp5L3JVdzJ5OC9oT1VZalpVNzFlSHAvV28xS1o0MGZHeTJWSkVEbDM0WE1KTStUWDQ4U3MvMTd1M0l2SWZiVlIxRmtaWlNOQ2lzUWJ1UVkrYkh3aEVCZz09";
+/// What that signature covers.
+const TEST_ARTIFACT: &[u8] = b"test";
+
+/// A `latest.json` body for `version`, with an artifact for this platform.
+fn manifest(version: &str) -> String {
+    format!(
+        r#"{{
+  "version": "{version}",
+  "notes": "Faster paste on long dictations.",
+  "pub_date": "2025-02-01T09:00:00Z",
+  "platforms": {{
+    "darwin-aarch64": {{
+      "signature": "unused-in-these-tests",
+      "url": "https://github.com/naoya5/murmur/releases/download/v{version}/Murmur.app.tar.gz"
+    }}
+  }}
+}}"#
+    )
+}
+
+#[test]
+fn a_newer_release_is_offered_with_its_notes_and_artifact() {
+    let release = parse_manifest(&manifest("9.9.9"), current_version())
+        .expect("the manifest parses")
+        .expect("9.9.9 is newer");
+    assert_eq!(release.info.version, "9.9.9");
+    assert_eq!(
+        release.info.notes.as_deref(),
+        Some("Faster paste on long dictations.")
+    );
+    assert_eq!(release.info.date.as_deref(), Some("2025-02-01T09:00:00Z"));
+    assert!(
+        release.url.ends_with("/v9.9.9/Murmur.app.tar.gz"),
+        "the artifact for this platform: {}",
+        release.url
+    );
+    assert_eq!(release.signature, "unused-in-these-tests");
+}
+
+#[test]
+fn the_current_or_an_older_version_is_not_an_update() {
+    let current = current_version();
+    assert!(
+        parse_manifest(&manifest(current), current)
+            .expect("the manifest parses")
+            .is_none(),
+        "the same version is not an update"
+    );
+    assert!(
+        parse_manifest(&manifest("0.0.1"), current)
+            .expect("the manifest parses")
+            .is_none(),
+        "a rollback is not offered"
+    );
+}
+
+#[test]
+fn a_pre_release_does_not_replace_its_release() {
+    assert!(is_newer("0.1.4", "0.1.5").expect("both are versions"));
+    assert!(!is_newer("0.1.4", "0.1.4-beta.1").expect("both are versions"));
+    assert!(is_newer("0.1.4-beta.1", "0.1.4").expect("both are versions"));
+    assert_eq!(
+        is_newer("0.1.4", "not-a-version").unwrap_err().kind(),
+        "check",
+        "a version that does not parse fails the check, it does not panic"
+    );
+}
+
+#[test]
+fn a_manifest_without_this_platform_is_a_check_error() {
+    let body = r#"{
+      "version": "9.9.9",
+      "platforms": { "windows-x86_64": { "signature": "s", "url": "https://example.com/a.zip" } }
+    }"#;
+    let error = parse_manifest(body, "0.1.4").expect_err("no darwin-aarch64 artifact");
+    assert_eq!(error.kind(), "check");
+    assert!(
+        error.message().contains(TARGET),
+        "the message names what is missing: {error}"
+    );
+}
+
+#[test]
+fn a_body_that_is_not_json_is_a_check_error() {
+    let error = parse_manifest("<html>not a manifest</html>", "0.1.4").expect_err("not JSON");
+    assert_eq!(error.kind(), "check");
+    assert!(error.message().contains("latest.json"), "{error}");
+}
+
+#[test]
+fn an_artifact_that_is_not_https_is_refused() {
+    let body = r#"{
+      "version": "9.9.9",
+      "platforms": {
+        "darwin-aarch64": { "signature": "s", "url": "http://example.com/Murmur.app.tar.gz" }
+      }
+    }"#;
+    let error = parse_manifest(body, "0.1.4").expect_err("plain http is refused");
+    assert_eq!(error.kind(), "check");
+    assert!(error.message().contains("https"), "{error}");
+}
+
+#[test]
+fn an_unsigned_artifact_is_refused() {
+    let body = r#"{
+      "version": "9.9.9",
+      "platforms": {
+        "darwin-aarch64": { "signature": "  ", "url": "https://example.com/Murmur.app.tar.gz" }
+      }
+    }"#;
+    let error = parse_manifest(body, "0.1.4").expect_err("nothing to verify against");
+    assert_eq!(error.kind(), "check");
+    assert!(error.message().contains("signature"), "{error}");
+}
+
+#[test]
+fn a_signed_artifact_verifies() {
+    verify_signature(TEST_PUBLIC_KEY, TEST_SIGNATURE, TEST_ARTIFACT)
+        .expect("minisign-verify's own vector");
+}
+
+#[test]
+fn a_changed_byte_does_not_verify() {
+    let error = verify_signature(TEST_PUBLIC_KEY, TEST_SIGNATURE, b"Test")
+        .expect_err("the signature covers b\"test\", not b\"Test\"");
+    assert_eq!(error.kind(), "install", "a bad artifact fails the install");
+    assert_eq!(
+        error,
+        UpdateError::Signature(format!(
+            "the artifact does not match: {}",
+            minisign_verify::Error::InvalidSignature
+        ))
+    );
+}
+
+#[test]
+fn a_key_or_signature_that_is_not_base64_is_a_signature_error() {
+    let error = verify_signature("not base64!", TEST_SIGNATURE, TEST_ARTIFACT)
+        .expect_err("the key is unreadable");
+    assert_eq!(error.kind(), "install");
+    assert!(error.message().contains("public key"), "{error}");
+    let error = verify_signature(TEST_PUBLIC_KEY, "***", TEST_ARTIFACT)
+        .expect_err("the signature is unreadable");
+    assert!(error.message().contains("signature"), "{error}");
+    // Text that decodes but is not a minisign file fails the same way, not with a panic.
+    let error = verify_signature("aGVsbG8=", TEST_SIGNATURE, TEST_ARTIFACT)
+        .expect_err("hello is not a public key");
+    assert!(error.message().contains("public key"), "{error}");
+}
+
+#[test]
+fn the_pinned_key_reads_as_a_minisign_public_key() {
+    let text = decode_text(PUBLIC_KEY, "the public key").expect("the pinned key is base64");
+    assert!(
+        text.contains("minisign public key"),
+        "the pinned key keeps its comment line: {text}"
+    );
+    PublicKey::decode(&text).expect("the pinned key is a minisign key");
+    assert!(
+        ENDPOINT.starts_with("https://github.com/naoya5/murmur/releases/"),
+        "the endpoint is the release asset: {ENDPOINT}"
+    );
+    assert!(
+        ENDPOINT.ends_with("/latest.json"),
+        "the updater reads the manifest's file name: {ENDPOINT}"
+    );
+}
+
+#[test]
+fn a_bundle_is_found_from_its_executable() {
+    let bundle = bundle_of(Path::new(
+        "/Applications/Murmur.app/Contents/MacOS/murmur-app",
+    ));
+    assert_eq!(
+        bundle.as_deref(),
+        Some(Path::new("/Applications/Murmur.app"))
+    );
+    // An unbundled run (`cargo run`, a test) has no bundle to replace.
+    assert_eq!(bundle_of(Path::new("/tmp/murmur-app")), None);
+    assert_eq!(
+        bundle_of(Path::new("/Applications/Murmur.app/Contents/Resources/bin")),
+        None,
+        "only Contents/MacOS is the executable folder"
+    );
+    assert_eq!(
+        bundle_of(Path::new("/Applications/Murmur/Contents/MacOS/murmur-app")),
+        None,
+        "without the .app extension it is not a bundle"
+    );
+}
+
+#[test]
+fn a_command_that_runs_too_long_is_killed() {
+    let started = Instant::now();
+    let mut command = std::process::Command::new("sleep");
+    command.arg("30");
+    let error = run_with_timeout(&mut command, Duration::from_millis(120))
+        .expect_err("sleep 30 does not finish in 120 ms");
+    assert!(error.contains("did not finish"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the wait ended with its bound"
+    );
+}
+
+#[test]
+fn a_command_that_fails_reports_its_status() {
+    let mut command = std::process::Command::new("false");
+    let error = run_with_timeout(&mut command, Duration::from_secs(5)).expect_err("false exits 1");
+    assert!(error.contains("exited with"), "{error}");
+}
+
+#[test]
+fn the_state_offers_a_release_and_the_banner_can_be_dismissed() {
+    let mut state = State::default();
+    assert!(!state.busy());
+    assert!(state.banner().is_none(), "nothing found yet");
+    state.begin_check();
+    assert!(state.busy(), "a check disables the buttons");
+    assert!(state.info().is_none());
+    let info = UpdateInfo {
+        version: "9.9.9".to_owned(),
+        notes: None,
+        date: None,
+    };
+    state.checked(Some(info.clone()));
+    assert_eq!(state.status, Status::Available(info.clone()));
+    assert!(!state.busy());
+    assert!(state.banner().is_some(), "the banner shows the release");
+    state.dismissed = true;
+    assert!(state.banner().is_none(), "and goes away when dismissed");
+    assert!(state.info().is_some(), "the About row still has it");
+}
+
+#[test]
+fn an_up_to_date_check_and_a_failed_install_read_differently() {
+    let mut state = State::default();
+    state.begin_check();
+    state.checked(None);
+    assert_eq!(state.status, Status::UpToDate);
+    assert!(state.banner().is_none());
+
+    let info = UpdateInfo {
+        version: "9.9.9".to_owned(),
+        notes: Some("Notes".to_owned()),
+        date: None,
+    };
+    state.offer(info.clone());
+    assert_eq!(state.status, Status::Available(info.clone()));
+    state.begin_install();
+    assert_eq!(state.status, Status::Installing(info.clone()));
+    assert!(state.busy());
+    // A background check during an install does not take the row away from it.
+    state.offer(UpdateInfo {
+        version: "10.0.0".to_owned(),
+        notes: None,
+        date: None,
+    });
+    assert_eq!(state.status, Status::Installing(info.clone()));
+    let error = UpdateError::Install("the disk is full".to_owned());
+    state.install_failed(error.clone());
+    assert_eq!(
+        state.status,
+        Status::Failed {
+            error,
+            info: Some(info)
+        }
+    );
+    assert!(
+        state.banner().is_some(),
+        "a failed install still names the release it tried"
+    );
+}
+
+#[test]
+fn a_failed_check_has_no_release_to_show() {
+    let mut state = State::default();
+    state.begin_check();
+    state.check_failed(UpdateError::Check("offline".to_owned()));
+    assert!(state.info().is_none());
+    assert!(state.banner().is_none());
+    assert!(!state.busy(), "the buttons come back");
+}

@@ -3,7 +3,7 @@
 [env]
 # The minimum macOS of the app. rustc, cc and the CMake build of speech.cpp (crates/speech-sys)
 # all read it, so every object in the binary agrees. Keep it equal to
-# `bundle.macOS.minimumSystemVersion` in src-tauri/tauri.conf.json.
+# `MINIMUM_MACOS` in scripts/bundle-macos.sh, which writes it into the bundle's Info.plist.
 MACOSX_DEPLOYMENT_TARGET = "14.0"
 # Only the standalone sidecar (crates/murmur-llm) reads this; speech.cpp sets its own Metal
 # options in crates/speech-sys/build.rs. Compile the Metal shaders at build time into

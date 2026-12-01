@@ -2,7 +2,7 @@
 # End-to-end test: a REAL dictation in the debug app, without a real voice or real keys.
 #
 # How: the debug build accepts a microphone named "wav:<path>" (plays a WAV file as the microphone) and
-# SIGUSR1 / SIGUSR2 as the hotkey / Esc (docs/ARCHITECTURE.md, "Recorded decisions"). The script builds the app once, runs it on a
+# SIGUSR1 / SIGUSR2 as the hotkey / Esc (crates/murmur-app/src/debug.rs). The script builds the app once, runs it on a
 # scratch data dir (MURMUR_DATA_DIR) with auto_paste off (nothing is typed anywhere; the result is only copied),
 # and checks the clipboard (pbpaste) and the history database (sqlite3).
 #
@@ -29,12 +29,16 @@
 
 set -u -o pipefail
 
+# pbcopy and pbpaste pick their text encoding from the locale: with none set (an agent's or a
+# launchd shell), pbpaste writes Japanese as Shift JIS and every Japanese check fails.
+export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 2
 
 MODELS="${MURMUR_TEST_MODELS:-$HOME/.murmur-dev-models}"
-BIN="$ROOT/target/debug/murmur"
-FIXTURES="${E2E_FIXTURES:-$ROOT/src-tauri/tests/fixtures}"
+BIN="$ROOT/target/debug/murmur-app"
+FIXTURES="${E2E_FIXTURES:-$ROOT/tests/fixtures}"
 START_TIMEOUT=90     # seconds: app start (the model is preloaded in the background)
 RESULT_TIMEOUT=30    # seconds: stop -> "session saved"
 SILENCE_WAIT=8       # seconds to wait before declaring "nothing happened"
@@ -93,11 +97,10 @@ CLIP_SAVE="$SCRATCH/clipboard.saved"
 pbpaste > "$CLIP_SAVE"
 
 say "== build"
-# The app build needs the staged sidecar (Tauri externalBin), so build that first. A failed build
-# stops here: an older binary left in target/ would otherwise run as if it were the current code.
+# No case turns on Cleanup or Translation, so the LLM sidecar is not built. A failed build stops
+# here: an older binary left in target/ would otherwise run as if it were the current code.
 BUILD_LOG="$SCRATCH/build.log" # removed with the scratch dir, so a failure prints its tail
-bash scripts/build-sidecar.sh > "$BUILD_LOG" 2>&1 || { tail -20 "$BUILD_LOG" >&2; die "sidecar build failed"; }
-cargo build -p murmur >> "$BUILD_LOG" 2>&1 || { tail -20 "$BUILD_LOG" >&2; die "build failed"; }
+cargo build -p murmur-app > "$BUILD_LOG" 2>&1 || { tail -20 "$BUILD_LOG" >&2; die "build failed"; }
 [ -x "$BIN" ] || die "build failed: $BIN not found"
 
 # ---------------------------------------------------------------------------------------------
@@ -558,7 +561,7 @@ no_panic() {
 assert_log_private() { # <substring>...
   local hit="" s front
   front="$(front_app_name)"
-  # Murmur itself may be in front (the dev app restarts when its sources change): its own name is in every log.
+  # Murmur itself may be in front (a dev build may be running beside it): its own name is in every log.
   case "$front" in [Mm]urmur*) front="" ;; esac
   for s in "$@" "$front"; do
     [ -n "$s" ] || continue
@@ -1454,6 +1457,27 @@ if [ "$#" -gt 0 ]; then
 else
   CASES=(ja en silence cancel undo crash long nomodel corrupt mash esc-mash readonly memory)
 fi
+# The annotation cases record the screen, and the app checks the Screen Recording permission right
+# before it starts (G8). macOS gives that permission to the terminal that runs this script, so
+# without it every annotation case would fail for a reason that is not the app's.
+screen_recording_granted() {
+  python3 -c '
+import ctypes, sys
+cg = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+sys.exit(0 if cg.CGPreflightScreenCaptureAccess() else 1)
+'
+}
+for c in "${CASES[@]}"; do
+  case "$c" in
+    annotations | annot*)
+      screen_recording_granted ||
+        die "the annotation cases need Screen Recording for this terminal (System Settings > Privacy & Security)"
+      break
+      ;;
+  esac
+done
+
 for c in "${CASES[@]}"; do
   run_case "$c"
 done

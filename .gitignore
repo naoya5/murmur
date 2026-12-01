@@ -1,15 +1,10 @@
-# Node
+# Editor and OS noise
 node_modules
-dist
-dist-ssr
 *.local
 *.log
 
 # Rust
 /target/
-
-# Tauri
-/src-tauri/gen/schemas
 
 # Editors and OS
 .vscode/*
@@ -32,8 +27,8 @@ dist-ssr
 # The landing page is developed and deployed separately from the app.
 /marketing/
 
-# Sidecar binaries staged by scripts/build-sidecar.sh for Tauri externalBin
-/src-tauri/binaries/
+# The LLM sidecar's own workspace: scripts/build-sidecar.sh builds it there, and stages
+# murmur-llm with its Metal libraries in /target/sidecar/ (already covered by /target/ above).
 /crates/murmur-llm/target/
 
 # Local Pencil design canvas

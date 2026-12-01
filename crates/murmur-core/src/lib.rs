@@ -21,10 +21,9 @@ pub mod settings;
 pub mod text;
 
 use serde::{Deserialize, Serialize};
-use specta::Type;
 
 /// A spoken language that Murmur transcribes. Fixed for the length of one recording.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Ja,
