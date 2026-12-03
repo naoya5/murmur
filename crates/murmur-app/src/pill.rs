@@ -129,8 +129,16 @@ pub struct Pill {
     pub ui_ja: bool,
     /// Smoothed input levels, oldest first, [`BAR_COUNT`] of them.
     pub bars: Vec<f32>,
-    /// Seconds since the pill's first frame: the breathing wave's phase and the countdown's clock.
+    /// Seconds since the pill's first frame: the breathing wave's phase.
     pub clock: f32,
+    /// Full-precision frame clock in seconds, used for the recording clock and cancel countdown.
+    clock_s: f64,
+    /// Frame-clock timestamp (seconds) that corresponds to `elapsed_ms == 0` for the current
+    /// `PillView::Recording` snapshot, anchored on the first `poll` after `apply`.
+    recording_start_s: Option<f64>,
+    /// Frame-clock deadline (seconds) for the current `PillView::CancelPending` snapshot,
+    /// anchored on the first `poll` after `apply`.
+    cancel_deadline_s: Option<f64>,
     /// Capsule clicks so far. The controller consumes the event; the count is for the tests.
     pub clicks: u32,
     /// What a click does, when the shell installed a handler.
@@ -148,6 +156,9 @@ impl Pill {
             ui_ja,
             bars: vec![0.0; BAR_COUNT],
             clock: 0.0,
+            clock_s: 0.0,
+            recording_start_s: None,
+            cancel_deadline_s: None,
             clicks: 0,
             on_click: None,
         }
@@ -160,6 +171,8 @@ impl Pill {
         self.language = snapshot.language;
         self.refine = snapshot.refine;
         self.annotation = snapshot.annotation;
+        self.recording_start_s = None;
+        self.cancel_deadline_s = None;
         if !matches!(snapshot.view, PillView::Recording { .. }) {
             self.bars.iter_mut().for_each(|bar| *bar = 0.0);
         }
@@ -198,15 +211,41 @@ impl Pill {
         !matches!(self.view, PillView::Hidden)
     }
 
-    /// Whether the view animates, so the frame keeps painting: a live wave or the breathing one.
+    /// Live recording elapsed time in milliseconds, advancing on the frame clock from the
+    /// snapshot's initial `elapsed_ms`.
+    pub fn elapsed_ms(&self) -> u64 {
+        let PillView::Recording { elapsed_ms, .. } = self.view else {
+            return 0;
+        };
+        match self.recording_start_s {
+            Some(start_s) => ((self.clock_s - start_s).max(0.0) * 1_000.0).round() as u64,
+            None => elapsed_ms,
+        }
+    }
+
+    /// Live cancel countdown remaining time in milliseconds, draining on the frame clock from the
+    /// snapshot's initial `remaining_ms`.
+    pub fn remaining_ms(&self) -> u64 {
+        let PillView::CancelPending { remaining_ms, .. } = self.view else {
+            return 0;
+        };
+        match self.cancel_deadline_s {
+            Some(deadline_s) => ((deadline_s - self.clock_s).max(0.0) * 1_000.0).round() as u64,
+            None => remaining_ms,
+        }
+    }
+
+    /// Whether the view animates, so the frame keeps painting: a live wave, the breathing one, or
+    /// the draining cancel countdown.
     pub fn is_animating(&self) -> bool {
-        matches!(
-            self.view,
+        match &self.view {
             PillView::Recording { .. }
-                | PillView::Transcribing
-                | PillView::Refining { .. }
-                | PillView::Delivering
-        )
+            | PillView::Transcribing
+            | PillView::Refining { .. }
+            | PillView::Delivering => true,
+            PillView::CancelPending { .. } => self.remaining_ms() > 0,
+            PillView::Hidden | PillView::Notice { .. } => false,
+        }
     }
 
     /// The labels this pill draws.
@@ -220,8 +259,8 @@ impl Pill {
         let t = self.strings();
         match &self.view {
             PillView::Hidden => String::new(),
-            PillView::Recording { elapsed_ms, .. } => {
-                format!("{} {}", t.recording, format_clock(*elapsed_ms))
+            PillView::Recording { .. } => {
+                format!("{} {}", t.recording, format_clock(self.elapsed_ms()))
             }
             PillView::CancelPending { .. } => t.esc_to_undo.to_owned(),
             PillView::Transcribing => t.transcribing.to_owned(),
@@ -238,9 +277,25 @@ impl Pill {
     }
 }
 
-/// The frame callback: advances the clock and keeps painting while the view animates.
+/// The frame callback: advances the clock, anchors the recording/countdown timers on their first
+/// frame, and keeps painting while the view animates.
 pub fn poll(pill: &mut Pill, seconds: f64, _tx: &mut rune::Tx) -> bool {
-    pill.clock = seconds.max(0.0) as f32;
+    let now_s = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
+    pill.clock_s = now_s;
+    pill.clock = now_s as f32;
+    match pill.view {
+        PillView::Recording { elapsed_ms, .. } if pill.recording_start_s.is_none() => {
+            pill.recording_start_s = Some(now_s - (elapsed_ms as f64 / 1_000.0));
+        }
+        PillView::CancelPending { remaining_ms, .. } if pill.cancel_deadline_s.is_none() => {
+            pill.cancel_deadline_s = Some(now_s + (remaining_ms as f64 / 1_000.0));
+        }
+        _ => {}
+    }
     pill.is_animating()
 }
 
@@ -297,10 +352,8 @@ fn capsule(pill: &Pill, theme: &Palette, busy: bool) -> El {
     }
     match &pill.view {
         PillView::Hidden => capsule,
-        PillView::Recording { elapsed_ms, .. } => recording_body(pill, theme, capsule, *elapsed_ms),
-        PillView::CancelPending { remaining_ms, .. } => {
-            undo_body(pill, theme, capsule, *remaining_ms)
-        }
+        PillView::Recording { .. } => recording_body(pill, theme, capsule, pill.elapsed_ms()),
+        PillView::CancelPending { .. } => undo_body(pill, theme, capsule, pill.remaining_ms()),
         PillView::Transcribing | PillView::Refining { .. } | PillView::Delivering => {
             busy_body(pill, theme, capsule)
         }
@@ -1543,5 +1596,102 @@ mod tests {
             "the pill stays out of captures"
         );
         assert!(options.prewarm, "the first press shows no blank frame");
+    }
+
+    #[test]
+    fn recording_clock_ticks_across_frames() {
+        let mut pill = Pill::new(false);
+        pill.apply(&snapshot(recording(0)));
+        let mut rt = render(pill);
+        assert_eq!(text_of(&rt, "time").as_deref(), Some("00:00"));
+        assert_eq!(rt.state.spoken(), "Recording 00:00");
+
+        rt.frame(0.9);
+        assert_eq!(text_of(&rt, "time").as_deref(), Some("00:00"));
+
+        rt.frame(0.1);
+        assert_eq!(text_of(&rt, "time").as_deref(), Some("00:01"));
+        assert_eq!(rt.state.spoken(), "Recording 00:01");
+
+        rt.frame(64.0);
+        assert_eq!(text_of(&rt, "time").as_deref(), Some("01:05"));
+    }
+
+    #[test]
+    fn recording_after_an_idle_gap_starts_from_the_snapshots_elapsed_time() {
+        let mut rt = render(Pill::new(false));
+        rt.frame(30.0);
+        rt.state.apply(&snapshot(recording(0)));
+        rt.frame(0.016);
+        assert_eq!(
+            text_of(&rt, "time").as_deref(),
+            Some("00:00"),
+            "idle time before recording must not leak into the clock"
+        );
+        rt.frame(1.0);
+        assert_eq!(text_of(&rt, "time").as_deref(), Some("00:01"));
+    }
+
+    #[test]
+    fn annotation_hint_expires_as_recording_frames_advance() {
+        let mut pill = Pill::new(false);
+        let mut snap = snapshot(recording(0));
+        snap.annotation = Some(AnnotationPill {
+            images: 1,
+            screen_lost: false,
+        });
+        pill.apply(&snap);
+        let mut rt = render(pill);
+        assert!(text_of(&rt, "hint").is_some());
+
+        rt.frame(2.9);
+        assert!(text_of(&rt, "hint").is_some());
+
+        rt.frame(0.2);
+        assert!(rt.state.elapsed_ms() >= HINT_MS);
+        // Let the capsule's spring/exit settle so the removed hint leaves the tree.
+        rt.frame(0.5);
+        assert_eq!(text_of(&rt, "hint"), None);
+    }
+
+    #[test]
+    fn cancel_countdown_ticks_and_drains_across_frames() {
+        let mut pill = Pill::new(false);
+        pill.apply(&snapshot(PillView::CancelPending {
+            remaining_ms: CANCEL_TOTAL_MS,
+            from_recording: true,
+        }));
+        let mut rt = render(pill);
+        assert_eq!(text_of(&rt, "countdown-seconds").as_deref(), Some("3"));
+        let (full, _) = rt.presented("countdown-left").expect("bar drawn");
+        assert!(rt.state.is_animating());
+
+        rt.frame(1.5);
+        assert_eq!(text_of(&rt, "countdown-seconds").as_deref(), Some("2"));
+        let (half, _) = rt.presented("countdown-left").expect("bar drawn");
+        assert!(half[2] < full[2]);
+
+        rt.frame(1.0);
+        assert_eq!(text_of(&rt, "countdown-seconds").as_deref(), Some("1"));
+
+        rt.frame(0.6);
+        assert_eq!(rt.state.remaining_ms(), 0);
+        assert!(!rt.state.is_animating());
+    }
+
+    #[test]
+    fn resuming_recording_from_cancel_continues_from_recorded_elapsed_ms() {
+        let mut rt = render(Pill::new(false));
+        rt.state.apply(&snapshot(PillView::CancelPending {
+            remaining_ms: CANCEL_TOTAL_MS,
+            from_recording: true,
+        }));
+        rt.frame(1.2);
+        rt.state.apply(&snapshot(recording(4_200)));
+        rt.frame(0.016);
+        assert_eq!(text_of(&rt, "time").as_deref(), Some("00:04"));
+
+        rt.frame(1.0);
+        assert_eq!(text_of(&rt, "time").as_deref(), Some("00:05"));
     }
 }
