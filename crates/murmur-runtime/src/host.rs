@@ -74,6 +74,9 @@ pub trait RuntimeHost: Send + Sync + 'static {
     fn audio_level(&self, level: f32);
     /// A history row was inserted, updated or deleted.
     fn history_changed(&self);
+    /// The Meetings state moved (a level tick, a start, a stop, a finished transcript). The shell
+    /// re-reads the in-memory snapshot; no database read happens here.
+    fn meetings_changed(&self);
     /// Settings were saved; every window re-reads what it shows.
     fn settings_changed(&self, settings: &Settings);
     /// Tells the drawing layer whether to accept strokes.

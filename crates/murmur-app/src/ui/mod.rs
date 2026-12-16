@@ -28,8 +28,9 @@ pub use controls::{
 pub use icons::{Icon, icon, icon_badge};
 pub use overlays::{Banner, Confirm, Toast, sheet, toast_text, toasts, update_banner};
 pub use primitives::{
-    alpha, badge, dot, empty_state, error_text, group, group_with_badge, hint, lang_badge, lead,
-    padded_panel, panel, progress, rule, section_header, status_pill, view_header,
+    alpha, badge, dot, empty_state, error_text, group, group_keyed, group_with_badge, hint,
+    lang_badge, lead, padded_panel, panel, progress, rule, section_header, status_pill,
+    view_header,
 };
 
 use rune_kit::Kit;

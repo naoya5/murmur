@@ -11,7 +11,18 @@
 //! tables are `static` and a screen borrows one.
 
 use murmur_core::Language;
+use murmur_core::meetings::{self, RecordState, RetryCheck, Source, Warning};
 use murmur_core::settings::UiLanguage;
+use murmur_runtime::meetings::Notice;
+
+/// One of two sentences, by UI language.
+fn pick(ja: bool, english: &str, japanese: &str) -> String {
+    if ja {
+        japanese.to_owned()
+    } else {
+        english.to_owned()
+    }
+}
 
 /// The two languages the UI has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +74,8 @@ pub struct Common {
 pub struct Nav {
     pub home: &'static str,
     pub history: &'static str,
+    /// Shown only while the Meetings experiment is on.
+    pub meetings: &'static str,
     pub dictionary: &'static str,
     pub models: &'static str,
     pub settings: &'static str,
@@ -308,6 +321,57 @@ pub struct SettingsText {
     pub translate_start_failed: &'static str,
     pub clean_start_failed: &'static str,
     pub translate_note: &'static str,
+    pub meetings: &'static str,
+    pub meetings_hint: &'static str,
+    pub meetings_note: &'static str,
+}
+
+/// The Meetings screen (experimental): the notice, the two tracks and the transcript.
+#[derive(Clone, Copy)]
+pub struct MeetingsText {
+    pub title: &'static str,
+    pub badge: &'static str,
+    pub consent_title: &'static str,
+    pub consent_body: &'static str,
+    pub consent_scope: &'static str,
+    pub consent_consent: &'static str,
+    pub start: &'static str,
+    pub cancel_open: &'static str,
+    pub stop: &'static str,
+    pub cancel_processing: &'static str,
+    pub state_idle: &'static str,
+    pub state_opening: &'static str,
+    pub state_recording: &'static str,
+    pub state_processing: &'static str,
+    pub list_title: &'static str,
+    pub detail_title: &'static str,
+    pub detail_empty: &'static str,
+    pub empty_title: &'static str,
+    pub empty_body: &'static str,
+    pub off_title: &'static str,
+    pub off_body: &'static str,
+    pub open_settings: &'static str,
+    pub unsupported_title: &'static str,
+    pub unsupported_body: &'static str,
+    pub level_mic: &'static str,
+    pub level_mac: &'static str,
+    pub copy: &'static str,
+    pub delete: &'static str,
+    pub retry: &'static str,
+    pub warnings: &'static str,
+    pub delete_title: &'static str,
+    pub delete_body: &'static str,
+    pub delete_confirm: &'static str,
+    pub disable_title: &'static str,
+    pub disable_body: &'static str,
+    pub disable_confirm: &'static str,
+    pub status_ready: &'static str,
+    pub status_partial: &'static str,
+    pub status_interrupted: &'static str,
+    pub retry_no_audio: &'static str,
+    pub retry_expired: &'static str,
+    pub retry_no_model: &'static str,
+    pub retry_wrong_state: &'static str,
 }
 
 /// The first-run guide.
@@ -366,6 +430,7 @@ pub struct Strings {
     pub dictionary: DictionaryText,
     pub models: ModelsText,
     pub settings: SettingsText,
+    pub meetings: MeetingsText,
     pub onboarding: OnboardingText,
     pub hotkey: HotkeyText,
     pub units: Units,
@@ -581,6 +646,179 @@ impl Strings {
         self.entry_count(n)
     }
 
+    /// A meeting's state, as the list and the details pane word it.
+    pub fn meeting_status(&self, state: RecordState) -> &'static str {
+        match state {
+            RecordState::Ready => self.meetings.status_ready,
+            RecordState::Partial => self.meetings.status_partial,
+            RecordState::Interrupted => self.meetings.status_interrupted,
+        }
+    }
+
+    /// The live capture's clock: `Elapsed 3:07` / `経過 3:07`.
+    pub fn meeting_elapsed(&self, clock: &str) -> String {
+        match self.locale {
+            Locale::En => format!("Elapsed {clock}"),
+            Locale::Ja => format!("経過 {clock}"),
+        }
+    }
+
+    /// How far the transcription got: `3 of 12 windows`.
+    pub fn meeting_progress(&self, done: u32, total: u32) -> String {
+        match self.locale {
+            Locale::En => format!("{done} of {total} windows"),
+            Locale::Ja => format!("{done} / {total} 区間"),
+        }
+    }
+
+    /// How many turns a record holds: `12 turns` / `12 件`.
+    pub fn meeting_turns(&self, n: u32) -> String {
+        match (self.locale, n) {
+            (Locale::En, 1) => "1 turn".to_owned(),
+            (Locale::En, n) => format!("{n} turns"),
+            (Locale::Ja, n) => format!("{n} 件"),
+        }
+    }
+
+    /// The one-line sentence a warning adds to the details pane.
+    pub fn meeting_warning(&self, warning: &Warning) -> String {
+        let label = |source: Source| match source {
+            Source::Microphone => self.meetings.level_mic,
+            Source::MacAudio => self.meetings.level_mac,
+        };
+        match *warning {
+            Warning::SourceMissing { source } => match self.locale {
+                Locale::En => format!("{}: no sound was captured", label(source)),
+                Locale::Ja => format!("{}: 音が残っていません", label(source)),
+            },
+            Warning::SourceLost { source, at_ms } => {
+                let at = meetings::clock(at_ms);
+                match self.locale {
+                    Locale::En => format!("{}: stopped at {at}", label(source)),
+                    Locale::Ja => format!("{}: {at} で止まりました", label(source)),
+                }
+            }
+            Warning::Gap {
+                source,
+                from_ms,
+                to_ms,
+            } => {
+                let (from, to) = (meetings::clock(from_ms), meetings::clock(to_ms));
+                match self.locale {
+                    Locale::En => format!("{}: missing sound {from} to {to}", label(source)),
+                    Locale::Ja => format!("{}: {from} から {to} の音が欠けています", label(source)),
+                }
+            }
+            Warning::CapReached => match self.locale {
+                Locale::En => "Stopped at the one hour limit".to_owned(),
+                Locale::Ja => "1 時間の上限で停止しました".to_owned(),
+            },
+        }
+    }
+
+    /// What a coarse notice says, as a toast.
+    pub fn meeting_notice(&self, notice: Notice) -> String {
+        let ja = self.locale.tight();
+        let source = |source: Source| match source {
+            Source::Microphone => self.meetings.level_mic,
+            Source::MacAudio => self.meetings.level_mac,
+        };
+        match notice {
+            Notice::Saved => pick(ja, "Meeting saved", "会議を保存しました"),
+            Notice::SavedPartial => pick(
+                ja,
+                "Meeting saved, with a gap in the sound",
+                "会議を保存しました (音が欠けている箇所があります)",
+            ),
+            Notice::Interrupted => pick(
+                ja,
+                "The recording stopped early; its audio is kept",
+                "録音が途中で止まりました。音声は残しています",
+            ),
+            Notice::Deleted => pick(ja, "Recording deleted", "録音を削除しました"),
+            Notice::DeleteFailed => pick(
+                ja,
+                "The recording could not be fully deleted",
+                "録音を完全には削除できませんでした",
+            ),
+            Notice::StoppedAtLimit => pick(
+                ja,
+                "Stopped at the one hour limit",
+                "1 時間の上限で停止しました",
+            ),
+            Notice::SourceLost(source_id) => {
+                let label = source(source_id);
+                match self.locale {
+                    Locale::En => format!("{label} stopped; the rest was kept"),
+                    Locale::Ja => format!("{label} が止まりました。残りは保存します"),
+                }
+            }
+            Notice::Busy => pick(ja, "The microphone is in use", "マイクが使用中です"),
+            Notice::ModelMissing => pick(
+                ja,
+                "The model for this language is not downloaded",
+                "この言語のモデルがありません",
+            ),
+            Notice::DiskFull => pick(
+                ja,
+                "Not enough free disk space",
+                "ディスクの空きが足りません",
+            ),
+            Notice::DiskLimit => pick(
+                ja,
+                "The meeting audio limit was reached",
+                "会議の音声の上限に達しました",
+            ),
+            Notice::MicrophoneDenied => pick(
+                ja,
+                "Microphone access is off in System Settings",
+                "システム設定でマイクがオフです",
+            ),
+            Notice::MicrophoneUnavailable => pick(
+                ja,
+                "The microphone did not start",
+                "マイクを開けませんでした",
+            ),
+            Notice::SystemAudioDenied => pick(
+                ja,
+                "Recording this Mac's audio is off in System Settings",
+                "システム設定で Mac の音の録音がオフです",
+            ),
+            Notice::SystemAudioUnavailable => pick(
+                ja,
+                "Mac audio check failed. Allow system audio recording in Privacy & Security, then try again.",
+                "Mac の確認音を録れませんでした。システム設定の「プライバシーとセキュリティ」でシステムオーディオの収録を許可してから、もう一度お試しください。",
+            ),
+            Notice::AsrFailed => pick(
+                ja,
+                "The transcription failed; the audio is kept",
+                "文字起こしに失敗しました。音声は残しています",
+            ),
+            Notice::Storage => pick(
+                ja,
+                "The meeting could not be saved",
+                "会議を保存できませんでした",
+            ),
+        }
+    }
+
+    /// Why a retry is not offered, when it is not.
+    pub fn meeting_retry_block(&self, check: &RetryCheck) -> Option<&'static str> {
+        if check.retryable {
+            return None;
+        }
+        if check.audio_expired {
+            return Some(self.meetings.retry_expired);
+        }
+        if !check.audio_present {
+            return Some(self.meetings.retry_no_audio);
+        }
+        if check.model_missing {
+            return Some(self.meetings.retry_no_model);
+        }
+        Some(self.meetings.retry_wrong_state)
+    }
+
     /// `Version <version> is available`, as the banner and the About row say it.
     pub fn update_available(&self, version: &str) -> String {
         match self.locale {
@@ -634,6 +872,7 @@ pub static EN: Strings = Strings {
     nav: Nav {
         home: "Home",
         history: "History",
+        meetings: "Meetings",
         dictionary: "Dictionary",
         models: "Models",
         settings: "Settings",
@@ -879,6 +1118,72 @@ pub static EN: Strings = Strings {
         clean_start_failed: "The cleanup model could not start.",
         translate_note: "Only Japanese to English. When a translation fails, nothing is pasted \
                          and the Japanese is copied. The models stop after 5 minutes without use.",
+        meetings: "Meetings",
+        meetings_hint: "Record your microphone and this Mac's audio on one timeline, then \
+                        transcribe it here. macOS 15 or later; nothing leaves this Mac.",
+        meetings_note: "Off until you turn it on, and nothing is recorded until you press Start in \
+                       the Meetings screen and accept its notice. Turning it off hides the screen \
+                       and keeps what is already saved; a recording that is running stops and \
+                       keeps its audio as an interrupted recording.",
+    },
+    meetings: MeetingsText {
+        title: "Meetings",
+        badge: "Preview",
+        consent_title: "Before you start",
+        consent_body: "Murmur records two tracks at once: your microphone and this Mac's audio \
+                       output. Anything else playing on this Mac is recorded too, and the call \
+                       itself can leak into the microphone, so headphones are best. A short sound \
+                       plays before each recording to check Mac audio.",
+        consent_scope: "Everything stays on this Mac. The transcript is kept for 7 days and the \
+                        audio for 24 hours, then deleted on its own. Delete a recording whenever \
+                        you like.",
+        consent_consent: "Murmur does not tell anyone it is recording. Ask the people in the \
+                          meeting first: their consent is your responsibility.",
+        start: "Start recording",
+        cancel_open: "Cancel",
+        stop: "Stop and transcribe",
+        cancel_processing: "Cancel transcription",
+        state_idle: "Ready",
+        state_opening: "Checking Mac audio before recording",
+        state_recording: "Recording",
+        state_processing: "Transcribing",
+        list_title: "Recordings",
+        detail_title: "Transcript",
+        detail_empty: "Choose a recording to read its transcript.",
+        empty_title: "No meetings yet",
+        empty_body: "Start one yourself: Murmur never starts a meeting on its own, and there is \
+                     no hotkey for it.",
+        off_title: "Meetings is off",
+        off_body: "Turn it on in Settings, under Recording. Recordings already saved stay on this \
+                   Mac until you delete them.",
+        open_settings: "Open Settings",
+        unsupported_title: "Meetings needs macOS 15",
+        unsupported_body: "This Mac cannot capture its own audio for Meetings, so the feature is \
+                           unavailable here. Dictation works as before.",
+        level_mic: "You / microphone",
+        level_mac: "Other side / Mac audio",
+        copy: "Copy transcript",
+        delete: "Delete recording",
+        retry: "Transcribe again",
+        warnings: "Coverage",
+        delete_title: "Delete this recording?",
+        delete_body: "Its transcript and the audio kept for it are removed from this Mac. This \
+                      cannot be undone.",
+        delete_confirm: "Delete",
+        disable_title: "Turn Meetings off?",
+        disable_body: "A running recording stops and keeps what it captured as an interrupted \
+                       recording. A transcription that is running is cancelled and kept for a \
+                       retry. Recordings already saved are not touched.",
+        disable_confirm: "Turn off",
+        status_ready: "Ready",
+        status_partial: "Partial",
+        status_interrupted: "Interrupted",
+        retry_no_audio: "The audio for this recording is gone, so it cannot be transcribed \
+                         again.",
+        retry_expired: "The audio was kept for 24 hours and has expired, so this cannot be \
+                        transcribed again.",
+        retry_no_model: "Download the model for this language, then transcribe again.",
+        retry_wrong_state: "This recording has already been transcribed.",
     },
     onboarding: OnboardingText {
         welcome: "Welcome to Murmur",
@@ -955,6 +1260,7 @@ pub static JA: Strings = Strings {
     nav: Nav {
         home: "ホーム",
         history: "履歴",
+        meetings: "会議",
         dictionary: "辞書",
         models: "モデル",
         settings: "設定",
@@ -1185,6 +1491,54 @@ pub static JA: Strings = Strings {
         translate_start_failed: "翻訳のモデルを起動できませんでした。",
         clean_start_failed: "整形のモデルを起動できませんでした。",
         translate_note: "訳すのは日本語から英語だけです。翻訳に失敗したときは貼り付けず、日本語をコピーします。モデルは 5 分使わないと止まります。",
+        meetings: "会議",
+        meetings_hint: "マイクとこの Mac の音を 1 本の時間軸で録り、あとから文字起こしします。macOS 15 以降。音はこの Mac から出ません。",
+        meetings_note: "オンにするまで動かず、会議の画面で「録音を開始」を押して注意書きに同意するまで録音しません。オフにすると画面は消え、保存済みの録音は残ります。録音中なら停止し、録れた分は中断した録音として残します。",
+    },
+    meetings: MeetingsText {
+        title: "会議",
+        badge: "実験中",
+        consent_title: "始める前に",
+        consent_body: "Murmur はマイクと、この Mac が再生している音の 2 つを同時に録音します。この Mac で鳴っている他の音も入り、通話の声がマイクに回り込むこともあります。ヘッドホンをおすすめします。録音のたびに、開始前に短い確認音が鳴ります。",
+        consent_scope: "録音はこの Mac の中だけに残ります。文字起こしは 7 日、音声は 24 時間で自動的に消えます。必要なら、それより前にコピーしてください。",
+        consent_consent: "Murmur は録音していることを相手に知らせません。参加者に確認してください。同意を得るのはあなたの責任です。",
+        start: "録音を開始",
+        cancel_open: "キャンセル",
+        stop: "停止して文字起こし",
+        cancel_processing: "文字起こしを中止",
+        state_idle: "待機中",
+        state_opening: "録音前に Mac の出力音を確認しています",
+        state_recording: "録音中",
+        state_processing: "文字起こし中",
+        list_title: "録音",
+        detail_title: "文字起こし",
+        detail_empty: "録音を選ぶと、その文字起こしが表示されます。",
+        empty_title: "まだ録音はありません",
+        empty_body: "会議はご自分で開始してください。Murmur が勝手に始めることはなく、ホットキーもありません。",
+        off_title: "会議はオフです",
+        off_body: "設定の「録音」でオンにしてください。保存済みの録音は、削除するまでこの Mac に残ります。",
+        open_settings: "設定を開く",
+        unsupported_title: "会議には macOS 15 が必要です",
+        unsupported_body: "この Mac では会議のために音を録れないため、この機能は使えません。音声入力はこれまで通り動きます。",
+        level_mic: "自分 / マイク",
+        level_mac: "相手側 / Mac の出力音",
+        copy: "文字起こしをコピー",
+        delete: "録音を削除",
+        retry: "もう一度文字起こし",
+        warnings: "収録",
+        delete_title: "この録音を削除しますか?",
+        delete_body: "文字起こしと、その音声がこの Mac から消えます。元に戻せません。",
+        delete_confirm: "削除",
+        disable_title: "会議をオフにしますか?",
+        disable_body: "録音中なら停止し、録れた分は中断した録音として残します。文字起こし中なら中止し、やり直せる状態で残します。保存済みの録音はそのままです。",
+        disable_confirm: "オフにする",
+        status_ready: "完了",
+        status_partial: "一部のみ",
+        status_interrupted: "中断",
+        retry_no_audio: "この録音の音声が残っていないため、もう一度文字起こしはできません。",
+        retry_expired: "音声は 24 時間だけ保存されます。保存期間が過ぎたため、もう一度文字起こしはできません。",
+        retry_no_model: "この言語のモデルをダウンロードしてから、もう一度文字起こししてください。",
+        retry_wrong_state: "この録音はすでに文字起こし済みです。",
     },
     onboarding: OnboardingText {
         welcome: "Murmur へようこそ",

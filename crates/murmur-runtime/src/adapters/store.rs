@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use murmur_core::Language;
+use murmur_core::meetings::{ErrorCode, RecordState, Source, Warning};
 use murmur_core::metrics::{Counts, DayTotals};
 use murmur_core::refine::{RefineKind, RefineStatus};
 use rusqlite::types::ValueRef;
@@ -74,6 +75,33 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE transcripts ADD COLUMN pre_refine_text TEXT;
     ALTER TABLE transcripts ADD COLUMN refine_model_id TEXT;
     ALTER TABLE transcripts ADD COLUMN refine_ms INTEGER;",
+    // Migration 4: Meetings (experimental). The words live here, apart from dictation history and
+    // apart from the day totals: a meeting is not a dictation. `warnings` is a small JSON array of
+    // typed codes, never text; the raw audio stays in the scratch folder until the record commits
+    // and is deleted or expires.
+    "CREATE TABLE meetings (
+        id TEXT PRIMARY KEY,
+        schema_version INTEGER NOT NULL,
+        started_at_ms INTEGER NOT NULL,
+        ended_at_ms INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        title TEXT,
+        state TEXT NOT NULL,
+        language TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        warnings TEXT NOT NULL,
+        error TEXT
+    );
+    CREATE INDEX idx_meetings_started ON meetings(started_at_ms DESC);
+    CREATE TABLE meeting_turns (
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        start_frame INTEGER NOT NULL,
+        end_frame INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        PRIMARY KEY (meeting_id, ordinal)
+    );",
 ];
 
 macro_rules! annotation_columns {
@@ -139,6 +167,77 @@ macro_rules! columns {
          cjk_chars, model_id, latency_ms, asr_ms, audio_path, error, refine_kind, \
          refine_status, pre_refine_text, refine_model_id, refine_ms"
     };
+}
+
+macro_rules! meeting_columns {
+    () => {
+        "id, schema_version, started_at_ms, ended_at_ms, duration_ms, title, state, \
+         language, model_id, warnings, error"
+    };
+}
+
+/// The same columns plus the turn count, for reads (never for an INSERT).
+macro_rules! meeting_select_columns {
+    () => {
+        "id, schema_version, started_at_ms, ended_at_ms, duration_ms, title, state, \
+         language, model_id, warnings, error, \
+         (SELECT COUNT(*) FROM meeting_turns t WHERE t.meeting_id = meetings.id)"
+    };
+}
+
+/// One stored meeting. No transcript text: the list never needs it, and a `Debug` line never
+/// carries words (G7).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct MeetingRow {
+    pub id: String,
+    pub schema_version: u32,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    pub duration_ms: u64,
+    /// A stored title, or `None` and the shell words one from the date.
+    pub title: Option<String>,
+    pub state: RecordState,
+    pub language: Language,
+    pub model_id: String,
+    pub warnings: Vec<Warning>,
+    pub error: Option<ErrorCode>,
+    /// How many turns the record has (read from the subselect; 0 after an insert).
+    pub turns: u32,
+}
+
+impl std::fmt::Debug for MeetingRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeetingRow")
+            .field("id", &self.id)
+            .field("started_at_ms", &self.started_at_ms)
+            .field("duration_ms", &self.duration_ms)
+            .field("state", &self.state)
+            .field("language", &self.language)
+            .field("model_id", &self.model_id)
+            .field("warnings", &self.warnings)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+/// One stored utterance. Its `Debug` redacts the words (G7).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnRow {
+    pub source: Source,
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub text: String,
+}
+
+impl std::fmt::Debug for TurnRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnRow")
+            .field("source", &self.source)
+            .field("start_frame", &self.start_frame)
+            .field("end_frame", &self.end_frame)
+            .field("chars", &self.text.chars().count())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +335,8 @@ pub enum StoreError {
     FutureSchema(i64),
     #[error("unreadable database value in column {0}")]
     BadValue(&'static str),
+    #[error("unreadable stored data: {0}")]
+    Encoding(String),
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -590,6 +691,194 @@ impl Store {
         Ok(folders)
     }
 
+    // --- meetings (experimental) ---
+
+    /// Commits a finished meeting and its turns in one transaction. Fails if the id exists: a
+    /// retry uses [`Store::complete_meeting`].
+    pub fn insert_meeting(&self, row: &MeetingRow, turns: &[TurnRow]) -> Result<(), StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        Self::insert_meeting_on(&tx, row, turns)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replaces a draft with its finished form, in one transaction.
+    pub fn complete_meeting(&self, row: &MeetingRow, turns: &[TurnRow]) -> Result<(), StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM meeting_turns WHERE meeting_id = ?1", [&row.id])?;
+        tx.execute("DELETE FROM meetings WHERE id = ?1", [&row.id])?;
+        Self::insert_meeting_on(&tx, row, turns)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_meeting_on(
+        conn: &Connection,
+        row: &MeetingRow,
+        turns: &[TurnRow],
+    ) -> Result<(), StoreError> {
+        let warnings = serde_json::to_string(&row.warnings)
+            .map_err(|error| StoreError::Encoding(error.to_string()))?;
+        conn.prepare_cached(concat!(
+            "INSERT INTO meetings (",
+            meeting_columns!(),
+            ") VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"
+        ))?
+        .execute(params![
+            row.id,
+            row.schema_version,
+            row.started_at_ms,
+            row.ended_at_ms,
+            to_i64(row.duration_ms),
+            row.title,
+            row.state.code(),
+            row.language.code(),
+            row.model_id,
+            warnings,
+            row.error.map(ErrorCode::code),
+        ])?;
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO meeting_turns (meeting_id, ordinal, source, start_frame, end_frame, text)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+        )?;
+        for (ordinal, turn) in turns.iter().enumerate() {
+            stmt.execute(params![
+                row.id,
+                i64::try_from(ordinal).unwrap_or(i64::MAX),
+                turn.source.code(),
+                to_i64(turn.start_frame),
+                to_i64(turn.end_frame),
+                turn.text,
+            ])?;
+        }
+        Ok(())
+    }
+
+    /// Newest first, at most `limit`.
+    pub fn list_meetings(&self, limit: u32) -> Result<Vec<MeetingRow>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(concat!(
+            "SELECT ",
+            meeting_select_columns!(),
+            " FROM meetings ORDER BY started_at_ms DESC, id DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map([limit], meeting_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    pub fn meeting(&self, id: &str) -> Result<Option<MeetingRow>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(concat!(
+            "SELECT ",
+            meeting_select_columns!(),
+            " FROM meetings WHERE id = ?1"
+        ))?;
+        let mut rows = stmt.query([id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(meeting_row(row)??)),
+            None => Ok(None),
+        }
+    }
+
+    /// One record's turns, in stored order.
+    pub fn meeting_turns(&self, id: &str) -> Result<Vec<TurnRow>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT source, start_frame, end_frame, text FROM meeting_turns
+             WHERE meeting_id = ?1 ORDER BY ordinal ASC",
+        )?;
+        let rows = stmt.query_map([id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (source, start, end, text) = row?;
+            let Some(source) = Source::from_code(&source) else {
+                continue;
+            };
+            out.push(TurnRow {
+                source,
+                start_frame: to_u64(start),
+                end_frame: to_u64(end),
+                text,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Deletes a record and its turns in one transaction. Returns whether a row existed.
+    pub fn delete_meeting(&self, id: &str) -> Result<bool, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM meeting_turns WHERE meeting_id = ?1", [id])?;
+        let removed = tx.execute("DELETE FROM meetings WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
+    /// Retention: deletes the records that started before `cutoff_ms` and returns their ids, so
+    /// the caller can remove their scratch folders.
+    pub fn purge_meetings_before(&self, cutoff_ms: i64) -> Result<Vec<String>, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let ids = {
+            let mut stmt = tx.prepare("SELECT id FROM meetings WHERE started_at_ms < ?1")?;
+            let rows = stmt.query_map([cutoff_ms], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        tx.execute(
+            "DELETE FROM meeting_turns WHERE meeting_id IN
+             (SELECT id FROM meetings WHERE started_at_ms < ?1)",
+            [cutoff_ms],
+        )?;
+        tx.execute("DELETE FROM meetings WHERE started_at_ms < ?1", [cutoff_ms])?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Every meeting id the database still knows (orphan scratch cleanup).
+    pub fn meeting_ids(&self) -> Result<HashSet<String>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id FROM meetings")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    /// The ids of the interrupted drafts, newest first: what the enabled startup scan offers.
+    pub fn interrupted_meetings(&self) -> Result<Vec<MeetingRow>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(concat!(
+            "SELECT ",
+            meeting_select_columns!(),
+            " FROM meetings WHERE state = 'interrupted' ORDER BY started_at_ms DESC"
+        ))?;
+        let rows = stmt.query_map([], meeting_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
     /// Every audio path the history refers to (for spool recovery and orphan cleanup).
     pub fn audio_paths(&self) -> Result<HashSet<String>, StoreError> {
         let conn = self.conn();
@@ -742,6 +1031,44 @@ fn ref_opt_str<'a>(r: &'a Row<'_>, idx: usize) -> rusqlite::Result<Option<&'a st
         ValueRef::Null => Ok(None),
         other => Ok(Some(other.as_str()?)),
     }
+}
+
+/// One meeting row. `warnings` is a small JSON array of typed codes, never text.
+fn meeting_row(r: &Row<'_>) -> rusqlite::Result<Result<MeetingRow, StoreError>> {
+    let Some(state) = RecordState::from_code(ref_str(r, 6)?) else {
+        return Ok(Err(StoreError::BadValue("meetings.state")));
+    };
+    let language = match Language::from_code(ref_str(r, 7)?) {
+        Some(language) => language,
+        None => return Ok(Err(StoreError::BadValue("meetings.language"))),
+    };
+    let warnings: Vec<Warning> = match serde_json::from_str(ref_str(r, 9)?) {
+        Ok(warnings) => warnings,
+        Err(_) => return Ok(Err(StoreError::BadValue("meetings.warnings"))),
+    };
+    let error = match ref_opt_str(r, 10)? {
+        None => None,
+        Some(code) => match ErrorCode::from_code(code) {
+            Some(code) => Some(code),
+            None => return Ok(Err(StoreError::BadValue("meetings.error"))),
+        },
+    };
+    let version: i64 = r.get(1)?;
+    let duration: i64 = r.get(4)?;
+    Ok(Ok(MeetingRow {
+        id: ref_str(r, 0)?.to_owned(),
+        schema_version: u32::try_from(version).unwrap_or(0),
+        started_at_ms: r.get(2)?,
+        ended_at_ms: r.get(3)?,
+        duration_ms: to_u64(duration),
+        title: ref_opt_str(r, 5)?.map(str::to_owned),
+        state,
+        language,
+        model_id: ref_str(r, 8)?.to_owned(),
+        warnings,
+        error,
+        turns: u32::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
+    }))
 }
 
 fn annotation_row(r: &Row<'_>) -> rusqlite::Result<Result<AnnotationRow, StoreError>> {

@@ -8,6 +8,7 @@
 pub mod dictionary;
 pub mod history;
 pub mod home;
+pub mod meetings;
 pub mod models;
 pub mod onboarding;
 pub mod settings;
@@ -72,6 +73,33 @@ pub struct PageRequest {
     pub offset: u32,
 }
 
+/// The Meetings screen's data: the coordinator's snapshot, plus the selected record's turns and
+/// whether a retry can work now. `None` when the runtime has no Meetings installed at all.
+#[derive(Clone, Debug)]
+pub struct MeetingView {
+    pub snapshot: murmur_runtime::meetings::Snapshot,
+    pub detail: Option<murmur_runtime::meetings::Detail>,
+    pub retry: Option<murmur_core::meetings::RetryCheck>,
+}
+
+/// Reads the Meetings screen, inline: the snapshot is memory, the turns are one short query.
+///
+/// G7: the turns are `TurnRow`, whose `Debug` redacts the text, and they are drawn, never logged.
+pub fn meeting_view(services: &Arc<App>) -> Option<MeetingView> {
+    let meetings = services.meetings()?;
+    let snapshot = meetings.snapshot();
+    let selected = snapshot.selected.clone();
+    let detail = selected
+        .as_deref()
+        .and_then(|id| meetings.detail(id).ok().flatten());
+    let retry = selected.as_deref().map(|id| meetings.retry_check(id));
+    Some(MeetingView {
+        snapshot,
+        detail,
+        retry,
+    })
+}
+
 /// Everything a screen reads, as one value, so a background read can hand it back in one push.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -80,6 +108,7 @@ pub struct Snapshot {
     pub models: Vec<ModelInfo>,
     pub permissions: Permissions,
     pub refiner: RefinerStatus,
+    pub meetings: Option<MeetingView>,
     pub error: Option<String>,
 }
 
@@ -173,6 +202,7 @@ pub fn load(services: &Arc<App>, page: &PageRequest) -> Snapshot {
         models: catalogue,
         permissions: Permissions::read(),
         refiner: services.refiner().status(),
+        meetings: meeting_view(services),
         error,
     }
 }

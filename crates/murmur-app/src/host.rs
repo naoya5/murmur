@@ -14,7 +14,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use murmur_core::settings::Settings;
 use murmur_runtime::app::App;
@@ -31,6 +31,8 @@ use crate::tray::{self, TrayModel};
 /// How long a main-thread task may take before the caller stops waiting (G5). The Tauri shell
 /// uses the same bound.
 pub const MAIN_THREAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// The fastest the Meetings screen and the menu are rebuilt while a capture ticks its levels.
+const MEETINGS_PUSH: Duration = Duration::from_millis(120);
 
 /// The app shell, as `murmur-runtime` sees it.
 pub struct RuneHost {
@@ -50,6 +52,8 @@ pub struct RuneHost {
     tray: Mutex<Option<Arc<Tray>>>,
     /// The pill's UI language, which the tray labels follow. Read from the settings on every push.
     ui_ja: Mutex<bool>,
+    /// When the Meetings screen was last rebuilt: a level tick is coalesced into this.
+    meetings_push: Mutex<Instant>,
 }
 
 impl RuneHost {
@@ -64,6 +68,7 @@ impl RuneHost {
             overlay_phase: Mutex::new(OverlayPhase::Hidden),
             tray: Mutex::new(None),
             ui_ja: Mutex::new(ui_ja),
+            meetings_push: Mutex::new(Instant::now() - MEETINGS_PUSH),
         }
     }
 
@@ -101,6 +106,18 @@ impl RuneHost {
     pub fn attach_tray(&self, tray: Arc<Tray>) {
         if let Ok(mut slot) = self.tray.lock() {
             *slot = Some(tray);
+        }
+    }
+
+    /// Brings the window forward on the Meetings screen, for the tray's Stop and its Open item.
+    pub fn open_meetings(&self) {
+        let main = self.main.lock().ok().and_then(|slot| slot.clone());
+        if let Some(main) = main {
+            main.update(|main: &mut Main, _tx| {
+                main.set_tab(crate::main_window::Tab::Meetings);
+                main.meetings_changed();
+            });
+            main.open();
         }
     }
 
@@ -242,6 +259,22 @@ impl RuntimeHost for RuneHost {
         self.refresh_tray();
     }
 
+    fn meetings_changed(&self) {
+        // A meeting moved: a level tick arrives ten times a second, so the window and the menu are
+        // rebuilt at most every `MEETINGS_PUSH`, and a skipped tick is caught by the next one.
+        if let Ok(mut last) = self.meetings_push.lock() {
+            if last.elapsed() < MEETINGS_PUSH {
+                return;
+            }
+            *last = Instant::now();
+        }
+        let main = self.main.lock().ok().and_then(|slot| slot.clone());
+        if let Some(main) = main {
+            main.update(|main: &mut Main, _tx| main.meetings_changed());
+        }
+        self.refresh_tray();
+    }
+
     fn settings_changed(&self, settings: &Settings) {
         let ui_ja = wants_japanese(settings.ui_language);
         if let Ok(mut slot) = self.ui_ja.lock() {
@@ -339,6 +372,7 @@ impl RuntimeHost for RuneHost {
         overlay.update(move |overlay: &mut Overlay, _tx| overlay.interactive = interactive);
     }
 
+    /// Replaces the menu. `rune::Tray::set_menu` may be called from any thread.
     fn refresh_tray(&self) {
         let tray = self.tray.lock().ok().and_then(|slot| slot.clone());
         let Some(tray) = tray else {

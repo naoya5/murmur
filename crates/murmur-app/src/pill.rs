@@ -634,7 +634,7 @@ pub struct Strings {
     /// `failure`, by index of [`FailureKind`].
     failure: [&'static str; 6],
     /// `capture`, by index of [`CaptureError`].
-    capture: [&'static str; 4],
+    capture: [&'static str; 5],
 }
 
 impl Strings {
@@ -723,6 +723,7 @@ const EN: Strings = Strings {
         "No microphone found",
         "Microphone did not respond",
         "Microphone error",
+        "Microphone is in use",
     ],
 };
 
@@ -768,6 +769,7 @@ const JA: Strings = Strings {
         "マイクが見つかりません",
         "マイクが応答しません",
         "マイクのエラー",
+        "マイクが使用中です",
     ],
 };
 
@@ -944,6 +946,7 @@ const fn capture_index(error: CaptureError) -> usize {
         CaptureError::NoDevice => 1,
         CaptureError::OpenTimeout => 2,
         CaptureError::DeviceError => 3,
+        CaptureError::Busy => 4,
     }
 }
 
@@ -1343,6 +1346,7 @@ mod tests {
             (CaptureError::NoDevice, 1),
             (CaptureError::OpenTimeout, 2),
             (CaptureError::DeviceError, 3),
+            (CaptureError::Busy, 4),
         ];
         for (error, index) in captures {
             assert_eq!(EN.capture(error), EN.capture[index]);

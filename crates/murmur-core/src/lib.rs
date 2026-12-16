@@ -7,11 +7,13 @@
 //! Reading order: `session` (the state machine) -> `pipeline` (how audio becomes text)
 //! -> `text` (formatting) -> `metrics` -> `settings` -> `catalog` -> `ports`
 //! -> `annotations` (the experimental screen annotations: keyframes, marks, summary)
-//! -> `refine` (the experimental local-LLM step: translation, and the cleanup before it).
+//! -> `refine` (the experimental local-LLM step: translation, and the cleanup before it)
+//! -> `meetings` (the experimental microphone plus Mac playback capture: one clock, two tracks).
 //! Run `rg "SOT:"` to list every source of truth in the repository.
 
 pub mod annotations;
 pub mod catalog;
+pub mod meetings;
 pub mod metrics;
 pub mod pipeline;
 pub mod ports;

@@ -44,8 +44,11 @@ MINIMUM_MACOS="14.0"
 # The microphone sentence is the one Info.plist has carried since the Tauri build, kept word for
 # word so an update does not change what the permission prompt says. ScreenCaptureKit asks for the
 # Screen Recording permission without a usage key, so the second sentence is this shell's own.
-MIC_USAGE="Murmur records your voice only while you dictate, and turns it into text on this Mac. Audio never leaves your computer."
+MIC_USAGE="Murmur uses the microphone for dictation and for meetings you choose to record. Audio is processed on this Mac and never leaves your computer."
 SCREEN_USAGE="Murmur reads the screen only while you record an annotation, and keeps the pictures on this Mac. Nothing leaves your computer."
+# Meetings (experimental, macOS 15+) records this Mac's playback through a Core Audio process tap,
+# which is the Audio Capture permission: it needs this key, and the microphone key above.
+AUDIO_USAGE="Murmur records this Mac's audio only while you record a meeting, and turns it into text on this Mac. Nothing leaves your computer."
 
 PROFILE="${PROFILE:-release}"
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
@@ -164,6 +167,8 @@ cat >"$app/Contents/Info.plist" <<PLIST
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>$MIC_USAGE</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>$AUDIO_USAGE</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>$SCREEN_USAGE</string>
 </dict>

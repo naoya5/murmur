@@ -86,6 +86,27 @@ pub struct StreamRequest {
     pub cancel: CancelToken,
 }
 
+/// One bounded window of a sealed meeting track, transcribed on the background lane.
+/// The window is already the audio one engine call carries (at most 15 s).
+pub struct MeetingWindowRequest {
+    pub pcm: Vec<f32>,
+    pub language: Language,
+    pub model: ModelSpec,
+    pub vad: ModelSpec,
+    pub vocabulary: Arc<[DictionaryEntry]>,
+    pub cancel: CancelToken,
+    /// How long the caller waits for the answer (a started engine call is not preemptible).
+    pub deadline: Duration,
+}
+
+/// One transcribed meeting window: the text, and the frames of the window it came from.
+pub struct MeetingWindowText {
+    pub raw: RawTranscript,
+    /// The voice activity span the engine read, or the whole window when the detector had nothing
+    /// to say. A turn's interval comes from here, so a silent lead-in is not credited as speech.
+    pub span: Range<usize>,
+}
+
 /// Samples appended to a recording, called on the audio converter thread.
 pub type PcmTap = Box<dyn Fn(&[f32]) + Send + Sync>;
 
@@ -114,6 +135,8 @@ pub enum InferenceError {
     Cancelled,
     #[error("the inference thread has stopped")]
     Shutdown,
+    #[error("the recognition window timed out")]
+    Timeout,
 }
 
 type Reply = oneshot::Sender<Result<InferenceOutput, InferenceError>>;
@@ -184,6 +207,14 @@ enum Job {
     StreamCancel {
         id: StreamId,
     },
+    /// A meeting window (background). Answers through a blocking channel: the caller is the
+    /// meeting processing thread, not a tokio task.
+    MeetingWindow {
+        req: MeetingWindowRequest,
+        reply: std::sync::mpsc::Sender<Result<Option<MeetingWindowText>, InferenceError>>,
+    },
+    /// Wakes the worker so it looks at the background lane, without taking the foreground lane.
+    Wake,
     Unload,
     /// Answers once every job before it is done (tests and measurements).
     Sync(std::sync::mpsc::Sender<()>),
@@ -195,6 +226,9 @@ enum Job {
 #[derive(Clone)]
 pub struct Inference {
     tx: std::sync::mpsc::Sender<Job>,
+    /// The background lane: meeting windows only. Never shares the foreground queue, so a
+    /// meeting cannot push a dictation out of the way.
+    background: std::sync::mpsc::Sender<Job>,
     warm_pending: Arc<AtomicBool>,
     loaded: Arc<Mutex<Option<&'static str>>>,
     /// When the worker last finished a job: the end of the model's latest use (S5).
@@ -205,6 +239,7 @@ pub struct Inference {
 impl Inference {
     pub fn spawn(engines: EngineFactory, vads: VadFactory) -> Inference {
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let (background, background_rx) = std::sync::mpsc::channel::<Job>();
         let loaded = Arc::new(Mutex::new(None));
         let worker_loaded = loaded.clone();
         let warm_pending = Arc::new(AtomicBool::new(false));
@@ -244,7 +279,25 @@ impl Inference {
                         let _ = ack.send(());
                         return;
                     }
+                    if matches!(job, Job::Wake) {
+                        // A background job arrived: serve it only when nothing foreground waits.
+                        worker.serve_background(&background_rx);
+                        continue;
+                    }
                     worker.handle(job);
+                    // Foreground priority: every queued foreground job goes before the next
+                    // background window.
+                    while let Ok(queued) = rx.try_recv() {
+                        if let Job::Shutdown(ack) = queued {
+                            worker.unload_all();
+                            let _ = ack.send(());
+                            return;
+                        }
+                        if !matches!(queued, Job::Wake) {
+                            worker.handle(queued);
+                        }
+                    }
+                    worker.serve_background(&background_rx);
                     worker.poll_stream();
                     if let Ok(mut at) = worker_last_used.lock() {
                         *at = Instant::now();
@@ -258,6 +311,7 @@ impl Inference {
         }
         Inference {
             tx,
+            background,
             warm_pending,
             loaded,
             last_used,
@@ -371,6 +425,31 @@ impl Inference {
         let _ = self.tx.send(Job::Unload);
     }
 
+    /// Transcribes one bounded window of a sealed meeting track, on the background lane.
+    ///
+    /// Blocking: the caller is the meeting processing thread. The worker serves the foreground
+    /// queue first, so a dictation that arrives while a meeting processes is delivered before the
+    /// next window starts; a window already inside the engine is not preemptible, and the caller's
+    /// `deadline` is the bound on that residual. One window is in flight at a time.
+    pub fn meeting_window(
+        &self,
+        req: MeetingWindowRequest,
+    ) -> Result<Option<MeetingWindowText>, InferenceError> {
+        let deadline = req.deadline;
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.background
+            .send(Job::MeetingWindow { req, reply })
+            .map_err(|_| InferenceError::Shutdown)?;
+        // Wake the worker without taking the foreground lane: it looks at the background queue
+        // only when nothing foreground waits, so this cannot delay a dictation.
+        let _ = self.tx.send(Job::Wake);
+        match rx.recv_timeout(deadline) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(InferenceError::Timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(InferenceError::Shutdown),
+        }
+    }
+
     /// Waits until every job sent before this call is done. False on timeout.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let (ack, done) = std::sync::mpsc::channel();
@@ -477,6 +556,11 @@ impl Worker {
                     self.drop_stream();
                 }
             }
+            Job::MeetingWindow { req, reply } => {
+                let result = self.meeting_window(req);
+                let _ = reply.send(result);
+            }
+            Job::Wake => {}
             Job::Unload => self.unload_all(),
             Job::Sync(ack) => {
                 self.poll_stream();
@@ -487,6 +571,72 @@ impl Worker {
                 let _ = ack.send(());
             }
         }
+    }
+
+    /// One background window, if one is waiting: called only after the foreground lane is
+    /// drained, which is what makes a dictation win at every job boundary.
+    fn serve_background(&mut self, background: &std::sync::mpsc::Receiver<Job>) {
+        if let Ok(Job::MeetingWindow { req, reply }) = background.try_recv() {
+            let result = self.meeting_window(req);
+            let _ = reply.send(result);
+        }
+    }
+
+    /// One bounded window of a meeting track: VAD finds the speech span, the engine transcribes
+    /// it once. `None` when the window holds no speech (or only a hallucination).
+    fn meeting_window(
+        &mut self,
+        req: MeetingWindowRequest,
+    ) -> Result<Option<MeetingWindowText>, InferenceError> {
+        if req.cancel.is_cancelled() {
+            return Err(InferenceError::Cancelled);
+        }
+        self.ensure_model(&req.model)
+            .map_err(InferenceError::ModelLoad)?;
+        if req.cancel.is_cancelled() {
+            return Err(InferenceError::Cancelled);
+        }
+        let regions = match self.ensure_vad(&req.vad) {
+            Ok(()) => self
+                .vad
+                .as_mut()
+                .and_then(|v| v.detector.regions(&req.pcm).ok()),
+            Err(error) => {
+                tracing::warn!(%error, "VAD unavailable; transcribing the whole window");
+                None
+            }
+        };
+        let span = match regions {
+            Some(regions) if regions.is_empty() => return Ok(None),
+            Some(regions) => {
+                let start = regions.iter().map(|r| r.start).min().unwrap_or(0);
+                let end = regions.iter().map(|r| r.end).max().unwrap_or(0);
+                start.min(req.pcm.len())..end.min(req.pcm.len())
+            }
+            None => 0..req.pcm.len(),
+        };
+        let slice = req.pcm.get(span.clone()).unwrap_or(&[]);
+        if slice.is_empty() {
+            return Ok(None);
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            return Err(InferenceError::ModelLoad(EngineError::NotLoaded));
+        };
+        let opts = TranscribeOptions {
+            language: req.language,
+            vocabulary: req.vocabulary,
+            cancel: req.cancel.clone(),
+        };
+        let raw = match engine.engine.transcribe(slice, &opts) {
+            Ok(raw) => raw,
+            Err(EngineError::Cancelled) => return Err(InferenceError::Cancelled),
+            Err(error) => return Err(InferenceError::Engine(error)),
+        };
+        engine.warmed = true;
+        if raw.text.trim().is_empty() || text::is_hallucination(&raw.text) {
+            return Ok(None);
+        }
+        Ok(Some(MeetingWindowText { raw, span }))
     }
 
     fn set_loaded(&self, id: Option<&'static str>) {

@@ -14,8 +14,10 @@ use crate::adapters::models::ModelStore;
 use crate::adapters::refiner::{self, Refiner};
 use crate::adapters::store::Store;
 use crate::controller::ControllerHandle;
-use crate::host::PillSnapshot;
+use crate::host::{Host, PillSnapshot};
 use crate::inference::Inference;
+use crate::meetings::Meetings;
+use crate::mic_lease::MicArbiter;
 
 /// The bundle identifier. macOS also uses it as the folder name under Application Support and
 /// Logs, so the data of this app and of every other app stay apart.
@@ -33,6 +35,8 @@ pub struct Paths {
     /// Annotation bundles (experimental). Not created at start: the folder appears with the
     /// first bundle, and never while the feature is off.
     pub annotations: PathBuf,
+    /// Meeting drafts (experimental). Never created at start: only an enabled capture does.
+    pub meetings: PathBuf,
 }
 
 impl Paths {
@@ -60,6 +64,7 @@ impl Paths {
             db: data.join("murmur.db"),
             settings: data.join("settings.json"),
             annotations: data.join("annotations"),
+            meetings: data.join("meetings"),
             data,
             logs,
         };
@@ -95,6 +100,12 @@ pub struct App {
     last_text: Mutex<Option<String>>,
     /// What the pill shows now; the pill reads it when its page loads.
     pill_state: Mutex<PillSnapshot>,
+    /// The shell that shows runtime state. Set once, by the shell's assembly.
+    host: OnceLock<Host>,
+    /// The microphone lease shared by dictation, translation, annotations and Meetings.
+    mic_lease: Arc<MicArbiter>,
+    /// The Meetings experiment, once the shell installs it.
+    meetings: OnceLock<Arc<Meetings>>,
 }
 
 impl App {
@@ -127,6 +138,9 @@ impl App {
             controller: OnceLock::new(),
             last_text: Mutex::new(None),
             pill_state: Mutex::new(pill_state),
+            host: OnceLock::new(),
+            mic_lease: Arc::new(MicArbiter::new()),
+            meetings: OnceLock::new(),
         }
     }
 
@@ -222,4 +236,83 @@ impl App {
             Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
+
+    /// The shell that shows runtime state, once the shell has installed itself.
+    pub fn host(&self) -> Option<Host> {
+        self.host.get().cloned()
+    }
+
+    pub fn set_host(&self, host: Host) {
+        let _ = self.host.set(host);
+    }
+
+    /// The microphone lease: dictation, translation, annotations and Meetings share one.
+    pub fn mic_lease(&self) -> &MicArbiter {
+        &self.mic_lease
+    }
+
+    /// The Meetings experiment, once the shell has installed it. `None` before that, and in the
+    /// tests that build an `App` without it.
+    pub fn meetings(&self) -> Option<&Arc<Meetings>> {
+        self.meetings.get()
+    }
+
+    /// Installs the Meetings coordinator. Once: a second call keeps the first.
+    pub fn install_meetings(self: &Arc<Self>) -> Arc<Meetings> {
+        if let Some(existing) = self.meetings.get() {
+            return Arc::clone(existing);
+        }
+        let meetings = Meetings::new(
+            Arc::downgrade(self),
+            self.paths.meetings.clone(),
+            Arc::clone(&self.store),
+        );
+        if self.meetings.set(Arc::clone(&meetings)).is_err()
+            && let Some(existing) = self.meetings.get()
+        {
+            return Arc::clone(existing);
+        }
+        meetings
+    }
+
+    /// Whether the volume that holds the data folder has `needed` bytes to spare, with a
+    /// headroom margin. Used before a meeting starts; a metered read of the volume, not the file.
+    pub fn meetings_disk_room(&self, needed: u64) -> bool {
+        match free_bytes(&self.paths.data) {
+            Some(free) => free >= needed.saturating_add(murmur_core::meetings::DISK_HEADROOM_BYTES),
+            // A volume that cannot answer is not a reason to refuse: the writer reports ENOSPC.
+            None => true,
+        }
+    }
+
+    /// The dictionary entries that apply to `language`, snapshot at a session's start. One copy
+    /// for dictation and meetings, so a vocabulary edit applies from the next session.
+    pub fn scoped_vocabulary(
+        &self,
+        language: Language,
+    ) -> Arc<[murmur_core::settings::DictionaryEntry]> {
+        let settings = self.settings();
+        settings
+            .dictionary
+            .iter()
+            .filter(|entry| entry.scope.includes(language))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into()
+    }
+}
+
+/// Free bytes on the volume that holds `path`, or `None` when the volume cannot say.
+fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut raw: libc::statvfs = unsafe { std::mem::zeroed() };
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `statvfs` fills the struct it is given; the path is a valid C string.
+    let status = unsafe { libc::statvfs(c_path.as_ptr(), &mut raw) };
+    if status != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let available = (raw.f_bavail as u64).saturating_mul(raw.f_frsize as u64);
+    Some(available)
 }

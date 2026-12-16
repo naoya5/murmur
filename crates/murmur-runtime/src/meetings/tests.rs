@@ -1,0 +1,705 @@
+//! Coordinator tests: the states, the scan, retention, the Markdown and the deletes. No device is
+//! opened and no model is loaded by the tests that run by default: the capture adapters and the
+//! inference thread are covered by their own tests. The one opt-in run that does load models is
+//! `a_synthetic_two_source_meeting_becomes_a_labeled_transcript`, which drives the real engine over
+//! synthetic tracks (`#[ignore]`, see its doc comment).
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::time::Instant;
+
+use murmur_core::Language;
+use murmur_core::meetings::{
+    self, ErrorCode, Generation, MeetingId, RecordState, Source, State, Warning,
+};
+
+use super::*;
+use crate::adapters::store::{Store, TranscriptRow, TranscriptStatus};
+use crate::meeting_scratch::{Manifest, Scratch, TrackInfo};
+
+fn temp_root(name: &str) -> PathBuf {
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let root = std::env::temp_dir().join(format!("murmur-meetings-{name}-{unique}"));
+    std::fs::create_dir_all(&root).expect("the scratch root is created");
+    root
+}
+
+/// A coordinator with no `App` (so no host, no settings and no devices) and an in-memory store.
+fn coordinator(root: &Path, supported: bool) -> (Arc<Meetings>, Arc<Store>) {
+    let store = Arc::new(Store::open_in_memory().expect("the store opens"));
+    let meetings = Meetings::with_support(
+        Weak::new(),
+        root.join("meetings"),
+        Arc::clone(&store),
+        supported,
+    );
+    (meetings, store)
+}
+
+/// A manifest whose two tracks hold `frames` of sound, as a sealed capture would.
+fn manifest(id: &str, started_at_ms: i64, frames: u64) -> Manifest {
+    let mut manifest = Manifest::new(
+        id.to_owned(),
+        started_at_ms,
+        Language::En,
+        "test-model".into(),
+    );
+    let tracks: Vec<TrackInfo> = Source::ALL
+        .iter()
+        .map(|source| TrackInfo {
+            source: *source,
+            frames,
+            trim_frames: 0,
+            first_host_ns: 1_000,
+            last_host_ns: 1_000 + frames * 62_500,
+            drift_ms: 0,
+            gaps: Vec::new(),
+        })
+        .collect();
+    manifest.tracks = tracks;
+    manifest.ended_at_ms = started_at_ms + 60_000;
+    manifest.state = DraftState::Interrupted;
+    manifest
+}
+
+fn draft(scratch: &Scratch, id: &str, started_at_ms: i64, frames: u64) -> Manifest {
+    let manifest = manifest(id, started_at_ms, frames);
+    scratch
+        .create(&manifest)
+        .expect("the draft folder is created");
+    manifest
+}
+
+fn finished_row_for(manifest: &Manifest) -> MeetingRow {
+    finished_row(manifest, RecordState::Ready, &[], None)
+}
+
+fn turn(source: Source, start_frame: u64, end_frame: u64, text: &str) -> TurnRow {
+    TurnRow {
+        source,
+        start_frame,
+        end_frame,
+        text: text.to_owned(),
+    }
+}
+
+#[test]
+fn the_experiment_off_touches_nothing() {
+    let root = temp_root("off");
+    let (meetings, store) = coordinator(&root, true);
+    let snapshot = meetings.snapshot();
+    assert!(!snapshot.enabled, "meetings start off");
+    assert_eq!(snapshot.state, State::Off);
+    assert!(snapshot.records.is_empty());
+    assert!(store.list_meetings(50).expect("the list reads").is_empty());
+    // Nothing of the feature ran: no start, no scan, no record.
+    meetings.start();
+    meetings.scan();
+    meetings.stop();
+    assert_eq!(meetings.snapshot().state, State::Off);
+    assert!(
+        !root.join("meetings").exists(),
+        "no folder appears while the feature is off"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn enabling_on_a_machine_without_a_tap_says_why_and_stays_off() {
+    let root = temp_root("unsupported");
+    let (meetings, _store) = coordinator(&root, false);
+    meetings.set_enabled(true);
+    let snapshot = meetings.snapshot();
+    assert!(snapshot.enabled);
+    assert!(!snapshot.supported);
+    assert_eq!(snapshot.state, State::Off, "no state the user cannot reach");
+    assert_eq!(snapshot.notice, Some(Notice::SystemAudioUnavailable));
+    meetings.start();
+    assert_eq!(
+        meetings.snapshot().state,
+        State::Off,
+        "a start on an unsupported machine changes nothing"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn enabling_starts_idle_and_disabling_clears_the_screen() {
+    let root = temp_root("enable");
+    let (meetings, _store) = coordinator(&root, true);
+    meetings.set_enabled(true);
+    let snapshot = meetings.snapshot();
+    assert!(snapshot.enabled);
+    assert_eq!(snapshot.state, State::Idle);
+    assert_eq!(
+        meetings.take_notice(),
+        Some(Notice::SystemAudioUnavailable)
+            .map(|_| Notice::Saved)
+            .filter(|_| false)
+            .or(None)
+    );
+    meetings.set_enabled(false);
+    let snapshot = meetings.snapshot();
+    assert_eq!(snapshot.state, State::Off);
+    assert!(snapshot.records.is_empty());
+    assert_eq!(snapshot.notice, None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_draft_left_by_a_crash_becomes_one_interrupted_record() {
+    let root = temp_root("recovery");
+    let (_meetings, store) = coordinator(&root, true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let manifest = draft(&scratch, &uuid::Uuid::new_v4().to_string(), 1_000, 32_000);
+    let now = 2_000;
+    scan_drafts(&store, &scratch, now);
+    let rows = store.list_meetings(50).expect("the list reads");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, RecordState::Interrupted);
+    assert_eq!(rows[0].turns, 0, "a draft holds no transcript");
+    assert_eq!(rows[0].error, Some(ErrorCode::Shutdown));
+    assert_eq!(rows[0].id, manifest.id);
+    // Idempotent: a second scan does not duplicate the record.
+    scan_drafts(&store, &scratch, now);
+    assert_eq!(store.list_meetings(50).expect("the list reads").len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn audio_past_its_retention_loses_the_record_and_the_folder() {
+    let root = temp_root("audio-retention");
+    let (_meetings, store) = coordinator(&root, true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let started = 1_000;
+    let manifest = draft(&scratch, &uuid::Uuid::new_v4().to_string(), started, 32_000);
+    let retention = i64::try_from(meetings::AUDIO_RETENTION_MS).expect("fits");
+    // One millisecond past the audio retention.
+    scan_drafts(&store, &scratch, manifest.ended_at_ms + retention + 1);
+    assert!(
+        store.list_meetings(50).expect("the list reads").is_empty(),
+        "an expired draft cannot be retried, so it is not offered"
+    );
+    assert!(
+        !root.join("meetings").join(&manifest.id).exists(),
+        "its audio went with it"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn transcript_retention_never_touches_dictation_history() {
+    let root = temp_root("transcript-retention");
+    let (_meetings, store) = coordinator(&root, true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let old = 1_000;
+    let manifest = draft(&scratch, &uuid::Uuid::new_v4().to_string(), old, 32_000);
+    store
+        .insert_meeting(
+            &finished_row_for(&manifest),
+            &[turn(Source::Microphone, 0, 1_600, "hello")],
+        )
+        .expect("the meeting is stored");
+    store
+        .insert(&TranscriptRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            created_at_ms: old,
+            status: TranscriptStatus::Ok,
+            text: Some("a dictation".to_owned()),
+            raw_text: None,
+            language: Some(Language::En),
+            duration_ms: 1_000,
+            latin_words: 2,
+            cjk_chars: 0,
+            model_id: None,
+            latency_ms: None,
+            asr_ms: None,
+            audio_path: None,
+            error: None,
+            refine_kind: None,
+            refine_status: None,
+            pre_refine_text: None,
+            refine_model_id: None,
+            refine_ms: None,
+        })
+        .expect("the dictation is stored");
+    let retention = i64::try_from(meetings::TRANSCRIPT_RETENTION_MS).expect("fits");
+    scan_drafts(&store, &scratch, old + retention + 1);
+    assert!(
+        store.list_meetings(50).expect("the list reads").is_empty(),
+        "the meeting transcript expired"
+    );
+    assert!(
+        !store.list("", 10, 0).expect("the history reads").is_empty(),
+        "dictation history keeps its own retention"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_committed_record_needs_no_audio_left_on_disk() {
+    let root = temp_root("debris");
+    let (_meetings, store) = coordinator(&root, true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let manifest = draft(&scratch, &uuid::Uuid::new_v4().to_string(), 1_000, 32_000);
+    store
+        .insert_meeting(&finished_row_for(&manifest), &[])
+        .expect("the meeting is stored");
+    scan_drafts(&store, &scratch, 2_000);
+    assert!(
+        !root.join("meetings").join(&manifest.id).exists(),
+        "a folder next to a committed record is debris"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_retry_check_names_the_part_that_fails() {
+    let root = temp_root("retry");
+    let (meetings, store) = coordinator(&root, true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let mut manifest = manifest(
+        &uuid::Uuid::new_v4().to_string(),
+        wall_now_ms() - 60_000,
+        32_000,
+    );
+    manifest.ended_at_ms = wall_now_ms();
+    scratch
+        .create(&manifest)
+        .expect("the draft folder is created");
+    // A track file with sound: the audio is still on disk for a retry.
+    std::fs::write(
+        scratch.track_path(&manifest.id, Source::Microphone),
+        vec![0_u8; 64],
+    )
+    .expect("the track file writes");
+    let row = draft_row(&manifest, Some(ErrorCode::AsrTimeout));
+    store
+        .insert_meeting(&row, &[])
+        .expect("the draft is stored");
+    let check = meetings.retry_check(&manifest.id);
+    assert!(check.audio_present, "the audio is still there");
+    assert!(!check.audio_expired);
+    // No `App` in this test, so no installed model.
+    assert!(check.model_missing);
+    assert!(!check.retryable, "a retry without a model would fail");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_markdown_orders_the_turns_and_labels_their_source() {
+    let root = temp_root("markdown");
+    let (meetings, store) = coordinator(&root, true);
+    let manifest = manifest(
+        &uuid::Uuid::new_v4().to_string(),
+        1_700_000_000_000,
+        160_000,
+    );
+    let turns = vec![
+        turn(Source::MacAudio, 80_000, 112_000, "the remote side"),
+        turn(Source::Microphone, 0, 32_000, "the local side"),
+    ];
+    store
+        .insert_meeting(&finished_row_for(&manifest), &turns)
+        .expect("the meeting is stored");
+    let english = meetings
+        .markdown(&manifest.id, false)
+        .expect("the markdown builds");
+    let local = english
+        .find("the local side")
+        .expect("the local turn is there");
+    let remote = english
+        .find("the remote side")
+        .expect("the remote turn is there");
+    assert!(local < remote, "the turns follow the clock, not the source");
+    assert!(
+        english.contains("[0:00]"),
+        "each turn carries its timestamp"
+    );
+    assert!(english.contains("[0:05]"));
+    assert!(
+        english.contains("You / Microphone"),
+        "the source is labelled"
+    );
+    assert!(english.contains("Other side / Mac audio"));
+    let japanese = meetings
+        .markdown(&manifest.id, true)
+        .expect("the markdown builds");
+    assert!(japanese.contains("自分 / マイク"));
+    assert!(japanese.contains("相手側 / Mac の出力音"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn deleting_a_record_removes_its_transcript_and_its_audio() {
+    let root = temp_root("delete");
+    let (meetings, store) = coordinator(&root, true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let manifest = draft(&scratch, &uuid::Uuid::new_v4().to_string(), 1_000, 32_000);
+    store
+        .insert_meeting(
+            &finished_row_for(&manifest),
+            &[turn(Source::Microphone, 0, 1_600, "delete me")],
+        )
+        .expect("the meeting is stored");
+    meetings.select(Some(manifest.id.clone()));
+    meetings.reload_records();
+    assert_eq!(
+        meetings.snapshot().selected.as_deref(),
+        Some(manifest.id.as_str())
+    );
+    meetings.delete(&manifest.id);
+    assert!(
+        store
+            .meeting(&manifest.id)
+            .expect("the read works")
+            .is_none()
+    );
+    assert!(
+        store
+            .meeting_turns(&manifest.id)
+            .expect("the read works")
+            .is_empty()
+    );
+    assert!(!root.join("meetings").join(&manifest.id).exists());
+    let snapshot = meetings.snapshot();
+    assert_eq!(snapshot.notice, Some(Notice::Deleted));
+    assert_eq!(snapshot.selected, None, "the screen falls back to the list");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_failed_start_returns_to_idle_and_discards_the_folder() {
+    let root = temp_root("failed-start");
+    let (meetings, _store) = coordinator(&root, true);
+    // Enabled, so the machine is in Idle and a start is allowed.
+    meetings.set_enabled(true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let id = uuid::Uuid::new_v4().to_string();
+    let manifest = draft(&scratch, &id, 1_000, 0);
+    {
+        let mut inner = meetings.lock();
+        let generation = inner.machine.generation();
+        inner
+            .machine
+            .step(
+                generation,
+                meetings::Event::Start {
+                    id: MeetingId(1),
+                    now_ms: 1_000,
+                },
+            )
+            .expect("a start from idle is allowed");
+        assert_eq!(inner.machine.state(), State::Starting);
+        inner.started_at_epoch_ms = manifest.started_at_ms;
+    }
+    let generation = meetings.lock().machine.generation();
+    meetings.fail_start(&id, generation, ErrorCode::MicrophoneDenied);
+    let snapshot = meetings.snapshot();
+    assert_eq!(snapshot.state, State::Idle);
+    assert_eq!(snapshot.notice, Some(Notice::MicrophoneDenied));
+    assert!(
+        !root.join("meetings").join(&id).exists(),
+        "a start that never captured both sources keeps nothing"
+    );
+    assert!(snapshot.records.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_seal_without_sound_keeps_no_record() {
+    let root = temp_root("empty-seal");
+    let (_meetings, store) = coordinator(&root, true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let id = uuid::Uuid::new_v4().to_string();
+    let manifest = draft(&scratch, &id, 1_000, 0);
+    // Both streams gone before either opened: the seal has nothing to add up.
+    let session = Session {
+        id: id.clone(),
+        mic: None,
+        mac: None,
+        manifest,
+        lease: None,
+        started_at: Instant::now(),
+        ticking: Arc::new(AtomicBool::new(false)),
+        ticker: None,
+    };
+    let outcome = seal_session(&scratch, session, None);
+    assert!(matches!(outcome, FinishOutcome::Empty));
+    assert!(
+        store.list_meetings(50).expect("the list reads").is_empty(),
+        "an empty capture is not a record"
+    );
+    let written = scratch
+        .read(&id)
+        .expect("the manifest stays for the reason");
+    assert_eq!(written.state, DraftState::Interrupted);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stopping_when_nothing_runs_changes_nothing() {
+    let root = temp_root("stop-idle");
+    let (meetings, _store) = coordinator(&root, true);
+    meetings.stop();
+    assert_eq!(meetings.snapshot().state, State::Off);
+    meetings.set_enabled(true);
+    meetings.stop();
+    let snapshot = meetings.snapshot();
+    assert_eq!(snapshot.state, State::Idle);
+    assert_eq!(snapshot.notice, None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_warnings_name_the_source_that_captured_nothing() {
+    let mut manifest = manifest(&uuid::Uuid::new_v4().to_string(), 1_000, 32_000);
+    for track in &mut manifest.tracks {
+        if track.source == Source::MacAudio {
+            track.frames = 0;
+            track.trim_frames = 0;
+        }
+    }
+    let warnings = manifest_warnings(&manifest);
+    assert_eq!(
+        warnings,
+        vec![Warning::SourceMissing {
+            source: Source::MacAudio
+        }]
+    );
+    let row = draft_row(&manifest, Some(ErrorCode::Shutdown));
+    assert_eq!(row.state, RecordState::Interrupted);
+    assert_eq!(row.duration_ms, meetings::ms_at_frame(32_000));
+    let summary = summary(&row);
+    assert_eq!(summary.id, manifest.id);
+    assert_eq!(summary.turns, 0);
+}
+
+#[test]
+fn one_stale_capture_never_moves_a_newer_state() {
+    let root = temp_root("fence");
+    let (meetings, _store) = coordinator(&root, true);
+    meetings.set_enabled(true);
+    // A completion from a generation the machine never reached changes nothing.
+    meetings.committed(
+        "00000000-0000-0000-0000-000000000000",
+        RecordState::Ready,
+        Generation(9),
+    );
+    let snapshot = meetings.snapshot();
+    assert_eq!(snapshot.state, State::Idle);
+    assert!(snapshot.records.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The models the end-to-end run loads: `MURMUR_TEST_MODELS`, else the dev cache.
+fn models_dir() -> PathBuf {
+    std::env::var("MURMUR_TEST_MODELS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(std::env::var("HOME").expect("HOME is set")).join(".murmur-dev-models")
+        })
+}
+
+/// A 16 kHz mono s16 fixture, as the samples a track holds.
+fn fixture(name: &str) -> Vec<i16> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name);
+    let mut reader = hound::WavReader::open(&path).expect("the fixture opens");
+    assert_eq!(reader.spec().sample_rate, 16_000);
+    assert_eq!(reader.spec().channels, 1);
+    reader
+        .samples::<i16>()
+        .map(|sample| sample.expect("the fixture reads"))
+        .collect()
+}
+
+/// Writes raw frames the way the capture does: 16 kHz mono s16le, no header.
+fn write_track(scratch: &Scratch, id: &str, source: Source, samples: &[i16]) {
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(scratch.track_path(id, source), bytes).expect("the track is written");
+}
+
+/// The whole post-stop pass with the real models: the English fixture on both tracks, the Mac's
+/// playback starting six seconds later, through `process` into ordered, source-labelled turns and
+/// the Markdown the screen copies. Opt-in, because it loads Parakeet and Silero (Metal) from
+/// `MURMUR_TEST_MODELS` (default `~/.murmur-dev-models`):
+/// `cargo test -p murmur-runtime --lib a_synthetic_two_source -- --ignored --nocapture`.
+#[test]
+#[ignore = "loads the ASR and VAD models from ~/.murmur-dev-models"]
+fn a_synthetic_two_source_meeting_becomes_a_labeled_transcript() {
+    use murmur_core::catalog;
+    use murmur_core::ports::ModelSpec;
+
+    let models = models_dir();
+    let spec = |id: &str| -> ModelSpec {
+        let entry = catalog::find(id).expect("the catalog knows the model");
+        let path = models.join(entry.file);
+        assert!(path.is_file(), "model missing: {}", path.display());
+        ModelSpec { entry, path }
+    };
+    let root = temp_root("synthetic");
+    let scratch = Scratch::new(root.join("meetings"));
+    let id = uuid::Uuid::new_v4().to_string();
+    let mic = fixture("en.wav");
+    // The other side starts talking six seconds in, so the two sources interleave in time.
+    // The playback stream delivered five seconds before the shared capture origin.
+    let trim_frames = 5 * 16_000;
+    let mut mac = vec![0_i16; trim_frames + 6 * 16_000];
+    mac.extend_from_slice(&mic);
+    let mut manifest = Manifest::new(
+        id.clone(),
+        wall_now_ms(),
+        Language::En,
+        catalog::DEFAULT_EN_MODEL.to_owned(),
+    );
+    let track = |source: Source, frames: u64| TrackInfo {
+        source,
+        frames,
+        trim_frames: 0,
+        first_host_ns: 1_000,
+        last_host_ns: 1_000 + frames * 62_500,
+        drift_ms: 0,
+        gaps: Vec::new(),
+    };
+    let mic_frames = u64::try_from(mic.len()).expect("frames fit");
+    let mac_frames = u64::try_from(mac.len()).expect("frames fit");
+    manifest.tracks = vec![
+        track(Source::Microphone, mic_frames),
+        TrackInfo {
+            trim_frames: u64::try_from(trim_frames).expect("frames fit"),
+            ..track(Source::MacAudio, mac_frames)
+        },
+    ];
+    manifest.ended_at_ms = manifest.started_at_ms + 60_000;
+    manifest.state = DraftState::Sealed;
+    scratch
+        .create(&manifest)
+        .expect("the draft folder is created");
+    write_track(&scratch, &id, Source::Microphone, &mic);
+    write_track(&scratch, &id, Source::MacAudio, &mac);
+    scratch
+        .write_manifest(&manifest)
+        .expect("the sealed manifest is written");
+    let pipeline = Pipeline {
+        language: Language::En,
+        model: spec(catalog::DEFAULT_EN_MODEL),
+        vad: spec(catalog::VAD_MODEL),
+        vocabulary: Arc::from(Vec::new()),
+        dictionary: Vec::new(),
+        apply_dictionary: false,
+        remove_fillers: true,
+        final_punctuation: true,
+    };
+    let inference = Inference::spawn(
+        crate::adapters::engine::create_engine,
+        crate::adapters::engine::create_vad,
+    );
+    let started = Instant::now();
+    let outcome = process(
+        &inference,
+        &scratch,
+        &manifest,
+        &pipeline,
+        &CancelToken::new(),
+        None,
+    );
+    let elapsed = started.elapsed();
+    inference.shutdown(Duration::from_secs(30));
+    let rows = match outcome {
+        ProcessOutcome::Turned(rows) => rows,
+        ProcessOutcome::Unusable(code) => panic!("the pass produced no turns: {code:?}"),
+    };
+    eprintln!(
+        "synthetic meeting: {} turns over {} frames in {:?}",
+        rows.len(),
+        manifest.duration_frames(),
+        elapsed
+    );
+    for row in &rows {
+        eprintln!(
+            "  {} {}..{} {:?}",
+            match row.source {
+                Source::Microphone => "mic",
+                Source::MacAudio => "mac",
+            },
+            meetings::ms_at_frame(row.start_frame),
+            meetings::ms_at_frame(row.end_frame),
+            row.text
+        );
+    }
+    assert!(
+        rows.iter()
+            .any(|row| row.source == Source::Microphone && row.text.contains("settings page")),
+        "the microphone's turn carries the fixture's words"
+    );
+    assert!(
+        rows.iter().any(|row| row.source == Source::MacAudio),
+        "the Mac's playback is transcribed as its own source"
+    );
+    let starts: Vec<u64> = rows.iter().map(|row| row.start_frame).collect();
+    let mut sorted = starts.clone();
+    sorted.sort_unstable();
+    assert_eq!(starts, sorted, "the turns are in one clock's order");
+    let mac_start = rows
+        .iter()
+        .find(|row| row.source == Source::MacAudio)
+        .map(|row| row.start_frame)
+        .unwrap_or(0);
+    // Its speech begins at six seconds; the detector keeps a short lead-in before it, so the turn
+    // starts a little earlier, not at the window's own start.
+    assert!(
+        (5 * 16_000..=6 * 16_000).contains(&mac_start),
+        "the Mac's turn starts where its speech does ({mac_start})"
+    );
+    assert!(
+        rows.iter().all(|row| row.end_frame > row.start_frame),
+        "no turn covers an empty interval"
+    );
+    let turns: Vec<Turn> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| Turn {
+            source: row.source,
+            start_frame: row.start_frame,
+            end_frame: row.end_frame,
+            sequence: u32::try_from(index).expect("turns fit"),
+            text: row.text.clone(),
+        })
+        .collect();
+    let markdown = meetings::markdown(
+        MarkdownLabels::english(),
+        "Synthetic meeting",
+        "2026-01-01 09:00",
+        meetings::ms_at_frame(manifest.duration_frames()),
+        &manifest_warnings(&manifest),
+        &turns,
+    );
+    assert!(markdown.contains("settings page"), "the words are copied");
+    assert!(
+        markdown.contains(MarkdownLabels::english().microphone)
+            && markdown.contains(MarkdownLabels::english().mac_audio),
+        "each turn is labelled with its source"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_turn_covers_the_span_the_engine_read() {
+    // The whole window: no detector, or a span that fills it.
+    assert_eq!(turn_interval(0, &(0..1_600), 1_600), (0, 1_600));
+    // A later window keeps the track's origin.
+    assert_eq!(
+        turn_interval(96_000, &(1_000..2_000), 4_000),
+        (97_000, 98_000)
+    );
+    // A span past the window is clamped to it, and one that starts past it never inverts.
+    assert_eq!(turn_interval(1_000, &(500..9_000), 800), (1_500, 1_800));
+    assert_eq!(turn_interval(1_000, &(4_000..4_100), 800), (1_800, 1_800));
+    // A silent lead-in is not credited as speech.
+    assert_eq!(turn_interval(0, &(6_000..9_000), 12_000), (6_000, 9_000));
+}

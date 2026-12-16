@@ -149,6 +149,8 @@ pub enum CaptureError {
     NoDevice,
     OpenTimeout,
     DeviceError,
+    /// Another capture (a meeting, a translation) holds the microphone.
+    Busy,
 }
 
 /// Why a transcription failed. The audio is kept and the history shows a retry button.
