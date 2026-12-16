@@ -390,6 +390,67 @@ pub struct MeetingsText {
     pub retry_wrong_state: &'static str,
 }
 
+/// Local, optional meeting notes. The labels describe suggestions, not assigned tasks.
+pub struct NotesText {
+    pub title: &'static str,
+    pub create: &'static str,
+    pub about: &'static str,
+    pub reading: &'static str,
+    pub pause: &'static str,
+    pub review: &'static str,
+    pub sections: [&'static str; 3],
+    pub none: &'static str,
+    pub transcript: &'static str,
+    pub copy: &'static str,
+    pub missing: &'static str,
+    pub unavailable: &'static str,
+    pub unverified: &'static str,
+    pub timeout: &'static str,
+    pub storage: &'static str,
+}
+
+impl Strings {
+    pub fn notes(&self) -> NotesText {
+        if self.locale.tight() {
+            NotesText {
+                title: "会議メモ",
+                create: "メモを作成",
+                about: "このMacで発言を分類し、引用と時刻を会議に保存します。原文は変わりません。",
+                reading: "このMacで発言を分類中… 会議を切り替えると中止します。",
+                pause: "録音・文字起こしが終わると作成できます。",
+                review: "原文からの抜粋です。分類漏れや誤りがあるため、担当者や解決状況は原文で確認してください。",
+                sections: ["決定事項", "次のアクション", "未解決の質問・保留事項"],
+                none: "該当する発言を抽出できませんでした",
+                transcript: "文字起こし",
+                copy: "メモをコピー",
+                missing: "「モデル」で文章整形用のモデルをダウンロードしてください。文章整形はオフのまま使えます。",
+                unavailable: "ローカルモデルを利用できません。モデルとアプリのインストールを確認してください。",
+                unverified: "発言と照合できなかったため、メモを保存しませんでした。",
+                timeout: "時間内に分類できませんでした。メモは保存されていません。",
+                storage: "メモを読み書きできません。原文は変更されていません。",
+            }
+        } else {
+            NotesText {
+                title: "Meeting notes",
+                create: "Create notes",
+                about: "Classify excerpts on this Mac and save them with the meeting. The transcript stays unchanged.",
+                reading: "Classifying on this Mac… Switching meetings cancels this.",
+                pause: "Finish recording and transcription before creating notes.",
+                review: "Suggested excerpts may be incomplete or misclassified. Check the transcript for owners and resolutions.",
+                sections: ["Decisions", "Next actions", "Open questions"],
+                none: "No matching excerpts found",
+                transcript: "Transcript",
+                copy: "Copy notes",
+                missing: "Download the cleanup model in Models. Cleanup can stay off.",
+                unavailable: "Local model unavailable. Check the model and app installation.",
+                unverified: "Could not verify citations. No notes were saved.",
+                timeout: "Classification timed out. No notes were saved.",
+                storage: "Could not read or save notes. The transcript is unchanged.",
+            }
+        }
+    }
+}
+
 /// The first-run guide.
 #[derive(Clone, Copy)]
 pub struct OnboardingText {

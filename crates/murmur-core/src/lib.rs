@@ -13,6 +13,7 @@
 
 pub mod annotations;
 pub mod catalog;
+pub mod meeting_notes;
 pub mod meetings;
 pub mod metrics;
 pub mod pipeline;

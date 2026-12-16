@@ -21,6 +21,7 @@
 
 mod library;
 pub use library::{ExportError, SearchHit};
+pub mod notes;
 
 use std::ops::Range;
 use std::path::PathBuf;
@@ -136,6 +137,7 @@ pub struct Snapshot {
 pub struct Detail {
     pub summary: Summary,
     pub turns: Vec<TurnRow>,
+    pub notes: notes::Status,
 }
 
 /// The recognition pipeline a meeting took at its start: the language, the model and the
@@ -185,6 +187,7 @@ struct Inner {
     session: Option<Session>,
     processing: Option<CancelToken>,
     worker: Option<JoinHandle<()>>,
+    notes: Option<notes::Attempt>,
 }
 
 /// The Meetings feature's single owner.
@@ -227,6 +230,7 @@ impl Meetings {
                 session: None,
                 processing: None,
                 worker: None,
+                notes: None,
             }),
             app,
             scratch: Scratch::new(root),
@@ -317,6 +321,7 @@ impl Meetings {
     /// Stops a live capture and cancels processing, waiting (bounded) for the seal.
     /// Called from a blocking context: a disable or a quit must keep the audio it captured.
     fn stop_everything(&self) {
+        self.cancel_notes();
         self.stop_with(Some(ErrorCode::Shutdown), true);
         let cancel = self.lock().processing.clone();
         if let Some(cancel) = cancel {
@@ -379,13 +384,18 @@ impl Meetings {
         if let Some(selected) = inner.selected.clone()
             && !inner.records.iter().any(|row| row.id == selected)
         {
+            inner.cancel_notes();
             inner.selected = None;
         }
     }
 
     /// Asks the screen which record is open. Details are read on demand, never in the snapshot.
     pub fn select(&self, id: Option<String>) {
-        self.lock().selected = id;
+        let mut inner = self.lock();
+        if inner.selected != id {
+            inner.cancel_notes();
+            inner.selected = id;
+        }
     }
 
     /// Only consume the notice the screen actually saw. A stale refresh must not erase
@@ -441,6 +451,7 @@ impl Meetings {
         let turns = self.store.meeting_turns(id)?;
         Ok(Some(Detail {
             summary: summary(&row),
+            notes: self.notes_status(id, &turns),
             turns,
         }))
     }
@@ -558,6 +569,7 @@ impl Meetings {
             self.notify();
             return;
         }
+        inner.cancel_notes();
         let id = uuid::Uuid::new_v4().to_string();
         let started_at_ms = wall_now_ms();
         let mut manifest = Manifest::new(
@@ -1059,6 +1071,7 @@ impl Meetings {
                 self.notify();
                 return;
             }
+            inner.cancel_notes();
             inner.processing = Some(cancel.clone());
             inner.progress = Some((0, 1));
             inner.notice = None;
@@ -1250,6 +1263,7 @@ impl Meetings {
         let deleted = self.store.delete_meeting(id);
         let scratch = self.scratch.delete(id);
         if inner.selected.as_deref() == Some(id) {
+            inner.cancel_notes();
             inner.selected = None;
         }
         let ok = deleted.is_ok() && scratch.is_ok();
