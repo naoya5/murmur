@@ -54,6 +54,10 @@ pub fn update(
     }
     requested.validate()?;
     let mut next = requested;
+    // Re-enabling Meetings must not silently resume foreground-app sampling.
+    if !next.meetings_enabled {
+        next.meeting_app_suggestions = false;
+    }
     next.schema_version = old.schema_version;
     let mut first_error = None;
     let keys = old.diff(&next);
@@ -409,6 +413,8 @@ fn apply(
         SettingKey::RefineEnabled => Ok(()),
         // Carried by the core RefinePlan from the next hotkey press, including warm-up.
         SettingKey::RefineLists => Ok(()),
+        // The shell starts or drops its focus sampler after the settings are durable.
+        SettingKey::MeetingAppSuggestions => Ok(()),
         // Meetings (experimental). The coordinator owns the transition: on, it scans and cleans
         // old drafts; off, it stops a live capture, keeps committed records and hides the tab.
         // No permission prompt and no folder is created here.

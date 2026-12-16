@@ -420,6 +420,16 @@ fn captions(main: &Main, t: Tokens, preview: &murmur_runtime::meetings::PreviewS
 /// The recordings on the left and the selected transcript on the right.
 fn records(main: &Main, t: Tokens, snapshot: &Snapshot, view: &crate::views::MeetingView) -> El {
     let s = main.t();
+    if main.meeting_records_hidden {
+        return ui::button(
+            t,
+            "meeting-show-recordings",
+            s.meetings.show_recordings,
+            false,
+            false,
+            |main: &mut Main| main.meeting_records_hidden = false,
+        );
+    }
     let records = main.library.rows(snapshot);
     let selected = records.iter().find_map(|(summary, _)| {
         (snapshot.selected.as_deref() == Some(summary.id.as_str())).then_some(*summary)

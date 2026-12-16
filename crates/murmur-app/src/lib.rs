@@ -24,6 +24,7 @@ pub mod host;
 pub mod hotkey;
 pub mod i18n;
 pub mod main_window;
+mod meeting_prompt;
 pub mod overlay;
 pub mod pill;
 pub mod single_instance;

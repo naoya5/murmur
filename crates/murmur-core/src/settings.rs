@@ -143,6 +143,8 @@ pub struct Settings {
     /// Off by default; while off there is no tab, no folder, no permission prompt, no capture
     /// and no model work (`core/meetings.rs`).
     pub meetings_enabled: bool,
+    /// Suggest opening Meetings for selected foreground apps. Never starts a recording.
+    pub meeting_app_suggestions: bool,
 }
 
 /// Default accelerator of the annotations hotkey.
@@ -187,6 +189,7 @@ impl Default for Settings {
             refine_enabled: false,
             refine_lists: true,
             meetings_enabled: false,
+            meeting_app_suggestions: false,
         }
     }
 }
@@ -223,6 +226,7 @@ pub enum SettingKey {
     RefineEnabled,
     RefineLists,
     MeetingsEnabled,
+    MeetingAppSuggestions,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -287,6 +291,7 @@ impl Settings {
             refine_enabled,
             refine_lists,
             meetings_enabled,
+            meeting_app_suggestions,
         } = self;
         let mut keys = Vec::new();
         let mut check = |changed: bool, key: SettingKey| {
@@ -369,6 +374,10 @@ impl Settings {
         check(
             *meetings_enabled != new.meetings_enabled,
             SettingKey::MeetingsEnabled,
+        );
+        check(
+            *meeting_app_suggestions != new.meeting_app_suggestions,
+            SettingKey::MeetingAppSuggestions,
         );
         keys
     }
@@ -1081,6 +1090,20 @@ mod tests {
                 Err(SettingsError::Parse(_))
             ));
         }
+    }
+
+    #[test]
+    fn meeting_suggestions_require_separate_opt_in() {
+        let old = Settings::migrate(r#"{"meetings_enabled":true}"#).unwrap();
+        assert!(!Settings::default().meeting_app_suggestions);
+        assert!(!old.meeting_app_suggestions);
+        let mut on = old.clone();
+        on.meeting_app_suggestions = true;
+        assert_eq!(old.diff(&on), vec![SettingKey::MeetingAppSuggestions]);
+        assert_eq!(
+            Settings::migrate(&serde_json::to_string(&on).unwrap()).unwrap(),
+            on
+        );
     }
 
     #[test]

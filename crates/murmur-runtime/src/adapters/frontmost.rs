@@ -97,6 +97,13 @@ pub fn active_pid() -> Option<i32> {
     Some(app.processIdentifier())
 }
 
+/// Classify the active app without retaining its identifier. Unlike annotation capture this
+/// never queries an accessible element, reads a title, or tries to bring the app forward.
+pub fn meeting_client() -> Option<murmur_core::meeting_prompt::Client> {
+    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    murmur_core::meeting_prompt::Client::from_bundle(&app.bundleIdentifier()?.to_string())
+}
+
 /// Remembers the app in front. `None` when it is Murmur itself (there is nowhere to paste) or
 /// when no app is in front.
 pub fn capture() -> Option<FrontApp> {

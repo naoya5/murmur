@@ -153,6 +153,9 @@ pub struct Main {
     toasts: Vec<Toast>,
     /// The sheet that is up, if any.
     confirm: Option<ConfirmRequest>,
+    /// A suggestion can be opened during screen sharing. Do not render the library until
+    /// the user explicitly shows it or navigates away.
+    pub(crate) meeting_records_hidden: bool,
     /// The id of the next toast.
     next_toast: u64,
 }
@@ -214,6 +217,7 @@ impl Main {
             toasts: Vec::new(),
             confirm: None,
             next_toast: 0,
+            meeting_records_hidden: false,
         }
     }
 
@@ -301,6 +305,7 @@ impl Main {
         if self.tab == Tab::Meetings {
             self.library.clear();
         }
+        self.meeting_records_hidden = false;
         self.tab = tab;
         // A screen that reads the runtime shows what it reads now, not what it read at launch.
         self.refresh();
@@ -534,7 +539,24 @@ impl Main {
     /// Returns to Home when the open screen is no longer in the sidebar.
     pub fn keep_tab_reachable(&mut self) {
         if self.tab() == Tab::Meetings && !self.shows_meetings_tab() {
+            self.meeting_records_hidden = false;
             self.tab = Tab::Home;
+        }
+    }
+
+    /// Open the existing notice, not Start. Apply the shield before requesting window
+    /// activation; a later snapshot with a selected record must not reveal it.
+    pub(crate) fn open_meeting_suggestion(&mut self) {
+        if !self.settings.meetings_enabled || !self.settings.meeting_app_suggestions {
+            return;
+        }
+        self.dismiss();
+        self.toasts.clear();
+        self.set_tab(Tab::Meetings);
+        self.meeting_records_hidden = true;
+        self.meetings_changed();
+        if let Some(handle) = self.handle() {
+            handle.open();
         }
     }
 

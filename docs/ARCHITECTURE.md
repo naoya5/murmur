@@ -96,6 +96,23 @@ the per-track frame counts, trim, first and last host timestamps, measured drift
 the transport recorded. Only a meeting ID names a folder, and the folder is removed when its record
 commits, is deleted or its audio expires.
 
+### Meeting app suggestions (experimental, separate opt-in)
+
+Under **Settings → Recording**, enable Meetings, then **Suggest recording in meeting apps**.
+When both are on and the app is idle, the shell checks the frontmost app once a second through
+NSWorkspace. After three seconds of sampled focus on native Zoom, Teams or FaceTime, a
+non-activating card offers **Not now** or **Open Meetings**. Opening goes to the same notice as
+the tray, not to Start. Saved recordings and transcripts stay hidden on that screen until the
+user chooses to show them or navigates away. The card hides on focus loss or after 12 seconds. After any offer the
+next one requires fresh focus after a 30-minute quiet period. These timers live only in memory
+and reset when disabled or relaunched.
+
+This is an app shortcut, not call detection: editing a Teams chat can trigger it. Browsers,
+Google Meet tabs, Slack and unknown clients require opening Meetings manually. No audio,
+window titles, accessibility elements or calendar data are consulted. No app history is stored
+or logged. The allowlist and timing rules live in `murmur-core/src/meeting_prompt.rs`; disabling
+either switch drops the sampler and the panel. Disabling Meetings resets the suggestion switch.
+
 ## Cleanup (experimental)
 
 `refine_enabled` opts Japanese dictation into the existing model step; English and annotation
