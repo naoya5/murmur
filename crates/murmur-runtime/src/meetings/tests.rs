@@ -934,7 +934,8 @@ fn meeting_notes_are_bound_to_a_transcript_and_follow_retention() {
     use murmur_core::meeting_notes::{Citation, Kind};
     let root = temp_root("note-links");
     let (meetings, store) = coordinator(&root, true);
-    let row = finished_row_for(&manifest("linked", 10_000, 32_000));
+    let started_at = wall_now_ms();
+    let row = finished_row_for(&manifest("linked", started_at, 32_000));
     let turns = [turn(Source::Microphone, 16_000, 32_000, "予算は未定です。")];
     let citation = Citation {
         kind: Kind::Question,
@@ -965,7 +966,7 @@ fn meeting_notes_are_bound_to_a_transcript_and_follow_retention() {
     assert_eq!(detail.notes, notes::Status::Ready(vec![citation]));
     assert_eq!(detail.turns, turns);
     assert!(!format!("{detail:?}").contains("予算"));
-    store.purge_meetings_before(11_000).unwrap();
+    store.purge_meetings_before(started_at + 1).unwrap();
     assert!(store.meeting_notes(&row.id, &turns).unwrap().is_none());
     assert!(store.save_notes(&row.id, &turns, &[], &token).is_err());
     store.insert_meeting(&row, &turns).unwrap();
