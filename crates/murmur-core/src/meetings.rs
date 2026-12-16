@@ -507,7 +507,7 @@ pub fn markdown(
 ) -> String {
     let mut out = String::with_capacity(256 + turns.len() * 96);
     out.push_str("# ");
-    out.push_str(&one_line(title));
+    markdown_literal(&mut out, &one_line(title));
     out.push('\n');
     out.push('\n');
     out.push_str(&format!(
@@ -542,12 +542,30 @@ pub fn markdown(
                 out.push('\n');
             } else {
                 out.push_str("  ");
-                out.push_str(line);
+                markdown_literal(&mut out, line);
                 out.push('\n');
             }
         }
     }
     out
+}
+
+/// Recognition and user-edited titles are not markup. Escape the start of every link/image
+/// and HTML tag, including reference-style images and wiki embeds. Entities remain readable
+/// when rendered, and control characters cannot insert a new Markdown block.
+fn markdown_literal(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            '\\' => out.push_str("&#92;"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
 }
 
 /// The coverage sentence of one source.
@@ -1440,6 +1458,27 @@ mod tests {
             .filter(|line| line.starts_with("# ") || line.starts_with("## "))
             .collect();
         assert_eq!(headings, ["# Release check"]);
+    }
+
+    #[test]
+    fn markdown_keeps_untrusted_titles_and_turns_from_loading_remote_images() {
+        let turns = [Turn {
+            source: Source::Microphone, start_frame: 0, end_frame: 16_000, sequence: 0,
+            text: "予定 ![badge](https://example.invalid/b)\r<img src='//example.invalid/x'>\n![[private]]".into(),
+        }];
+        let doc = markdown(
+            MarkdownLabels::english(),
+            "<img src=x> ![a][b]",
+            "2026-01-01",
+            1000,
+            &[],
+            &turns,
+        );
+        assert!(!doc.contains("!["));
+        assert!(!doc.contains("<img"));
+        assert!(!doc.contains('\r'));
+        assert!(doc.contains("予定 !&#91;badge&#93;"));
+        assert!(doc.contains("&lt;img"));
     }
 
     #[test]

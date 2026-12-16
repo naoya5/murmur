@@ -5,7 +5,12 @@ use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
-use super::{Meetings, RecordState, StoreError, Summary, summary};
+use super::{Meetings, RecordState, StoreError, Summary, summary, wall_now_ms};
+
+/// The same boundary used by the startup purge, checked again on access in long-lived apps.
+pub(super) fn cutoff(now: i64) -> i64 {
+    now.saturating_sub(i64::try_from(murmur_core::meetings::TRANSCRIPT_RETENTION_MS).unwrap_or(0))
+}
 
 pub struct SearchHit {
     pub record: Summary,
@@ -25,7 +30,7 @@ impl Meetings {
         if !self.lock().enabled {
             return Ok(Vec::new());
         }
-        let rows = self.store.search_meetings(query)?;
+        let rows = self.store.search_meetings(query, cutoff(wall_now_ms()))?;
         Ok(rows
             .into_iter()
             .map(|(row, first_frame)| SearchHit {
@@ -58,13 +63,23 @@ impl Meetings {
             .meeting(id)
             .map_err(|_| ExportError::Unavailable)?
             .ok_or(ExportError::Unavailable)?;
-        if row.state == RecordState::Interrupted || row.turns == 0 {
+        if row.started_at_ms < cutoff(wall_now_ms())
+            || row.state == RecordState::Interrupted
+            || row.turns == 0
+        {
             return Err(ExportError::Unavailable);
         }
         let body = self
             .markdown(id, japanese)
             .map_err(|_| ExportError::Unavailable)?;
-        if !self.lock().enabled {
+        if !self.lock().enabled
+            || row.started_at_ms < cutoff(wall_now_ms())
+            || self
+                .store
+                .meeting(id)
+                .map_err(|_| ExportError::Unavailable)?
+                .is_none()
+        {
             return Err(ExportError::Unavailable);
         }
 

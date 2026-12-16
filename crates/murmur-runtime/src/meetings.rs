@@ -406,7 +406,13 @@ impl Meetings {
             }
             _ => 0,
         };
-        let records = inner.records.iter().map(summary).collect();
+        let cutoff = library::cutoff(wall_now_ms());
+        let records = inner
+            .records
+            .iter()
+            .filter(|row| row.started_at_ms >= cutoff)
+            .map(summary)
+            .collect();
         Snapshot {
             supported: inner.supported,
             enabled: inner.enabled,
@@ -429,6 +435,9 @@ impl Meetings {
         let Some(row) = self.store.meeting(id)? else {
             return Ok(None);
         };
+        if row.started_at_ms < library::cutoff(wall_now_ms()) {
+            return Ok(None);
+        }
         let turns = self.store.meeting_turns(id)?;
         Ok(Some(Detail {
             summary: summary(&row),
@@ -442,6 +451,7 @@ impl Meetings {
             .store
             .meeting(id)
             .map_err(|error| error.to_string())?
+            .filter(|row| row.started_at_ms >= library::cutoff(wall_now_ms()))
             .ok_or_else(|| "no such meeting".to_owned())?;
         let rows = self
             .store
@@ -1560,7 +1570,7 @@ fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) {
         }
     }
     // Transcript retention for meetings only: dictation history is untouched.
-    let transcript_cutoff = now - i64::try_from(meetings::TRANSCRIPT_RETENTION_MS).unwrap_or(0);
+    let transcript_cutoff = library::cutoff(now);
     if let Ok(ids) = store.purge_meetings_before(transcript_cutoff) {
         for id in ids {
             let _ = scratch.delete(&id);
