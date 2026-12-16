@@ -21,7 +21,7 @@ use crate::mic_lease::MicArbiter;
 
 /// The bundle identifier. macOS also uses it as the folder name under Application Support and
 /// Logs, so the data of this app and of every other app stay apart.
-pub const BUNDLE_ID: &str = "io.github.naoya5.murmur";
+pub use murmur_core::BUNDLE_ID;
 
 /// Where Murmur keeps its data.
 #[derive(Debug, Clone)]

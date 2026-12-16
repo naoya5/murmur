@@ -26,6 +26,9 @@ pub mod text;
 
 use serde::{Deserialize, Serialize};
 
+/// The application support folder name shared by the shell and the read-only CLI.
+pub const BUNDLE_ID: &str = "io.github.naoya5.murmur";
+
 /// A spoken language that Murmur transcribes. Fixed for the length of one recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

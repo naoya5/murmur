@@ -1,0 +1,27 @@
+[package]
+name = "murmur-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Read-only local Meetings CLI and MCP stdio server"
+publish = false
+
+[[bin]]
+name = "murmur"
+path = "src/main.rs"
+
+[dependencies]
+murmur-core = { path = "../murmur-core" }
+rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
+serde.workspace = true
+serde_json.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

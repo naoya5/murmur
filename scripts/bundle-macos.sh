@@ -4,6 +4,7 @@
 #
 # What it produces: target/bundle/Murmur.app, with
 #   Contents/MacOS/murmur-app            the Rune shell
+#   Contents/MacOS/murmur                the read-only Meetings CLI and stdio server
 #   Contents/MacOS/murmur-llm            the LLM sidecar (refiner.rs looks for it beside the shell)
 #   Contents/Resources/default.metallib  the precompiled Metal libraries the sidecar requires
 #   Contents/Resources/ggml-tensor.metallib
@@ -20,7 +21,7 @@
 #   --dmg             also write target/bundle/Murmur_<version>_aarch64.dmg
 #   --updater-tarball also write target/bundle/Murmur_<version>_aarch64.app.tar.gz, the artifact the
 #                     in-app updater downloads (sign it with the release runbook, step 6)
-#   --skip-build      use the binary already in target/release (no cargo build)
+#   --skip-build      use the app and CLI executables already in target/release
 #   --help            print this text
 #
 # Environment:
@@ -90,6 +91,7 @@ out="$root/target/bundle"
 app="$out/$APP_NAME.app"
 staged="$root/target/sidecar"
 binary="$root/target/$PROFILE/$EXECUTABLE"
+cli="$root/target/$PROFILE/murmur"
 sidecar_source="$staged/$SIDECAR"
 icon_source="$root/crates/murmur-app/assets/icon.icns"
 entitlements="$root/crates/murmur-app/assets/Entitlements.plist"
@@ -97,13 +99,13 @@ entitlements="$root/crates/murmur-app/assets/Entitlements.plist"
 if [ "$SKIP_BUILD" -eq 0 ]; then
   printf 'Building %s (%s)\n' "$EXECUTABLE" "$PROFILE"
   if [ "$PROFILE" = "release" ]; then
-    cargo build --locked --release -p murmur-app
+    cargo build --locked --release -p murmur-app -p murmur-cli
   else
-    cargo build -p murmur-app
+    cargo build -p murmur-app -p murmur-cli
   fi
 fi
 
-for required in "$binary" "$sidecar_source" "$icon_source"; do
+for required in "$binary" "$cli" "$sidecar_source" "$icon_source"; do
   if [ ! -f "$required" ]; then
     printf 'Missing %s\n' "${required#"$root/"}" >&2
     printf 'Run scripts/build-sidecar.sh first for the sidecar and the Metal libraries.\n' >&2
@@ -127,6 +129,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
 install -m 755 "$binary" "$app/Contents/MacOS/$EXECUTABLE"
+install -m 755 "$cli" "$app/Contents/MacOS/murmur"
 install -m 755 "$sidecar_source" "$app/Contents/MacOS/$SIDECAR"
 for library in $METAL_LIBRARIES; do
   install -m 644 "$staged/$library" "$app/Contents/Resources/$library"
@@ -195,6 +198,7 @@ if [ -n "$SIGN_IDENTITY" ]; then
 else
   printf 'SIGN_IDENTITY is unset: signing ad hoc (the bundle runs on this Mac only)\n'
 fi
+sign "$app/Contents/MacOS/murmur"
 sign "$app/Contents/MacOS/$SIDECAR"
 sign "$app"
 codesign --verify --deep --strict "$app"

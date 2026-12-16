@@ -135,6 +135,10 @@ erase your recordings.
 The language models of cleanup and translation run in a separate helper process (llama.cpp),
 which stops after 5 minutes without use.
 
+With Meetings on, a separate **Allow CLI and MCP access** switch lets local tools read all
+saved meeting transcripts. A connected agent may send them off this Mac. See the
+[read-only CLI and MCP guide](docs/meetings-cli.md) before enabling it.
+
 ## Privacy
 
 Murmur makes exactly two kinds of network request:

@@ -792,6 +792,17 @@ fn meetings_group(main: &Main, t: Tokens) -> El {
         "settings-meetings-note",
         s.settings.meetings_note.to_owned(),
     ));
+    if on {
+        rows.push(switch_row(
+            t,
+            None,
+            "settings-meetings-agent-access",
+            s.settings.meetings_agent_access,
+            Some(s.settings.meetings_agent_access_hint),
+            main.settings().meetings_agent_access,
+            |settings, allow| settings.meetings_agent_access = allow,
+        ));
+    }
     ui::group_keyed(
         t,
         "group-meetings",

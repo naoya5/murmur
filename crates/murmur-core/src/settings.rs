@@ -139,6 +139,8 @@ pub struct Settings {
     pub refine_enabled: bool,
     /// Convert spoken enumerations into bullet lists. Snapshotted at recording start.
     pub refine_lists: bool,
+    /// The local read-only CLI and MCP tools. Requires Meetings and a separate opt-in.
+    pub meetings_agent_access: bool,
     /// Experimental: Meetings (the microphone and the Mac's playback, transcribed locally).
     /// Off by default; while off there is no tab, no folder, no permission prompt, no capture
     /// and no model work (`core/meetings.rs`).
@@ -188,6 +190,7 @@ impl Default for Settings {
             translate_hotkey: DEFAULT_TRANSLATE_HOTKEY.to_owned(),
             refine_enabled: false,
             refine_lists: true,
+            meetings_agent_access: false,
             meetings_enabled: false,
             meeting_app_suggestions: false,
         }
@@ -225,6 +228,7 @@ pub enum SettingKey {
     TranslateHotkey,
     RefineEnabled,
     RefineLists,
+    MeetingsAgentAccess,
     MeetingsEnabled,
     MeetingAppSuggestions,
 }
@@ -290,6 +294,7 @@ impl Settings {
             translate_hotkey,
             refine_enabled,
             refine_lists,
+            meetings_agent_access,
             meetings_enabled,
             meeting_app_suggestions,
         } = self;
@@ -371,6 +376,10 @@ impl Settings {
             SettingKey::RefineEnabled,
         );
         check(*refine_lists != new.refine_lists, SettingKey::RefineLists);
+        check(
+            *meetings_agent_access != new.meetings_agent_access,
+            SettingKey::MeetingsAgentAccess,
+        );
         check(
             *meetings_enabled != new.meetings_enabled,
             SettingKey::MeetingsEnabled,
@@ -1103,6 +1112,19 @@ mod tests {
         assert_eq!(
             Settings::migrate(&serde_json::to_string(&on).unwrap()).unwrap(),
             on
+        );
+    }
+
+    #[test]
+    fn agent_access_requires_an_independent_opt_in() {
+        let old = Settings::migrate(r#"{"meetings_enabled":true}"#).unwrap();
+        assert!(!old.meetings_agent_access);
+        let mut next = old.clone();
+        next.meetings_agent_access = true;
+        assert_eq!(old.diff(&next), vec![SettingKey::MeetingsAgentAccess]);
+        assert_eq!(
+            Settings::migrate(&serde_json::to_string(&next).unwrap()).unwrap(),
+            next
         );
     }
 
