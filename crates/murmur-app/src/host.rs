@@ -14,7 +14,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use murmur_core::settings::Settings;
 use murmur_runtime::app::App;
@@ -31,8 +31,6 @@ use crate::tray::{self, TrayModel};
 /// How long a main-thread task may take before the caller stops waiting (G5). The Tauri shell
 /// uses the same bound.
 pub const MAIN_THREAD_TIMEOUT: Duration = Duration::from_secs(5);
-/// The fastest the Meetings screen and the menu are rebuilt while a capture ticks its levels.
-const MEETINGS_PUSH: Duration = Duration::from_millis(120);
 
 /// The app shell, as `murmur-runtime` sees it.
 pub struct RuneHost {
@@ -52,8 +50,6 @@ pub struct RuneHost {
     tray: Mutex<Option<Arc<Tray>>>,
     /// The pill's UI language, which the tray labels follow. Read from the settings on every push.
     ui_ja: Mutex<bool>,
-    /// When the Meetings screen was last rebuilt: a level tick is coalesced into this.
-    meetings_push: Mutex<Instant>,
 }
 
 impl RuneHost {
@@ -68,7 +64,6 @@ impl RuneHost {
             overlay_phase: Mutex::new(OverlayPhase::Hidden),
             tray: Mutex::new(None),
             ui_ja: Mutex::new(ui_ja),
-            meetings_push: Mutex::new(Instant::now() - MEETINGS_PUSH),
         }
     }
 
@@ -260,14 +255,8 @@ impl RuntimeHost for RuneHost {
     }
 
     fn meetings_changed(&self) {
-        // A meeting moved: a level tick arrives ten times a second, so the window and the menu are
-        // rebuilt at most every `MEETINGS_PUSH`, and a skipped tick is caught by the next one.
-        if let Ok(mut last) = self.meetings_push.lock() {
-            if last.elapsed() < MEETINGS_PUSH {
-                return;
-            }
-            *last = Instant::now();
-        }
+        // The coordinator already bounds level ticks. Never throttle state changes: a
+        // refusal, cancelled open or completed run has no subsequent tick to correct the UI.
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
             main.update(|main: &mut Main, _tx| main.meetings_changed());

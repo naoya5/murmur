@@ -335,6 +335,7 @@ pub struct MeetingsText {
     pub consent_body: &'static str,
     pub consent_scope: &'static str,
     pub consent_consent: &'static str,
+    pub confirm_scope: &'static str,
     pub start: &'static str,
     pub cancel_open: &'static str,
     pub stop: &'static str,
@@ -1134,9 +1135,12 @@ pub static EN: Strings = Strings {
                        output. Anything else playing on this Mac is recorded too, and the call \
                        itself can leak into the microphone, so headphones are best. A short sound \
                        plays before each recording to check Mac audio.",
-        consent_scope: "Everything stays on this Mac. The transcript is kept for 7 days and the \
-                        audio for 24 hours, then deleted on its own. Delete a recording whenever \
-                        you like.",
+        consent_scope: "Audio is removed after transcription. At startup with Meetings on or when \
+                        enabled, Murmur removes interrupted audio older than 24 hours and transcripts \
+                        older than 7 days. Turning Meetings off pauses cleanup.",
+        confirm_scope: "Have you obtained everyone's consent? After a short sound check, Murmur \
+                        records the microphone and all audio playing on this Mac. Participants \
+                        will not be notified.",
         consent_consent: "Murmur does not tell anyone it is recording. Ask the people in the \
                           meeting first: their consent is your responsibility.",
         start: "Start recording",
@@ -1500,7 +1504,8 @@ pub static JA: Strings = Strings {
         badge: "実験中",
         consent_title: "始める前に",
         consent_body: "Murmur はマイクと、この Mac が再生している音の 2 つを同時に録音します。この Mac で鳴っている他の音も入り、通話の声がマイクに回り込むこともあります。ヘッドホンをおすすめします。録音のたびに、開始前に短い確認音が鳴ります。",
-        consent_scope: "録音はこの Mac の中だけに残ります。文字起こしは 7 日、音声は 24 時間で自動的に消えます。必要なら、それより前にコピーしてください。",
+        consent_scope: "音声は文字起こしの完了後に削除します。中断した音声は 24 時間、文字起こしは 7 日を過ぎると、会議をオンにしたときか、オンの状態でアプリを起動したときに削除します。オフの間は削除しません。",
+        confirm_scope: "参加者全員の同意を得ましたか？ 短い確認音の後、マイクとこの Mac で鳴るすべての音を録音します。参加者には通知されません。",
         consent_consent: "Murmur は録音していることを相手に知らせません。参加者に確認してください。同意を得るのはあなたの責任です。",
         start: "録音を開始",
         cancel_open: "キャンセル",

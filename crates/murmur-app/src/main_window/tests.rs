@@ -951,3 +951,33 @@ fn a_meeting_never_lands_in_the_dictation_history() {
         "no session was counted"
     );
 }
+
+#[test]
+fn meetings_require_confirmation_and_a_busy_microphone_never_opens_a_second_stream() {
+    use murmur_runtime::mic_lease::Holder;
+    let mut screen = meetings_screen("meetings-consent", true, false, (980.0, 900.0));
+    let _lease = screen
+        .services
+        .mic_lease()
+        .try_acquire(Holder::Dictation)
+        .unwrap();
+    screen.press("nav-meetings");
+    screen.press("meetings-start");
+    assert!(screen.has("confirm-start-meeting"));
+    screen.press("sheet-cancel");
+    assert!(screen.has("meetings-start"));
+    assert!(!screen.services.paths().meetings.exists());
+    for _ in 0..2 {
+        screen.press("meetings-start");
+        screen.press("sheet-confirm");
+        screen.update(Main::meetings_changed);
+        screen.settle();
+        assert!(screen.text().contains("The microphone is in use"));
+        assert!(screen.has("meetings-start"));
+        assert_eq!(
+            screen.services.mic_lease().current(),
+            Some(Holder::Dictation)
+        );
+        assert!(!screen.services.paths().meetings.exists());
+    }
+}

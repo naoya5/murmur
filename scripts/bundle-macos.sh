@@ -41,9 +41,8 @@ EXECUTABLE="murmur-app"
 SIDECAR="murmur-llm"
 METAL_LIBRARIES="default.metallib ggml-tensor.metallib"
 MINIMUM_MACOS="14.0"
-# The microphone sentence is the one Info.plist has carried since the Tauri build, kept word for
-# word so an update does not change what the permission prompt says. ScreenCaptureKit asks for the
-# Screen Recording permission without a usage key, so the second sentence is this shell's own.
+# The microphone prompt covers both dictation and explicitly started meetings.
+# ScreenCaptureKit asks separately for Screen Recording when annotations are enabled.
 MIC_USAGE="Murmur uses the microphone for dictation and for meetings you choose to record. Audio is processed on this Mac and never leaves your computer."
 SCREEN_USAGE="Murmur reads the screen only while you record an annotation, and keeps the pictures on this Mac. Nothing leaves your computer."
 # Meetings (experimental, macOS 15+) records this Mac's playback through a Core Audio process tap,

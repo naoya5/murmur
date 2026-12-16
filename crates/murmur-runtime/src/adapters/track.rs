@@ -22,8 +22,9 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -145,6 +146,7 @@ pub enum TrackError {
 }
 
 struct Shared {
+    level_bits: AtomicU32,
     paused: AtomicBool,
     stop: AtomicBool,
     failed: AtomicBool,
@@ -163,6 +165,7 @@ struct Shared {
 impl Shared {
     fn new() -> Shared {
         Shared {
+            level_bits: AtomicU32::new(0),
             paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             failed: AtomicBool::new(false),
@@ -252,7 +255,12 @@ impl Track {
         if rate == 0 || channels == 0 {
             return Err(TrackError::Format);
         }
-        let file = File::create(&path).map_err(|e| TrackError::Io(e.to_string()))?;
+        let file = File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| TrackError::Io(e.to_string()))?;
         let shared = Arc::new(Shared::new());
         let (prod, cons) = HeapRb::<f32>::new(rate as usize * channels * RING_SECONDS).split();
         let (done_tx, done) = mpsc::channel();
@@ -266,7 +274,13 @@ impl Track {
             thread::Builder::new()
                 .name(format!("murmur-meeting-{name}"))
                 .spawn(move || {
-                    let stats = convert(cons, &shared, file, rate, channels, on_event.as_ref());
+                    let report = |event| {
+                        if let TrackEvent::Level(level) = event {
+                            shared.level_bits.store(level.to_bits(), Ordering::Relaxed);
+                        }
+                        on_event(event);
+                    };
+                    let stats = convert(cons, &shared, file, rate, channels, &report);
                     let _ = done_tx.send(stats);
                 })
                 .map_err(|e| TrackError::Io(e.to_string()))?
@@ -290,6 +304,29 @@ impl Track {
 
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    /// Stop accepting input at the user's Stop action, before waiting for either device.
+    pub(crate) fn stop_input(&self) {
+        self.shared.paused.store(true, Ordering::Release);
+    }
+
+    /// Read by the coordinator, not on the real-time thread. A zero-level callback is healthy.
+    pub(crate) fn level(&self) -> f32 {
+        f32::from_bits(self.shared.level_bits.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn stalled(&self, elapsed: Duration) -> bool {
+        const TIMEOUT: Duration = Duration::from_secs(3);
+        let last = self.shared.last_host_ns.load(Ordering::Relaxed);
+        self.shared.failed.load(Ordering::Acquire)
+            || (elapsed >= TIMEOUT
+                && (last == 0
+                    || Duration::from_nanos(host_now_ns().saturating_sub(last)) >= TIMEOUT))
+    }
+
+    pub(crate) fn first_host_ns(&self) -> u64 {
+        self.shared.first_host_ns.load(Ordering::Relaxed)
     }
 
     pub fn rate(&self) -> u32 {
@@ -323,8 +360,17 @@ impl Track {
                 // The converter is stuck (a full disk, a slow flush). Fence it: it cannot write
                 // again, and the caller keeps what the file holds.
                 self.shared.fenced.store(true, Ordering::Release);
-                tracing::warn!(path = %self.path.display(), "meeting track did not stop in time");
+                tracing::warn!("meeting track did not stop in time");
+                let frames = self
+                    .path
+                    .symlink_metadata()
+                    .ok()
+                    .filter(|meta| meta.is_file())
+                    .map_or(0, |meta| meta.len() / 2);
                 TrackStats {
+                    frames,
+                    first_host_ns: self.first_host_ns(),
+                    last_host_ns: self.shared.last_host_ns.load(Ordering::Relaxed),
                     error: Some("the track did not stop in time".to_owned()),
                     ..TrackStats::empty()
                 }
@@ -471,6 +517,10 @@ fn convert(
             }
             last_flush = std::time::Instant::now();
         }
+        if error.is_some() {
+            shared.failed.store(true, Ordering::Release);
+            break;
+        }
         if stopping {
             break;
         }
@@ -533,6 +583,13 @@ fn finish(
     if shared.fenced.load(Ordering::Acquire) {
         error.get_or_insert_with(|| fenced_reason.to_owned());
     }
+    if error.is_some() {
+        shared.failed.store(true, Ordering::Release);
+    }
+    // A failed flush can leave fewer complete samples than the converter counted.
+    let frames = file
+        .metadata()
+        .map_or(frames, |meta| frames.min(meta.len() / 2));
     TrackStats {
         frames,
         dropped_frames,
@@ -778,5 +835,31 @@ mod tests {
         let first = host_now_ns();
         thread::sleep(Duration::from_millis(2));
         assert!(host_now_ns() > first);
+    }
+
+    #[test]
+    fn the_meter_distinguishes_a_quiet_stream_from_no_callbacks_and_pcm_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("health");
+        let path = root.join("meter.pcm");
+        let (mut producer, track) = Track::open(path.clone(), 16_000, 1, Box::new(|_| {})).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(track.stalled(Duration::from_secs(4)));
+        producer.push(&[0.0; 1600], host_now_ns());
+        assert!(!track.stalled(Duration::from_secs(4)));
+        assert_eq!(track.level(), 0.0);
+        producer.push(&[0.7; 1600], host_now_ns());
+        let until = std::time::Instant::now() + Duration::from_secs(1);
+        while track.level() == 0.0 && std::time::Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(track.level() > 0.0);
+        producer.set_failed();
+        assert!(track.stalled(Duration::from_secs(4)));
+        let _ = track.stop(Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

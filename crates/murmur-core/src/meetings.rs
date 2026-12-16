@@ -120,7 +120,7 @@ impl State {
 
     /// Whether a start may begin now.
     pub fn accepts_start(self) -> bool {
-        matches!(self, State::Idle)
+        matches!(self, State::Idle | State::Interrupted)
     }
 }
 
@@ -870,7 +870,7 @@ impl Machine {
             _ => {}
         }
         let effects = match (self.state, event) {
-            (State::Idle, Event::Start { id, now_ms }) => {
+            (State::Idle | State::Interrupted, Event::Start { id, now_ms }) => {
                 let generation = self.next_generation();
                 self.id = Some(id);
                 self.started_at_ms = now_ms;
@@ -905,6 +905,9 @@ impl Machine {
                 ]
             }
             (State::Recording, Event::SourceLost { source, at_ms }) => {
+                if self.source_state(source) == SourceState::Failed {
+                    return Ok(Vec::new());
+                }
                 self.set_source(source, SourceState::Failed);
                 push_warning(&mut self.warnings, Warning::SourceLost { source, at_ms });
                 vec![Effect::Publish]
@@ -967,7 +970,12 @@ impl Machine {
                     vec![Effect::Publish]
                 }
             }
-            (State::Interrupted, Event::Retry) => {
+            (State::Idle | State::Interrupted, Event::Retry) => {
+                // A recovered row can be retried before the first new capture. Each attempt
+                // owns a fresh fence, including retries of another language's older meeting.
+                self.next_generation();
+                self.audio_usable = true;
+                self.warnings.clear();
                 self.state = State::Processing;
                 self.error = None;
                 vec![Effect::StartProcessing, Effect::Publish]
@@ -1574,6 +1582,46 @@ mod tests {
         assert_eq!(
             default_title("2026-05-04 10:12"),
             "Meeting 2026-05-04 10:12"
+        );
+    }
+
+    #[test]
+    fn recovered_retry_owns_the_lane_without_blocking_future_recordings() {
+        let mut machine = Machine::new(State::Idle);
+        let initial = machine.generation();
+        machine.step(initial, Event::Retry).unwrap();
+        let attempt = machine.generation();
+        assert_ne!(attempt, initial);
+        assert_eq!(machine.state(), State::Processing);
+        assert!(machine.step(attempt, Event::Retry).is_err());
+        machine
+            .step(
+                attempt,
+                Event::ProcessFailed {
+                    error: ErrorCode::AsrFailed,
+                },
+            )
+            .unwrap();
+        assert_eq!(machine.state(), State::Interrupted);
+        assert!(machine.state().accepts_start());
+        let live = recording(&mut machine);
+        assert_ne!(attempt, live);
+        assert_eq!(
+            machine.step(attempt, Event::Processed),
+            Err(Rejection::Stale)
+        );
+        let source = Source::Microphone;
+        for at_ms in [1_000, 2_000, 3_000] {
+            machine
+                .step(live, Event::SourceLost { source, at_ms })
+                .unwrap();
+        }
+        assert_eq!(
+            machine.warnings(),
+            &[Warning::SourceLost {
+                source,
+                at_ms: 1_000
+            }]
         );
     }
 }

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use murmur_core::Language;
-use murmur_core::meetings::{SCHEMA_VERSION, Source};
+use murmur_core::meetings::{self, SCHEMA_VERSION, Source, Warning};
 use serde::{Deserialize, Serialize};
 
 /// Longest manifest this app writes or reads: a malformed or hostile file is refused, not parsed.
@@ -54,6 +54,8 @@ impl From<std::io::Error> for ScratchError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftState {
+    /// Permission and playback verification are pending. Never recover this folder as audio.
+    Preparing,
     /// A capture was running when this manifest was last written.
     Recording,
     /// Both tracks were sealed; processing has not committed yet.
@@ -111,6 +113,8 @@ pub struct Manifest {
     pub state: DraftState,
     /// A stable code, never an OS message.
     pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<Warning>,
     pub tracks: Vec<TrackInfo>,
 }
 
@@ -125,6 +129,7 @@ impl Manifest {
             model_id,
             state: DraftState::Recording,
             stop_reason: None,
+            warnings: Vec::new(),
             tracks: Source::ALL.iter().map(|s| TrackInfo::empty(*s)).collect(),
         }
     }
@@ -148,7 +153,22 @@ impl Manifest {
         }
     }
 
-    /// Frames both tracks cover from the common origin: the capture's length on the shared clock.
+    /// The disk files begin at each source's first callback; turns use the later clock.
+    pub fn align(&mut self) {
+        let origin = self
+            .tracks
+            .iter()
+            .map(|track| track.first_host_ns)
+            .max()
+            .unwrap_or(0);
+        for track in &mut self.tracks {
+            if track.first_host_ns > 0 {
+                track.trim_frames = meetings::frame_at((origin - track.first_host_ns) / 1_000_000)
+                    .min(track.frames);
+            }
+        }
+    }
+
     /// The shared timeline's length: the longer of the two tracks. A source that stopped early
     /// shows up as a gap and a warning for that track, never by shortening the other one.
     pub fn duration_frames(&self) -> u64 {
@@ -187,9 +207,9 @@ impl Scratch {
                 .recursive(true)
                 .mode(0o700)
                 .create(&self.root)?;
-            // `recursive(true)` applies the mode to every folder it makes; be explicit anyway.
-            let _ = fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700));
         }
+        check_dir(&self.root)?;
+        fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
 
@@ -210,9 +230,8 @@ impl Scratch {
             return Err(ScratchError::Invalid);
         }
         let dir = self.root.join(&manifest.id);
-        if !dir.is_dir() {
-            return Err(ScratchError::Missing);
-        }
+        check_dir(&self.root)?;
+        check_dir(&dir)?;
         let body =
             serde_json::to_vec(manifest).map_err(|error| ScratchError::Io(error.to_string()))?;
         if body.len() as u64 > MAX_MANIFEST_BYTES {
@@ -222,6 +241,7 @@ impl Scratch {
         {
             let mut file = fs::OpenOptions::new()
                 .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .create(true)
                 .truncate(true)
                 .mode(0o600)
@@ -239,29 +259,55 @@ impl Scratch {
             return Err(ScratchError::Invalid);
         }
         let dir = self.root.join(id);
-        let meta = fs::symlink_metadata(&dir).map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => ScratchError::Missing,
-            _ => ScratchError::Io(error.to_string()),
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(ScratchError::Invalid);
-        }
+        check_dir(&self.root)?;
+        check_dir(&dir)?;
         let path = dir.join("manifest.json");
-        let meta = fs::symlink_metadata(&path).map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => ScratchError::Manifest,
-            _ => ScratchError::Io(error.to_string()),
-        })?;
-        if meta.file_type().is_symlink() || meta.len() > MAX_MANIFEST_BYTES {
+        let file = open_regular(&path).map_err(|_| ScratchError::Manifest)?;
+        let mut body = Vec::new();
+        file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut body)?;
+        if body.len() as u64 > MAX_MANIFEST_BYTES {
             return Err(ScratchError::Manifest);
         }
-        let mut body = Vec::new();
-        fs::File::open(&path)?.read_to_end(&mut body)?;
         let manifest: Manifest =
             serde_json::from_slice(&body).map_err(|_| ScratchError::Manifest)?;
-        if manifest.schema_version > SCHEMA_VERSION || !valid_id(&manifest.id) {
+        if manifest.schema_version > SCHEMA_VERSION
+            || manifest.id != id
+            || manifest.tracks.len() != Source::ALL.len()
+            || Source::ALL
+                .iter()
+                .any(|source| !manifest.tracks.iter().any(|t| t.source == *source))
+            || manifest.tracks.iter().any(|track| {
+                track.trim_frames > track.frames
+                    || track.frames > MAX_READ_FRAMES + meetings::frame_at(30_000)
+            })
+        {
             return Err(ScratchError::Manifest);
         }
         Ok(manifest)
+    }
+
+    /// After a process exit there was no seal. Trust complete s16 frames, not the initial
+    /// manifest's zero counters. Never recover the verification phase or invent missing samples.
+    pub fn recover(&self, manifest: &mut Manifest) -> Result<(), ScratchError> {
+        if manifest.state != DraftState::Recording || !valid_id(&manifest.id) {
+            return Err(ScratchError::Invalid);
+        }
+        check_dir(&self.root)?;
+        check_dir(&self.root.join(&manifest.id))?;
+        for track in &mut manifest.tracks {
+            track.frames = match open_regular(&self.track_path(&manifest.id, track.source)) {
+                Ok(file) => (file.metadata()?.len() / 2).min(MAX_READ_FRAMES),
+                Err(ScratchError::Missing) => 0,
+                Err(error) => return Err(error),
+            };
+        }
+        manifest.align();
+        manifest.state = DraftState::Interrupted;
+        manifest.stop_reason = Some(meetings::ErrorCode::Shutdown.code().into());
+        manifest.ended_at_ms = manifest.started_at_ms.saturating_add(
+            i64::try_from(meetings::ms_at_frame(manifest.duration_frames())).unwrap_or(0),
+        );
+        self.write_manifest(manifest)
     }
 
     /// The path of one track's file. The caller creates it through the track adapter.
@@ -271,6 +317,9 @@ impl Scratch {
 
     /// Every draft whose manifest is readable, newest first.
     pub fn drafts(&self) -> Vec<Manifest> {
+        if check_dir(&self.root).is_err() {
+            return Vec::new();
+        }
         let Ok(entries) = fs::read_dir(&self.root) else {
             return Vec::new();
         };
@@ -300,6 +349,10 @@ impl Scratch {
         if !valid_id(id) {
             return Err(ScratchError::Invalid);
         }
+        match check_dir(&self.root) {
+            Err(ScratchError::Missing) => return Ok(()),
+            other => other?,
+        }
         let dir = self.root.join(id);
         match fs::symlink_metadata(&dir) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
@@ -316,6 +369,9 @@ impl Scratch {
     /// Removes drafts older than `retention_ms` that are not in `keep`, and every folder without
     /// a readable manifest. Returns the ids it removed.
     pub fn cleanup(&self, now_ms: i64, retention_ms: u64) -> Vec<String> {
+        if check_dir(&self.root).is_err() {
+            return Vec::new();
+        }
         let Ok(entries) = fs::read_dir(&self.root) else {
             return Vec::new();
         };
@@ -365,10 +421,9 @@ impl Scratch {
             return Err(ScratchError::Invalid);
         }
         let path = self.track_path(id, source);
-        let mut file = fs::File::open(&path).map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => ScratchError::Missing,
-            _ => ScratchError::Io(error.to_string()),
-        })?;
+        check_dir(&self.root)?;
+        check_dir(&self.root.join(id))?;
+        let mut file = open_regular(&path)?;
         let bytes = file.metadata()?.len();
         let frames = bytes / 2;
         let from = from.min(frames);
@@ -394,9 +449,40 @@ fn valid_id(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok() && id.len() == 36
 }
 
-/// Bytes of a file, or 0 when it is not there.
+fn map_missing(error: std::io::Error) -> ScratchError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        ScratchError::Missing
+    } else {
+        error.into()
+    }
+}
+
+fn check_dir(path: &Path) -> Result<(), ScratchError> {
+    if !fs::symlink_metadata(path).map_err(map_missing)?.is_dir() {
+        return Err(ScratchError::Invalid);
+    }
+    Ok(())
+}
+
+fn open_regular(path: &Path) -> Result<fs::File, ScratchError> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(map_missing)?;
+    if !file.metadata()?.is_file() {
+        return Err(ScratchError::Invalid);
+    }
+    Ok(file)
+}
+
+/// Complete s16 frames of a regular file, or 0 when unavailable.
 fn file_frames(path: &Path) -> u64 {
-    fs::metadata(path).map(|meta| meta.len() / 2).unwrap_or(0)
+    open_regular(path)
+        .ok()
+        .and_then(|f| f.metadata().ok())
+        .map(|meta| meta.len() / 2)
+        .unwrap_or(0)
 }
 
 /// Bytes under `path`, following no symlink out of the tree, with a depth bound.
@@ -608,6 +694,36 @@ mod tests {
             scratch.read(&manifest.id),
             Err(ScratchError::Manifest)
         ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_rejects_substituted_audio_and_foreign_manifest_ids() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("foreign");
+        let scratch = Scratch::new(root.join("meetings"));
+        let mut a = draft(&scratch);
+        let b = draft(&scratch);
+        let foreign = root.join("foreign.pcm");
+        fs::write(&foreign, [1_u8, 2]).unwrap();
+        symlink(&foreign, scratch.track_path(&a.id, Source::Microphone)).unwrap();
+        assert!(!scratch.audio_present(&a.id));
+        assert!(
+            scratch
+                .read_frames(&a.id, Source::Microphone, 0, 1)
+                .is_err()
+        );
+        assert!(scratch.recover(&mut a).is_err());
+        fs::copy(
+            scratch.root().join(&b.id).join("manifest.json"),
+            scratch.root().join(&a.id).join("manifest.json"),
+        )
+        .unwrap();
+        assert!(scratch.read(&a.id).is_err());
+        let outside = root.join("outside");
+        symlink(scratch.root(), &outside).unwrap();
+        assert!(Scratch::new(outside).delete(&b.id).is_err());
+        assert!(scratch.read(&b.id).is_ok());
         let _ = fs::remove_dir_all(&root);
     }
 }

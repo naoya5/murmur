@@ -131,13 +131,7 @@ fn enabling_starts_idle_and_disabling_clears_the_screen() {
     let snapshot = meetings.snapshot();
     assert!(snapshot.enabled);
     assert_eq!(snapshot.state, State::Idle);
-    assert_eq!(
-        meetings.take_notice(),
-        Some(Notice::SystemAudioUnavailable)
-            .map(|_| Notice::Saved)
-            .filter(|_| false)
-            .or(None)
-    );
+    assert!(snapshot.notice.is_none());
     meetings.set_enabled(false);
     let snapshot = meetings.snapshot();
     assert_eq!(snapshot.state, State::Off);
@@ -557,34 +551,25 @@ fn a_synthetic_two_source_meeting_becomes_a_labeled_transcript() {
         Language::En,
         catalog::DEFAULT_EN_MODEL.to_owned(),
     );
-    let track = |source: Source, frames: u64| TrackInfo {
-        source,
-        frames,
-        trim_frames: 0,
-        first_host_ns: 1_000,
-        last_host_ns: 1_000 + frames * 62_500,
-        drift_ms: 0,
-        gaps: Vec::new(),
-    };
-    let mic_frames = u64::try_from(mic.len()).expect("frames fit");
-    let mac_frames = u64::try_from(mac.len()).expect("frames fit");
-    manifest.tracks = vec![
-        track(Source::Microphone, mic_frames),
-        TrackInfo {
-            trim_frames: u64::try_from(trim_frames).expect("frames fit"),
-            ..track(Source::MacAudio, mac_frames)
-        },
-    ];
-    manifest.ended_at_ms = manifest.started_at_ms + 60_000;
-    manifest.state = DraftState::Sealed;
+    // Simulate a process exit after the clock checkpoint and before the frame counters
+    // were sealed. The recovered draft, not handcrafted metadata, must reach the engine.
+    manifest.tracks[0].first_host_ns = 5_000_001_000;
+    manifest.tracks[1].first_host_ns = 1_000;
     scratch
         .create(&manifest)
         .expect("the draft folder is created");
     write_track(&scratch, &id, Source::Microphone, &mic);
     write_track(&scratch, &id, Source::MacAudio, &mac);
-    scratch
-        .write_manifest(&manifest)
-        .expect("the sealed manifest is written");
+    let store = Store::open_in_memory().expect("the store opens");
+    scan_drafts(&store, &scratch, wall_now_ms());
+    let manifest = scratch
+        .read(&id)
+        .expect("the interrupted draft is recovered");
+    assert_eq!(manifest.state, DraftState::Interrupted);
+    assert_eq!(
+        manifest.track(Source::MacAudio).trim_frames,
+        trim_frames as u64
+    );
     let pipeline = Pipeline {
         language: Language::En,
         model: spec(catalog::DEFAULT_EN_MODEL),
@@ -622,14 +607,13 @@ fn a_synthetic_two_source_meeting_becomes_a_labeled_transcript() {
     );
     for row in &rows {
         eprintln!(
-            "  {} {}..{} {:?}",
+            "  {} {}..{}",
             match row.source {
                 Source::Microphone => "mic",
                 Source::MacAudio => "mac",
             },
             meetings::ms_at_frame(row.start_frame),
-            meetings::ms_at_frame(row.end_frame),
-            row.text
+            meetings::ms_at_frame(row.end_frame)
         );
     }
     assert!(
@@ -702,4 +686,119 @@ fn a_turn_covers_the_span_the_engine_read() {
     assert_eq!(turn_interval(1_000, &(4_000..4_100), 800), (1_800, 1_800));
     // A silent lead-in is not credited as speech.
     assert_eq!(turn_interval(0, &(6_000..9_000), 12_000), (6_000, 9_000));
+}
+
+#[test]
+fn a_process_exit_recovers_flushed_frames_once_but_not_an_unconfirmed_capture() {
+    let root = temp_root("forced-quit");
+    let (_meetings, store) = coordinator(&root, true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let mut active = Manifest::new(
+        uuid::Uuid::new_v4().to_string(),
+        1_000,
+        Language::En,
+        "fixture".into(),
+    );
+    active.tracks[0].first_host_ns = 100_000_000;
+    active.tracks[1].first_host_ns = 200_000_000;
+    let loss = Warning::SourceLost {
+        source: Source::MacAudio,
+        at_ms: 500,
+    };
+    active.warnings.push(loss);
+    scratch.create(&active).unwrap();
+    write_track(&scratch, &active.id, Source::Microphone, &vec![1; 17_600]);
+    // A final partial s16 frame must be ignored.
+    std::fs::write(
+        scratch.track_path(&active.id, Source::MacAudio),
+        vec![0_u8; 16_001],
+    )
+    .unwrap();
+
+    let mut pending = Manifest::new(
+        uuid::Uuid::new_v4().to_string(),
+        1_000,
+        Language::En,
+        "fixture".into(),
+    );
+    pending.state = DraftState::Preparing;
+    scratch.create(&pending).unwrap();
+    write_track(&scratch, &pending.id, Source::Microphone, &[1, 2]);
+    let empty = Manifest::new(
+        uuid::Uuid::new_v4().to_string(),
+        1_000,
+        Language::En,
+        "fixture".into(),
+    );
+    scratch.create(&empty).unwrap();
+    for _ in 0..2 {
+        scan_drafts(&store, &scratch, 3_000);
+    }
+    let row = store.meeting(&active.id).unwrap().unwrap();
+    assert_eq!(row.state, RecordState::Interrupted);
+    assert_eq!(row.duration_ms, 1_000);
+    assert_eq!(row.ended_at_ms, 2_000);
+    assert_eq!(row.warnings, vec![loss]);
+    let recovered = scratch.read(&active.id).unwrap();
+    assert_eq!(recovered.state, DraftState::Interrupted);
+    assert_eq!(recovered.track(Source::Microphone).trim_frames, 1_600);
+    assert_eq!(recovered.track(Source::MacAudio).frames, 8_000);
+    assert!(
+        RetryCheck::evaluate(
+            row.state,
+            row.ended_at_ms,
+            3_000,
+            scratch.audio_present(&row.id),
+            true
+        )
+        .retryable
+    );
+    assert_eq!(store.list_meetings(50).unwrap().len(), 1);
+    assert!(!scratch.root().join(&pending.id).exists());
+    assert!(!scratch.root().join(&empty.id).exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn toggling_the_experiment_fences_delayed_permission_and_notice_delivery() {
+    let root = temp_root("old-grant");
+    let (meetings, _store) = coordinator(&root, true);
+    let start = || {
+        meetings.set_enabled(true);
+        let mut inner = meetings.lock();
+        let generation = inner.machine.generation();
+        inner
+            .machine
+            .step(
+                generation,
+                meetings::Event::Start {
+                    id: MeetingId(1),
+                    now_ms: 100,
+                },
+            )
+            .unwrap();
+        inner.machine.generation()
+    };
+    let first = start();
+    meetings.set_enabled(false);
+    let second = start();
+    assert_ne!(first, second);
+    assert!(!meetings.is_starting(first));
+    assert!(meetings.is_starting(second));
+    meetings.fail_start(
+        &uuid::Uuid::new_v4().to_string(),
+        first,
+        ErrorCode::MicrophoneDenied,
+    );
+    assert!(meetings.is_starting(second));
+    meetings.fail_start(
+        &uuid::Uuid::new_v4().to_string(),
+        second,
+        ErrorCode::SystemAudioUnavailable,
+    );
+    assert!(!meetings.take_notice_if(Notice::MicrophoneDenied));
+    assert!(meetings.take_notice_if(Notice::SystemAudioUnavailable));
+    assert!(!meetings.take_notice_if(Notice::SystemAudioUnavailable));
+    assert_eq!(meetings.snapshot().state, State::Idle);
+    let _ = std::fs::remove_dir_all(&root);
 }

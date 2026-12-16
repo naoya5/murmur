@@ -1075,6 +1075,26 @@ pub struct MeetingMic {
 }
 
 impl MeetingMic {
+    pub(crate) fn first_host_ns(&self) -> u64 {
+        self.track.as_ref().map_or(0, |track| track.first_host_ns())
+    }
+
+    pub(crate) fn level(&self) -> f32 {
+        self.track.as_ref().map_or(0.0, |track| track.level())
+    }
+
+    pub(crate) fn stop_input(&self) {
+        if let Some(track) = &self.track {
+            track.stop_input();
+        }
+    }
+
+    pub(crate) fn stalled(&self, elapsed: Duration) -> bool {
+        self.track
+            .as_ref()
+            .is_none_or(|track| track.stalled(elapsed))
+    }
+
     /// The source rate before downsampling (diagnostics; a meeting stores 16 kHz mono).
     pub fn source_rate(&self) -> u32 {
         self.rate

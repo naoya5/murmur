@@ -87,7 +87,7 @@ fn header(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
     if snapshot.enabled && snapshot.supported {
         trailing = match state {
             State::Off => trailing,
-            State::Idle => trailing.child(ui::button(
+            State::Idle | State::Interrupted => trailing.child(ui::button(
                 t,
                 "meetings-start",
                 s.meetings.start,
@@ -127,7 +127,6 @@ fn header(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
                 false,
                 |main: &mut Main| main.meetings_cancel(),
             )),
-            State::Interrupted => trailing,
         };
     }
     ui::view_header(
@@ -420,7 +419,9 @@ fn record_row(main: &Main, t: Tokens, snapshot: &Snapshot, record: &Summary, ind
     if record.warnings.iter().any(|warning| {
         matches!(
             warning,
-            core_meetings::Warning::SourceMissing { .. } | core_meetings::Warning::Gap { .. }
+            core_meetings::Warning::SourceMissing { .. }
+                | core_meetings::Warning::Gap { .. }
+                | core_meetings::Warning::SourceLost { .. }
         )
     }) {
         line = line.child(ui::dot(t, crate::theme::DotTone::Warn));
@@ -556,7 +557,7 @@ fn detail_pane(
             "meetings-retry",
             s.meetings.retry,
             true,
-            !retryable,
+            !retryable || !snapshot.state.accepts_start(),
             move |main: &mut Main| main.meetings_retry(target.clone()),
         ));
         if let Some(reason) = view
@@ -580,7 +581,7 @@ fn detail_pane(
         "meetings-delete",
         s.meetings.delete,
         false,
-        false,
+        snapshot.state == State::Processing,
         move |main: &mut Main| {
             let overlay = Confirm {
                 key: "confirm-delete-meeting",

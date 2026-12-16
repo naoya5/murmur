@@ -80,6 +80,7 @@ Murmur asks only for the permissions it uses, right before it uses them:
 | Microphone | To record your voice | Setup |
 | Accessibility | To paste with `Cmd + V` into the app in front. Without it, Murmur copies the text and you paste it yourself. | Setup |
 | Screen Recording | Only for screen annotations, an experimental feature | When you turn that feature on |
+| System Audio Recording | Capture all Mac playback for Meetings (macOS 15+) | When you confirm a recording |
 
 ## Use
 
@@ -119,6 +120,18 @@ process, no model. Turn them on in **Settings > Recording > Experimental**.
 | Translation (Japanese to English) | A second hotkey (default `Option + Shift + E`) records Japanese and pastes English. If a translation fails, nothing is pasted and the Japanese is copied. |
 | Screen annotations | A hotkey (default `Option + Shift + S`) records your voice and your screen. Hold `Shift` and drag to draw. At the stop, Murmur pastes the screens you drew on and your words, with marks that point to each drawing. Pictures are kept on your Mac for 7 days by default. |
 
+**Meetings (macOS 15 or later):** Enable Meetings above. Get everyone's consent first:
+Murmur does not notify participants. Choose **Meetings > Start recording** and confirm. A brief
+sound checks playback capture before the microphone opens. Use headphones: all Mac playback,
+including notifications, is recorded separately from the microphone. If the check fails, allow
+system audio recording under **System Settings > Privacy & Security**, then try again.
+
+Choose **Stop and transcribe** within an hour. Successful transcription removes the audio.
+After an interruption, re-open Meetings and retry from the audio that made it to disk. Cleanup
+runs when you enable Meetings or launch with it on: unfinished audio older than 24 hours and
+transcripts older than 7 days are removed. Turning Meetings off pauses cleanup; it does not
+erase your recordings.
+
 The language models of cleanup and translation run in a separate helper process (llama.cpp),
 which stops after 5 minutes without use.
 
@@ -140,6 +153,7 @@ Everything Murmur keeps stays on your Mac:
 | History, statistics and settings | `~/Library/Application Support/io.github.naoya5.murmur/` |
 | Downloaded models | `models/` in the same folder |
 | Audio of an unfinished recording, kept for recovery | `spool/` in the same folder |
+| Unfinished meeting audio | `meetings/` in the same folder, private to your user account |
 | Screen annotations | `annotations/` in the same folder, private to your user account |
 | Logs (no transcript text, 7 days) | `~/Library/Logs/io.github.naoya5.murmur/` |
 

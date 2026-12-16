@@ -195,4 +195,21 @@ mod tests {
         assert!(!detector.push(&samples[half..]));
         assert!(!detector.push(&samples[..half]));
     }
+
+    #[test]
+    fn a_44100_hz_stereo_route_uses_its_delivered_rate() {
+        let stereo: Vec<_> = TONES
+            .into_iter()
+            .flat_map(|hz| {
+                (0..6_174).flat_map(move |i| {
+                    let sample =
+                        (std::f64::consts::TAU * hz * f64::from(i) / 44_100.0).sin() as f32;
+                    [sample, sample]
+                })
+            })
+            .collect();
+        let mut detector = Detector::new(44_100, 2);
+        assert!(stereo.chunks(256).any(|chunk| detector.push(chunk)));
+        assert!(!Detector::new(48_000, 2).push(&stereo));
+    }
 }

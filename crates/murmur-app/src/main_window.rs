@@ -110,6 +110,8 @@ pub enum ConfirmAction {
     ResetStats,
     /// Finish the first-run guide, or show it again.
     SetOnboarding(bool),
+    /// The user confirmed the two-source scope and participants' consent.
+    StartMeeting,
     /// Delete one recording and the audio kept for it.
     DeleteMeeting(String),
     /// Turn the Meetings experiment off after the sheet named the outcome.
@@ -486,11 +488,6 @@ impl Main {
 
     /// Takes a Meetings view the runtime just produced.
     pub fn apply_meetings(&mut self, view: Option<views::MeetingView>) {
-        let previous = self
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.meetings.as_ref())
-            .and_then(|view| view.snapshot.notice);
         let notice = view.as_ref().and_then(|view| view.snapshot.notice);
         match &mut self.snapshot {
             Some(snapshot) => snapshot.meetings = view,
@@ -499,11 +496,10 @@ impl Main {
         }
         // A new notice becomes a toast once; the runtime drops it so the next push is silent.
         if let Some(notice) = notice
-            && Some(notice) != previous
+            && self
+                .meetings()
+                .is_some_and(|meetings| meetings.take_notice_if(notice))
         {
-            if let Some(meetings) = self.meetings() {
-                meetings.take_notice();
-            }
             let sentence = self.strings.meeting_notice(notice);
             self.toast(sentence);
         }
@@ -523,11 +519,18 @@ impl Main {
         }
     }
 
-    /// Starts a meeting. The runtime decides whether that is legal now; the screen never guesses.
+    /// Opening the screen or dismissing this sheet never opens a device.
     pub fn meetings_start(&mut self) {
-        if let Some(meetings) = self.meetings() {
-            meetings.start();
-        }
+        let strings = self.t();
+        let overlay = Confirm {
+            key: "confirm-start-meeting",
+            title: strings.meetings.consent_title.to_owned(),
+            body: strings.meetings.confirm_scope.to_owned(),
+            confirm_label: strings.meetings.start.to_owned(),
+            cancel_label: strings.common.cancel.to_owned(),
+            destructive: false,
+        };
+        self.ask(overlay, ConfirmAction::StartMeeting);
     }
 
     /// Stops the live capture (or cancels a start that is still opening).
@@ -1082,6 +1085,11 @@ fn confirm_action(main: &mut Main, action: ConfirmAction) {
         ConfirmAction::SetOnboarding(done) => main.save(move |settings| {
             settings.onboarding_completed = done;
         }),
+        ConfirmAction::StartMeeting => {
+            if let Some(meetings) = main.meetings() {
+                meetings.start();
+            }
+        }
         ConfirmAction::DeleteMeeting(id) => main.meetings_delete(id),
         ConfirmAction::DisableMeetings => main.save(|settings| settings.meetings_enabled = false),
     }

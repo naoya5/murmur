@@ -55,7 +55,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 /// Longest one recognition window may take on the inference thread.
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the live session republishes the clock and levels.
-const TICK: Duration = Duration::from_millis(100);
+const TICK: Duration = Duration::from_millis(125);
 /// How often the live session checks that both sources are still alive.
 const HEALTH_EVERY: Duration = Duration::from_secs(1);
 /// How many records the list keeps in memory (newest first).
@@ -87,9 +87,10 @@ impl Notice {
     /// The coarse notice a typed code stands for. The shell turns it into a sentence.
     pub fn from_code(code: ErrorCode) -> Notice {
         match code {
-            ErrorCode::Unsupported
-            | ErrorCode::SystemAudioUnavailable
-            | ErrorCode::SystemAudioDenied => Notice::SystemAudioUnavailable,
+            ErrorCode::Unsupported | ErrorCode::SystemAudioUnavailable => {
+                Notice::SystemAudioUnavailable
+            }
+            ErrorCode::SystemAudioDenied => Notice::SystemAudioDenied,
             ErrorCode::Busy => Notice::Busy,
             ErrorCode::MicrophoneUnavailable => Notice::MicrophoneUnavailable,
             ErrorCode::MicrophoneDenied => Notice::MicrophoneDenied,
@@ -168,6 +169,7 @@ struct Session {
 struct Inner {
     enabled: bool,
     supported: bool,
+    scanning: bool,
     machine: Machine,
     pipeline: Option<Pipeline>,
     started_at_epoch_ms: i64,
@@ -209,6 +211,7 @@ impl Meetings {
             inner: Mutex::new(Inner {
                 enabled: false,
                 supported,
+                scanning: false,
                 machine: Machine::new(State::Off),
                 pipeline: None,
                 started_at_epoch_ms: 0,
@@ -260,26 +263,24 @@ impl Meetings {
     /// drafts and applies retention. Off: a live capture stops and keeps its usable audio as an
     /// interrupted draft, a processing run is cancelled, then nothing of the feature runs.
     pub fn set_enabled(&self, enabled: bool) {
-        let (was_enabled, supported) = {
+        let supported = {
             let mut inner = self.lock();
-            let was_enabled = inner.enabled;
-            if was_enabled == enabled {
+            if inner.enabled == enabled {
                 return;
             }
             inner.enabled = enabled;
-            (was_enabled, inner.supported)
+            inner.supported
         };
-        let _ = was_enabled;
         if enabled {
             self.stop_everything();
             let mut inner = self.lock();
-            inner.machine = if supported {
-                Machine::new(State::Idle)
+            // Keep the generation counter across toggles. A delayed grant or worker from
+            // before disable must never satisfy the fence of a later capture.
+            if supported {
+                inner.machine.set_enabled(true);
             } else {
-                let mut machine = Machine::new(State::Off);
-                machine.set_unsupported();
-                machine
-            };
+                inner.machine.set_unsupported();
+            }
             inner.notice = if supported {
                 None
             } else {
@@ -296,7 +297,11 @@ impl Meetings {
         }
         self.stop_everything();
         let mut inner = self.lock();
-        inner.machine = Machine::new(State::Off);
+        let generation = inner.machine.generation();
+        let _ = inner.machine.step(generation, meetings::Event::Disable);
+        inner.pipeline = None;
+        inner.processing = None;
+        inner.notice = None;
         inner.records.clear();
         inner.selected = None;
         inner.interrupted = 0;
@@ -306,7 +311,6 @@ impl Meetings {
         self.notify();
     }
 
-    /// Stops a live capture (keeping usable audio as a draft) and cancels processing.
     /// Stops a live capture and cancels processing, waiting (bounded) for the seal.
     /// Called from a blocking context: a disable or a quit must keep the audio it captured.
     fn stop_everything(&self) {
@@ -330,17 +334,25 @@ impl Meetings {
     /// The enabled startup scan: retention, interrupted drafts, orphan folders. Never processes a
     /// draft by itself.
     pub fn scan(&self) {
-        if !self.lock().enabled {
-            return;
-        }
-        let store = Arc::clone(&self.store);
-        let scratch = self.scratch.clone();
         let Some(arc) = self.arc() else {
             return;
         };
+        {
+            let mut inner = self.lock();
+            if !inner.enabled || inner.scanning || !inner.machine.state().accepts_start() {
+                return;
+            }
+            // Recovery must never mistake a just-created capture for a process exit.
+            inner.scanning = true;
+        }
+        let store = Arc::clone(&self.store);
+        let scratch = self.scratch.clone();
         let _job = task::spawn_blocking(move || {
             scan_drafts(&store, &scratch, wall_now_ms());
-            arc.reload_records();
+            if arc.lock().enabled {
+                arc.reload_records();
+            }
+            arc.lock().scanning = false;
             arc.notify();
         });
     }
@@ -373,8 +385,13 @@ impl Meetings {
         self.lock().selected = id;
     }
 
-    pub fn take_notice(&self) -> Option<Notice> {
-        self.lock().notice.take()
+    /// Only consume the notice the screen actually saw. A stale refresh must not erase
+    /// a newer error, and two identical refused starts must each explain themselves.
+    pub fn take_notice_if(&self, shown: Notice) -> bool {
+        self.lock()
+            .notice
+            .take_if(|notice| *notice == shown)
+            .is_some()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -486,7 +503,7 @@ impl Meetings {
             return;
         };
         let settings = app.settings();
-        if !app.settings().meetings_enabled {
+        if !settings.meetings_enabled {
             return;
         }
         let mut inner = self.lock();
@@ -496,12 +513,19 @@ impl Meetings {
             self.notify();
             return;
         }
-        if !inner.machine.state().accepts_start() {
+        if !inner.enabled || inner.scanning || !inner.machine.state().accepts_start() {
             inner.notice = Some(Notice::Busy);
             drop(inner);
             self.notify();
             return;
         }
+        // The microphone is shared with dictation, translation and annotations.
+        let Some(lease) = app.mic_lease().try_acquire(Holder::Meeting) else {
+            inner.notice = Some(Notice::Busy);
+            drop(inner);
+            self.notify();
+            return;
+        };
         let Some((model, vad)) = app.model_specs(settings.language) else {
             inner.notice = Some(Notice::ModelMissing);
             drop(inner);
@@ -521,13 +545,6 @@ impl Meetings {
             self.notify();
             return;
         }
-        // The microphone is shared with dictation, translation and annotations.
-        let Some(lease) = app.mic_lease().try_acquire(Holder::Meeting) else {
-            inner.notice = Some(Notice::Busy);
-            drop(inner);
-            self.notify();
-            return;
-        };
         let id = uuid::Uuid::new_v4().to_string();
         let started_at_ms = wall_now_ms();
         let mut manifest = Manifest::new(
@@ -536,7 +553,7 @@ impl Meetings {
             settings.language,
             model.entry.id.to_owned(),
         );
-        manifest.state = DraftState::Recording;
+        manifest.state = DraftState::Preparing;
         if let Err(error) = self.scratch.create(&manifest) {
             tracing::warn!(%error, "the meeting folder could not be created");
             inner.notice = Some(Notice::Storage);
@@ -586,9 +603,20 @@ impl Meetings {
         let scratch = self.scratch.clone();
         // Verify playback on the actual tap without saving samples. Only then can the mic open.
         task::spawn(async move {
-            let permission = tokio::time::timeout(PERMISSION_TIMEOUT, macos::request_microphone())
-                .await
-                .unwrap_or(macos::Permission::Denied);
+            // A cancelled prompt may still be open in macOS. Drop the pending lease rather
+            // than leaving dictation blocked until the user dismisses that prompt.
+            let permission = tokio::select! {
+                result = tokio::time::timeout(PERMISSION_TIMEOUT, macos::request_microphone()) =>
+                    result.unwrap_or(macos::Permission::Denied),
+                () = async {
+                    while arc.is_starting(generation) {
+                        tokio::time::sleep(TICK).await;
+                    }
+                } => {
+                    arc.fail_start(&id, generation, ErrorCode::Shutdown);
+                    return;
+                }
+            };
             if permission != macos::Permission::Granted || !arc.is_starting(generation) {
                 arc.fail_start(&id, generation, ErrorCode::MicrophoneDenied);
                 return;
@@ -612,6 +640,11 @@ impl Meetings {
             if !arc.is_starting(generation) {
                 drop(mac);
                 arc.fail_start(&id, generation, ErrorCode::Shutdown);
+                return;
+            }
+            if macos::microphone_permission() != macos::Permission::Granted {
+                drop(mac);
+                arc.fail_start(&id, generation, ErrorCode::MicrophoneDenied);
                 return;
             }
             let mic_path = scratch.track_path(&id, Source::Microphone);
@@ -675,7 +708,7 @@ impl Meetings {
         id: String,
         mic: MeetingMic,
         mac: SystemAudio,
-        manifest: Manifest,
+        mut manifest: Manifest,
         generation: Generation,
         lease: MicLease,
     ) {
@@ -691,6 +724,22 @@ impl Meetings {
             drop(lease);
             return;
         }
+        manifest.state = DraftState::Recording;
+        manifest.started_at_ms = wall_now_ms();
+        manifest.ended_at_ms = manifest.started_at_ms;
+        let ticking = Arc::new(AtomicBool::new(false));
+        let ticker = self.spawn_ticker(id.clone(), Arc::clone(&ticking));
+        if ticker.is_none() || self.scratch.write_manifest(&manifest).is_err() {
+            // Without the ticker there is no time cap or loss monitoring. Fail closed.
+            ticking.store(true, Ordering::Release);
+            drop(inner);
+            let _ = mic.stop(SEAL_TIMEOUT);
+            let _ = mac.stop();
+            drop(lease);
+            self.fail_start(&id, generation, ErrorCode::Storage);
+            return;
+        }
+        inner.started_at_epoch_ms = manifest.started_at_ms;
         mac.arm();
         for source in Source::ALL {
             let _ = inner
@@ -698,8 +747,6 @@ impl Meetings {
                 .step(generation, meetings::Event::SourceReady { source });
         }
         debug_assert_eq!(inner.machine.state(), State::Recording);
-        let ticking = Arc::new(AtomicBool::new(false));
-        let ticker = self.spawn_ticker(id.clone(), Arc::clone(&ticking));
         tracing::info!(
             meeting = %id,
             mic_hz = mic.source_rate(),
@@ -722,7 +769,7 @@ impl Meetings {
         self.notify();
     }
 
-    /// The tick thread: republishes the clock and levels at 10 Hz, watches both sources once a
+    /// The tick thread: republishes the clock and levels at 8 Hz, watches both sources once a
     /// second, and stops the capture at the cap.
     fn spawn_ticker(&self, id: String, ticking: Arc<AtomicBool>) -> Option<JoinHandle<()>> {
         let arc = self.arc()?;
@@ -738,33 +785,30 @@ impl Meetings {
                     }
                     if last_health.elapsed() >= HEALTH_EVERY {
                         last_health = Instant::now();
-                        let lost = {
-                            let guard = arc.lock();
-                            let Some(session) = guard.session.as_ref() else {
-                                break;
-                            };
-                            (
-                                session.mic.as_ref().is_some_and(MeetingMic::lost),
-                                session.mac.as_ref().is_some_and(|mac| !mac.alive()),
-                            )
-                        };
-                        if lost.0 {
-                            arc.source_lost(Source::Microphone);
-                        }
-                        if lost.1 {
-                            arc.source_lost(Source::MacAudio);
+                        if arc.check_sources(&id) {
+                            // Neither source is delivering. Keep the usable prefix as a draft.
+                            arc.stop_with(Some(ErrorCode::SourceLost), false);
+                            break;
                         }
                     }
                     let elapsed_ms = {
-                        let guard = arc.lock();
-                        guard
-                            .session
-                            .as_ref()
-                            .map(|session| {
-                                u64::try_from(session.started_at.elapsed().as_millis())
-                                    .unwrap_or(u64::MAX)
-                            })
-                            .unwrap_or(0)
+                        let mut guard = arc.lock();
+                        let Some(session) = guard.session.as_ref().filter(|s| s.id == id) else {
+                            break;
+                        };
+                        let elapsed_ms = u64::try_from(session.started_at.elapsed().as_millis())
+                            .unwrap_or(u64::MAX);
+                        let mut levels = [
+                            session.mic.as_ref().map_or(0.0, MeetingMic::level),
+                            session.mac.as_ref().map_or(0.0, SystemAudio::level),
+                        ];
+                        for (level, source) in levels.iter_mut().zip(Source::ALL) {
+                            if guard.machine.source_state(source) == meetings::SourceState::Failed {
+                                *level = 0.0;
+                            }
+                        }
+                        guard.levels = levels;
+                        elapsed_ms
                     };
                     if elapsed_ms >= meetings::MAX_CAPTURE_MS {
                         tracing::info!(meeting = %id, "the meeting reached the one hour cap");
@@ -777,24 +821,64 @@ impl Meetings {
             .ok()
     }
 
-    /// Marks a source lost for the live capture: a warning, and the gap stays in the track.
-    fn source_lost(&self, source: Source) {
-        let mut inner = self.lock();
-        if inner.machine.state() != State::Recording {
-            return;
+    /// Record the common clock as soon as both callbacks have arrived, and persist the
+    /// first loss of each source. Silence is not a failure; a stalled callback stream is.
+    /// Returns true when both sources have failed.
+    fn check_sources(&self, id: &str) -> bool {
+        let (checkpoint, both_lost) = {
+            let mut inner = self.lock();
+            if inner.machine.state() != State::Recording {
+                return false;
+            }
+            let Some(session) = inner.session.as_mut().filter(|s| s.id == id) else {
+                return false;
+            };
+            let elapsed = session.started_at.elapsed();
+            let at_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            let mic = session.mic.as_ref();
+            let mac = session.mac.as_ref();
+            let clocks = [
+                mic.map_or(0, MeetingMic::first_host_ns),
+                mac.map_or(0, SystemAudio::first_host_ns),
+            ];
+            let lost = [
+                mic.is_some_and(|m| m.lost() || m.stalled(elapsed)),
+                mac.is_some_and(|m| !m.alive() || m.stalled(elapsed)),
+            ];
+            let mut changed = false;
+            for (source, first) in Source::ALL.into_iter().zip(clocks) {
+                let mut track = session.manifest.track(source);
+                if first != 0 && track.first_host_ns == 0 {
+                    track.first_host_ns = first;
+                    session.manifest.set_track(track);
+                    changed = true;
+                }
+            }
+            for (source, failed) in Source::ALL.into_iter().zip(lost) {
+                if failed && inner.machine.source_state(source) != meetings::SourceState::Failed {
+                    let generation = inner.machine.generation();
+                    let _ = inner
+                        .machine
+                        .step(generation, meetings::Event::SourceLost { source, at_ms });
+                    inner.notice = Some(Notice::SourceLost(source));
+                    changed = true;
+                }
+            }
+            if !changed {
+                return false;
+            }
+            let warnings = inner.machine.warnings().to_vec();
+            let Some(session) = inner.session.as_mut() else {
+                return false;
+            };
+            session.manifest.warnings = warnings;
+            session.manifest.ended_at_ms = wall_now_ms();
+            (session.manifest.clone(), lost == [true, true])
+        };
+        if let Err(error) = self.scratch.write_manifest(&checkpoint) {
+            tracing::warn!(%error, "the capture checkpoint could not be saved");
         }
-        let generation = inner.machine.generation();
-        let at_ms = inner
-            .session
-            .as_ref()
-            .map(|session| u64::try_from(session.started_at.elapsed().as_millis()).unwrap_or(0))
-            .unwrap_or(0);
-        let _ = inner
-            .machine
-            .step(generation, meetings::Event::SourceLost { source, at_ms });
-        inner.notice = Some(Notice::SourceLost(source));
-        drop(inner);
-        self.notify();
+        both_lost
     }
 
     /// Stops the live capture (the Stop button, the tray). Idempotent.
@@ -806,17 +890,25 @@ impl Meetings {
     /// button (a disable, a quit): the audio is still kept, as an interrupted draft. `inline`
     /// seals on this thread (a blocking context that must not return before the audio is safe).
     fn stop_with(&self, reason: Option<ErrorCode>, inline: bool) {
-        let session = {
+        let (session, generation) = {
             let mut inner = self.lock();
             if matches!(inner.machine.state(), State::Starting | State::Recording) {
                 let generation = inner.machine.generation();
                 let _ = inner.machine.step(generation, meetings::Event::Stop);
             }
-            inner.session.take()
+            (inner.session.take(), inner.machine.generation())
         };
         let Some(session) = session else {
+            // A cancelled permission prompt has no session or ticker to send another push.
+            self.notify();
             return;
         };
+        if let Some(mic) = &session.mic {
+            mic.stop_input();
+        }
+        if let Some(mac) = &session.mac {
+            mac.stop_input();
+        }
         tracing::info!(
             meeting = %session.id,
             interrupted = reason.is_some(),
@@ -824,7 +916,7 @@ impl Meetings {
         );
         if inline {
             let outcome = seal_session(&self.scratch, session, reason);
-            self.apply_seal(outcome);
+            self.apply_seal(outcome, generation);
             return;
         }
         let scratch = self.scratch.clone();
@@ -832,7 +924,7 @@ impl Meetings {
         let _job = task::spawn_blocking(move || {
             let outcome = seal_session(&scratch, session, reason);
             if let Some(meetings) = arc {
-                meetings.apply_seal(outcome);
+                meetings.apply_seal(outcome, generation);
             }
         });
         self.notify();
@@ -846,20 +938,15 @@ impl Meetings {
                 return;
             }
             inner.notice = Some(Notice::StoppedAtLimit);
-            let generation = inner.machine.generation();
-            let _ = inner.machine.step(
-                generation,
-                meetings::Event::SourceLost {
-                    source: Source::MacAudio,
-                    at_ms: meetings::MAX_CAPTURE_MS,
-                },
-            );
+            if let Some(session) = inner.session.as_mut() {
+                session.manifest.warnings.push(Warning::CapReached);
+            }
         }
         self.stop();
     }
 
     /// What a sealed capture becomes: a record to process, a draft, or nothing.
-    fn apply_seal(&self, outcome: FinishOutcome) {
+    fn apply_seal(&self, outcome: FinishOutcome, generation: Generation) {
         match outcome {
             FinishOutcome::Sealed { manifest } => {
                 let mut inner = self.lock();
@@ -867,10 +954,15 @@ impl Meetings {
                     drop(inner);
                     return;
                 }
-                let generation = inner.machine.generation();
-                let _ = inner.machine.step(generation, meetings::Event::Sealed);
+                if inner
+                    .machine
+                    .step(generation, meetings::Event::Sealed)
+                    .is_err()
+                {
+                    return;
+                }
                 drop(inner);
-                self.process_manifest(manifest, false);
+                self.process_manifest(manifest, Some(generation));
             }
             FinishOutcome::Draft { manifest, code } => {
                 {
@@ -879,17 +971,22 @@ impl Meetings {
                         drop(inner);
                         return;
                     }
-                    let generation = inner.machine.generation();
-                    let _ = inner
+                    if inner
                         .machine
-                        .step(generation, meetings::Event::Draft { error: code });
+                        .step(generation, meetings::Event::Draft { error: code })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // Serialize the final write with delete. A failed retry must never recreate
+                    // a record the user removed after seeing Interrupted.
+                    let row = draft_row(&manifest, Some(code));
+                    if let Err(error) = self.store.complete_meeting(&row, &[]) {
+                        tracing::warn!(%error, "the interrupted record could not be stored");
+                    }
                     inner.notice = Some(Notice::Interrupted);
                     inner.levels = [0.0, 0.0];
                     inner.progress = None;
-                }
-                let row = draft_row(&manifest, Some(code));
-                if let Err(error) = self.store.complete_meeting(&row, &[]) {
-                    tracing::warn!(%error, "the interrupted record could not be stored");
                 }
                 self.reload_records();
                 self.notify();
@@ -900,7 +997,9 @@ impl Meetings {
                     drop(inner);
                     return;
                 }
-                let generation = inner.machine.generation();
+                if inner.machine.generation() != generation {
+                    return;
+                }
                 let _ = inner.machine.step(
                     generation,
                     meetings::Event::SealFailed {
@@ -918,44 +1017,52 @@ impl Meetings {
 
     /// The processing run of one sealed (or draft) manifest. Every result is fenced on the
     /// generation and the cancel token.
-    fn process_manifest(&self, manifest: Manifest, retry: bool) {
+    fn process_manifest(&self, mut manifest: Manifest, sealed: Option<Generation>) {
         let Some(app) = self.app.upgrade() else {
             return;
         };
-        if app.model_specs(manifest.language).is_none() {
-            let mut inner = self.lock();
-            inner.notice = Some(Notice::ModelMissing);
-            drop(inner);
-            self.notify();
-            return;
-        }
-        let pipeline = match self.lock().pipeline.clone() {
-            Some(pipeline) => pipeline,
-            None => match pipeline_snapshot(&app, manifest.language) {
-                Some(pipeline) => pipeline,
-                None => {
-                    let mut inner = self.lock();
-                    inner.notice = Some(Notice::ModelMissing);
-                    drop(inner);
-                    self.notify();
-                    return;
-                }
-            },
-        };
+        let retry = sealed.is_none();
         let cancel = CancelToken::new();
         let store = Arc::clone(&self.store);
         let scratch = self.scratch.clone();
         let inference = app.inference().clone();
-        let generation = {
+        let (generation, pipeline) = {
             let mut inner = self.lock();
-            if retry && inner.machine.state() == State::Interrupted {
-                let generation = inner.machine.generation();
-                let _ = inner.machine.step(generation, meetings::Event::Retry);
+            if !inner.enabled || inner.scanning || inner.processing.is_some() {
+                return;
+            }
+            let generation = inner.machine.generation();
+            if let Some(sealed) = sealed {
+                if sealed != generation || inner.machine.state() != State::Processing {
+                    return;
+                }
+            } else if inner
+                .machine
+                .step(generation, meetings::Event::Retry)
+                .is_err()
+            {
+                inner.notice = Some(Notice::Busy);
+                drop(inner);
+                self.notify();
+                return;
             }
             inner.processing = Some(cancel.clone());
             inner.progress = Some((0, 1));
-            inner.machine.generation()
+            inner.notice = None;
+            (inner.machine.generation(), inner.pipeline.take())
         };
+        let pipeline = if retry {
+            pipeline_snapshot(&app, manifest.language)
+        } else {
+            pipeline.filter(|_| app.model_specs(manifest.language).is_some())
+        };
+        let Some(pipeline) = pipeline else {
+            self.failed_processing(ErrorCode::ModelMissing, &manifest, generation);
+            return;
+        };
+        manifest.model_id = pipeline.model.entry.id.to_owned();
+        self.notify();
+        let fail_manifest = manifest.clone();
         let host = app.host();
         let arc = self.arc();
         let worker = std::thread::Builder::new()
@@ -969,6 +1076,11 @@ impl Meetings {
                     &cancel,
                     arc.as_ref(),
                 );
+                let outcome = if cancel.is_cancelled() {
+                    ProcessOutcome::Unusable(ErrorCode::Shutdown)
+                } else {
+                    outcome
+                };
                 match outcome {
                     ProcessOutcome::Turned(turns) => {
                         let warnings = manifest_warnings(&manifest);
@@ -1008,19 +1120,28 @@ impl Meetings {
                 if let Some(host) = host {
                     host.meetings_changed();
                 }
-            })
-            .ok();
-        let mut inner = self.lock();
-        inner.worker = worker;
+            });
+        match worker {
+            Ok(worker) => {
+                let mut inner = self.lock();
+                if inner.machine.generation() == generation && inner.processing.is_some() {
+                    inner.worker = Some(worker);
+                }
+            }
+            Err(_) => self.failed_processing(ErrorCode::AsrFailed, &fail_manifest, generation),
+        }
     }
 
     /// A processing run committed: Idle with a toast, and the new record selected.
     fn committed(&self, id: &str, state: RecordState, generation: Generation) {
         let mut inner = self.lock();
-        if inner.machine.generation() != generation {
+        if inner
+            .machine
+            .step(generation, meetings::Event::Processed)
+            .is_err()
+        {
             return;
         }
-        let _ = inner.machine.step(generation, meetings::Event::Processed);
         inner.processing = None;
         inner.progress = None;
         inner.levels = [0.0, 0.0];
@@ -1038,8 +1159,17 @@ impl Meetings {
     fn failed_processing(&self, code: ErrorCode, manifest: &Manifest, generation: Generation) {
         {
             let mut inner = self.lock();
-            if inner.machine.generation() != generation {
+            if inner.machine.generation() != generation
+                || inner.machine.state() != State::Processing
+            {
                 return;
+            }
+            // Serialize the final write with delete. A failed retry must never recreate
+            // a record the user removed after seeing Interrupted.
+            // Keep the draft row's reason current so the details pane can explain the retry.
+            let row = draft_row(manifest, Some(code));
+            if let Err(error) = self.store.complete_meeting(&row, &[]) {
+                tracing::warn!(%error, "the interrupted record could not be updated");
             }
             let _ = inner
                 .machine
@@ -1048,11 +1178,6 @@ impl Meetings {
             inner.progress = None;
             inner.levels = [0.0, 0.0];
             inner.notice = Some(Notice::from_code(code));
-        }
-        // Keep the draft row's reason current so the details pane can explain the retry.
-        let row = draft_row(manifest, Some(code));
-        if let Err(error) = self.store.complete_meeting(&row, &[]) {
-            tracing::warn!(%error, "the interrupted record could not be updated");
         }
         self.reload_records();
         self.notify();
@@ -1086,7 +1211,7 @@ impl Meetings {
                 if manifest.state == DraftState::Recording {
                     manifest.state = DraftState::Interrupted;
                 }
-                self.process_manifest(manifest, true);
+                self.process_manifest(manifest, None);
                 self.notify();
             }
             Err(error) => {
@@ -1101,9 +1226,16 @@ impl Meetings {
 
     /// Deletes a record and its audio. A failed cleanup says so; it never claims success.
     pub fn delete(&self, id: &str) {
+        // Deleting the active draft during Retry could otherwise resurrect it at commit.
+        let mut inner = self.lock();
+        if inner.machine.state() == State::Processing || inner.scanning {
+            inner.notice = Some(Notice::DeleteFailed);
+            drop(inner);
+            self.notify();
+            return;
+        }
         let deleted = self.store.delete_meeting(id);
         let scratch = self.scratch.delete(id);
-        let mut inner = self.lock();
         if inner.selected.as_deref() == Some(id) {
             inner.selected = None;
         }
@@ -1126,7 +1258,7 @@ impl Meetings {
 
     /// Quitting: stop a live capture, keep what is usable, and fence processing.
     pub fn shutdown(&self) {
-        self.stop_everything();
+        self.set_enabled(false);
     }
 }
 
@@ -1166,38 +1298,39 @@ fn seal_session(
     // Both streams are down: the microphone lease goes with them.
     drop(session.lease.take());
     let mut manifest = session.manifest.clone();
-    let origin = mic_stats.first_host_ns.max(mac_stats.first_host_ns);
     let mut tracks = Vec::new();
     for (source, stats) in [
         (Source::Microphone, mic_stats),
         (Source::MacAudio, mac_stats),
     ] {
-        // Frames captured before both sources were live belong to neither track.
-        let trim = if origin > stats.first_host_ns && stats.first_host_ns > 0 {
-            meetings::frame_at((origin - stats.first_host_ns) / 1_000_000)
-        } else {
-            0
-        };
-        let gaps: Vec<(u64, u64)> = stats
-            .gaps
-            .iter()
-            .filter_map(|(from, to)| {
-                let from = from.saturating_sub(trim);
-                let to = to.saturating_sub(trim);
-                (to > from).then_some((from, to))
-            })
-            .collect();
+        if stats.error.is_some() && !manifest.warnings.iter().any(
+            |warning| matches!(warning, Warning::SourceLost { source: lost, .. } if *lost == source)
+        ) {
+            manifest.warnings.push(Warning::SourceLost {
+                source,
+                at_ms: stats.duration_ms(),
+            });
+        }
         tracks.push(TrackInfo {
             source,
             frames: stats.frames,
-            trim_frames: trim.min(stats.frames),
+            trim_frames: 0,
             first_host_ns: stats.first_host_ns,
             last_host_ns: stats.last_host_ns,
             drift_ms: stats.drift_ms,
-            gaps,
+            gaps: stats.gaps,
         });
     }
     manifest.tracks = tracks;
+    manifest.align();
+    for track in &mut manifest.tracks {
+        track.gaps.retain_mut(|(from, to)| {
+            *from = from.saturating_sub(track.trim_frames);
+            *to = to.saturating_sub(track.trim_frames);
+            *to > *from
+        });
+    }
+    manifest.stop_reason = reason.map(|code| code.code().into());
     manifest.ended_at_ms = wall_now_ms();
     let usable = manifest.usable();
     manifest.state = if usable && reason.is_none() {
@@ -1269,7 +1402,8 @@ fn process(
     for source in Source::ALL {
         let track = manifest.track(source);
         let mut cursor = track.trim_frames;
-        let end = track.trim_frames.saturating_add(duration);
+        // A shorter or missing source must never consume (or invalidate) its healthy peer.
+        let end = track.frames;
         let mut sequence = 0_u32;
         while cursor < end {
             if cancel.is_cancelled() {
@@ -1339,7 +1473,13 @@ fn process(
             cursor = cursor.saturating_add(u64::try_from(take).unwrap_or(0));
             done = done.saturating_add(1);
             if let Some(meetings) = meetings {
-                meetings.lock().progress = Some((done, total));
+                let mut inner = meetings.lock();
+                if cancel.is_cancelled() {
+                    return ProcessOutcome::Unusable(ErrorCode::Shutdown);
+                }
+                inner.progress = Some((done, total.max(done)));
+                drop(inner);
+                meetings.notify();
             }
         }
     }
@@ -1358,7 +1498,7 @@ fn process(
 
 /// The typed warnings a sealed manifest implies: a source with no sound, and its gaps.
 fn manifest_warnings(manifest: &Manifest) -> Vec<Warning> {
-    let mut warnings = Vec::new();
+    let mut warnings = manifest.warnings.clone();
     for source in Source::ALL {
         let track = manifest.track(source);
         if track.usable_frames() == 0 {
@@ -1373,21 +1513,33 @@ fn manifest_warnings(manifest: &Manifest) -> Vec<Warning> {
             });
         }
     }
-    if manifest.duration_frames() >= meetings::frame_at(meetings::MAX_CAPTURE_MS) {
+    if manifest.duration_frames() >= meetings::frame_at(meetings::MAX_CAPTURE_MS)
+        && !warnings.contains(&Warning::CapReached)
+    {
         warnings.push(Warning::CapReached);
     }
     warnings
 }
 
-/// The scan's work, on the caller's thread: retention first, then the drafts a crash left, then
+/// The scan's work, on the caller's thread: recover complete frames before checking the
+/// audio's age (the opening manifest predates the end of the recording), then remove
 /// the folders a committed record no longer needs. Idempotent: a second run changes nothing.
 fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) {
-    // Expired or unreadable scratch first: such a draft cannot be retried anyway.
-    let _ = scratch.cleanup(now, meetings::AUDIO_RETENTION_MS);
     let audio_cutoff = now - i64::try_from(meetings::AUDIO_RETENTION_MS).unwrap_or(0);
     let retained = store.meeting_ids().unwrap_or_default();
-    for manifest in scratch.drafts() {
+    for mut manifest in scratch.drafts() {
         if retained.contains(&manifest.id) {
+            continue;
+        }
+        if manifest.state == DraftState::Recording && scratch.recover(&mut manifest).is_err() {
+            // Do not drop a recording if recovery itself failed (e.g. low disk space).
+            continue;
+        }
+        if manifest.state == DraftState::Preparing
+            || !manifest.usable()
+            || manifest.ended_at_ms < audio_cutoff
+        {
+            let _ = scratch.delete(&manifest.id);
             continue;
         }
         let row = draft_row(&manifest, Some(ErrorCode::Shutdown));
@@ -1395,6 +1547,7 @@ fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) {
             tracing::info!(meeting = %manifest.id, "a draft was kept as interrupted");
         }
     }
+    let _ = scratch.cleanup(now, meetings::AUDIO_RETENTION_MS);
     if let Ok(rows) = store.interrupted_meetings() {
         for row in rows {
             if row.ended_at_ms < audio_cutoff {

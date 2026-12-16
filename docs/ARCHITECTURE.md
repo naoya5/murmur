@@ -203,8 +203,7 @@ pasted anywhere: the text goes to the clipboard and the pill says why.
 
 Off by default (`meetings_enabled`). While it is off nothing of it runs: no sidebar row, no tray
 item, no startup scan, no `meetings/` folder, no permission or model request, no capture. It is opt-in
-under Settings > Recording > Experimental, and the screen still needs an explicit Start after its
-notice. macOS 15+ and Apple silicon only (the bundle minimum stays 14.0); on an older system the
+under Settings > Recording > Experimental, and the screen still needs an explicit Start and confirmation of the two-source consent notice. macOS 15+ and Apple silicon only (the bundle minimum stays 14.0); on an older system the
 screen says so and no unavailable symbol is resolved. One meeting at a time, started and stopped by
 hand: there is no meeting hotkey and nothing guesses that a call began.
 
@@ -228,7 +227,7 @@ is the same instant in both files.
 | `crates/murmur-runtime/src/adapters/system_audio.rs` | The tap, the private aggregate and the IOProc, destroyed in reverse order; `alive()` reads `kAudioDevicePropertyDeviceIsAlive`, so a route change shows instead of a quiet track. |
 | `crates/murmur-runtime/src/inference.rs` | `Job::MeetingWindow` on a background lane that is drained only after the foreground queue, so a dictation still wins at every job boundary. |
 | `crates/murmur-app/src/views/meetings.rs` | The screen: the notice, the two levels and the clock, the recordings, one transcript, copy and delete. |
-| `crates/murmur-app/src/{main_window,host,tray,views/settings}.rs` | The conditional sidebar row, the pushes (coalesced to at most 8 a second), the tray's state line and Stop, the switch and its disable confirmation. |
+| `crates/murmur-app/src/{main_window,host,tray,views/settings}.rs` | The conditional sidebar row, the pushes (level ticks bounded to 8 a second, state changes sent immediately), the tray's state line and Stop, the switch and its disable confirmation. |
 
 Flow at a glance:
 
@@ -257,10 +256,21 @@ start plays a brief synthetic two-tone sound through the normal output route; th
 hear both tones in sequence before any meeting samples are written or the microphone is opened.
 The verification measures delivery, not TCC state. If the prompt outlasts the check, allow access
 and try again. During recording, capture health comes from the stream status (`alive()`), never
-from loudness.
+from loudness. The detector and converter use the aggregate's actual float PCM rate, not
+the rate requested at creation. Three seconds without callbacks or a stream error marks that
+source lost once; the other side continues. A successful seal persists these warnings.
+
+Permission checks happen in a separate Preparing phase; a crash there never produces a recording.
+Once both sources are ready, the capture writes a Recording manifest and checkpoints the initial
+callback clocks. If the process exits before the normal seal, the next enabled scan uses complete
+s16 frames from the private files and the available timestamps to rebuild an interrupted draft.
+The unflushed tail may be lost, and a crash before the first clock checkpoint leaves no pre-roll
+alignment. Recovery never transcribes by itself; a retry owns the processing lane just like a new
+recording and uses the recovered language, not the last recording's model.
 
 Rows live in their own tables (`meetings`, `meeting_turns`), never in the dictation history or its
-totals. The transcript is kept for 7 days and the audio for 24 hours; both are pruned by the scan
+totals. Completed transcripts age out after 7 days and interrupted audio after 24 hours; both
+are pruned by the scan
 that runs when the experiment is enabled, never while it is off. Deleting a record deletes its audio
 with it. The Markdown the copy button puts on the clipboard is built in the core from the stored
 turns, so both languages word it the same way.

@@ -1,6 +1,6 @@
 //! Adapter: Mac playback through public Core Audio process taps.
 //!
-//! What: every sound the Mac plays, except Murmur's own output, as one 16 kHz mono track, with
+//! What: every sound the Mac plays, as one 16 kHz mono track, with
 //! the same bounded transport as the microphone (`adapters/track.rs`). This is the only file that
 //! uses the tap API; no CPAL here.
 //!
@@ -118,6 +118,7 @@ struct CaptureGate {
 /// destroyed.
 struct ClientData {
     producer: Producer,
+    channels: usize,
     gate: Arc<CaptureGate>,
     detector: probe::Detector,
     /// Mach ticks to nanoseconds, read once: the callback cannot ask the kernel.
@@ -130,6 +131,26 @@ struct ClientData {
 unsafe impl Send for SystemAudio {}
 
 impl SystemAudio {
+    pub(crate) fn first_host_ns(&self) -> u64 {
+        self.track.as_ref().map_or(0, |track| track.first_host_ns())
+    }
+
+    pub(crate) fn level(&self) -> f32 {
+        self.track.as_ref().map_or(0.0, |track| track.level())
+    }
+
+    pub(crate) fn stop_input(&self) {
+        if let Some(track) = &self.track {
+            track.stop_input();
+        }
+    }
+
+    pub(crate) fn stalled(&self, elapsed: Duration) -> bool {
+        self.track
+            .as_ref()
+            .is_none_or(|track| track.stalled(elapsed))
+    }
+
     /// Starts the device in check-only mode. It does not save any audio until armed.
     pub fn open(path: PathBuf) -> Result<SystemAudio, SystemAudioError> {
         let (numer, denom) = mach_timebase();
@@ -137,19 +158,19 @@ impl SystemAudio {
         // 1. The tap: a stereo mixdown of every process, unmuted, private to this process.
         let (tap, tap_uid, rate, channels) = unsafe { create_tap()? };
         // 2. The private aggregate device that carries the tap's stream.
-        let aggregate = match unsafe { create_aggregate(&tap_uid, rate, channels, bytes_per_frame) }
-        {
-            Ok(aggregate) => aggregate,
-            Err(error) => {
-                unsafe { AudioHardwareDestroyProcessTap(tap) };
-                return Err(error);
-            }
-        };
+        let (aggregate, rate, channels) =
+            match unsafe { create_aggregate(&tap_uid, rate, channels, bytes_per_frame) } {
+                Ok(aggregate) => aggregate,
+                Err(error) => {
+                    unsafe { AudioHardwareDestroyProcessTap(tap) };
+                    return Err(error);
+                }
+            };
         // 3. The bounded transport: the IOProc pushes, the converter writes the file.
         let (producer, track) = match Track::open(
             path,
-            48_000,
-            channels.max(1),
+            rate,
+            channels,
             Box::new(|event: TrackEvent| {
                 if matches!(event, TrackEvent::Lost) {
                     tracing::warn!("system audio reported a stream error");
@@ -168,8 +189,9 @@ impl SystemAudio {
         let gate = Arc::new(CaptureGate::default());
         let client = Box::into_raw(Box::new(ClientData {
             producer,
+            channels,
             gate: Arc::clone(&gate),
-            detector: probe::Detector::new(48_000, channels),
+            detector: probe::Detector::new(rate, channels),
             numer,
             denom,
         }));
@@ -208,7 +230,7 @@ impl SystemAudio {
             io_proc: Some(io_proc),
             client,
             track: Some(track),
-            rate: 48_000,
+            rate,
             channels,
             gate,
         })
@@ -430,7 +452,7 @@ unsafe fn create_aggregate(
     rate: u32,
     channels: usize,
     bytes_per_frame: u32,
-) -> Result<AudioObjectID, SystemAudioError> {
+) -> Result<(AudioObjectID, u32, usize), SystemAudioError> {
     // SAFETY: the dictionary is built from immortal Core Foundation constants and owned strings;
     // the ids are checked before use.
     unsafe {
@@ -472,8 +494,37 @@ unsafe fn create_aggregate(
         if status != 0 {
             tracing::warn!(status, "the aggregate refused the float format");
         }
-        Ok(aggregate)
+        // The HAL can refuse the requested format yet open another (notably 44.1 kHz).
+        // Only the delivered stream format is valid for both the probe and the resampler.
+        let mut actual_size = size;
+        let status = AudioObjectGetPropertyData(
+            aggregate,
+            NonNull::from(&address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut actual_size),
+            NonNull::from(&mut format).cast(),
+        );
+        if status != 0 || actual_size != size || !valid_format(&format) {
+            AudioHardwareDestroyAggregateDevice(aggregate);
+            return Err(SystemAudioError::Format);
+        }
+        Ok((
+            aggregate,
+            format.mSampleRate.round() as u32,
+            format.mChannelsPerFrame as usize,
+        ))
     }
+}
+
+fn valid_format(format: &AudioStreamBasicDescription) -> bool {
+    format.mFormatID == kAudioFormatLinearPCM
+        && (8_000.0..=384_000.0).contains(&format.mSampleRate)
+        && (1..=2).contains(&format.mChannelsPerFrame)
+        && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        && format.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0
+        && format.mBitsPerChannel == 32
+        && format.mBytesPerFrame == format.mChannelsPerFrame * 4
 }
 
 /// The aggregate device's description: private, named, carrying the tap with drift compensation.
@@ -587,6 +638,14 @@ unsafe extern "C-unwind" fn io_proc_callback(
         }
         let buffer = &buffers.mBuffers[0];
         if buffer.mData.is_null() || buffer.mNumberChannels == 0 {
+            return 0;
+        }
+        if buffers.mNumberBuffers != 1
+            || buffer.mNumberChannels as usize != client.channels
+            || !buffer.mData.cast::<f32>().is_aligned()
+            || !(buffer.mDataByteSize as usize).is_multiple_of(client.channels * size_of::<f32>())
+        {
+            client.producer.set_failed();
             return 0;
         }
         let samples = buffer.mDataByteSize as usize / std::mem::size_of::<f32>();
