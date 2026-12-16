@@ -241,6 +241,17 @@ Stop  -> both streams sealed, manifest written -> Processing: bounded windows re
 Quit or disable -> seal what was captured, keep it as an interrupted recording
 ```
 
+The library starts with the newest recordings. Submitting a search (Return or Find) scans
+all retained meetings by stored title, local date (YYYY-MM-DD) or literal text within a turn,
+with ASCII case folding and no wildcard syntax. Results show the first matching timestamp;
+opening a match shows those turns, with a switch to the full conversation. Editing the query
+or pressing Escape restores the recent list. No transcript index or query history is written.
+
+Copy and Save always use the whole transcript, even when only matches are visible. Save opens
+the system picker via Rune and writes a **new** private Markdown file only when requested.
+Files outside the library are not subject to Murmur's retention or delete actions. A chosen
+folder may be synced by another service; there is no automatic folder export.
+
 A turn's interval is the voice activity span the engine actually read, moved onto the track's frame
 origin (`process` -> `turn_interval`), not the whole window: a window may hold six seconds of
 silence before the other side speaks, and the timeline says where the speech was. Nothing finer than

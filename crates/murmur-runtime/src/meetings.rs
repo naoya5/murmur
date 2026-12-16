@@ -19,6 +19,9 @@
 //! arm is `settings_apply.rs`, the rows are `adapters/store.rs`, and the draft folder is
 //! `meeting_scratch.rs`.
 
+mod library;
+pub use library::{ExportError, SearchHit};
+
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -22,8 +22,8 @@ mod primitives;
 
 pub use charts::{Bar, bar_chart, heatmap, trend_chart};
 pub use controls::{
-    Recorded, button, card_row, icon_button, key_recorder, link_row, link_row_with_icon, note_row,
-    number_field, segmented, select, setting_row, setting_row_with_icon, tabs, toggle,
+    Recorded, button, button_tx, card_row, icon_button, key_recorder, link_row, link_row_with_icon,
+    note_row, number_field, segmented, select, setting_row, setting_row_with_icon, tabs, toggle,
 };
 pub use icons::{Icon, icon, icon_badge};
 pub use overlays::{Banner, Confirm, Toast, sheet, toast_text, toasts, update_banner};
