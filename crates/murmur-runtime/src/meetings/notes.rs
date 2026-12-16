@@ -138,7 +138,10 @@ impl Job {
             .meeting(&self.id)
             .map_err(|_| Failure::Storage)?
             .ok_or(Failure::Storage)?;
-        if row.state == RecordState::Interrupted || self.cancel.is_cancelled() {
+        if row.state == RecordState::Interrupted
+            || row.started_at_ms < super::library::cutoff(super::wall_now_ms())
+            || self.cancel.is_cancelled()
+        {
             return Err(Failure::Unavailable);
         }
         let turns = store
@@ -165,6 +168,9 @@ impl Job {
             })
         }) {
             return Err(Failure::Unverified);
+        }
+        if row.started_at_ms < super::library::cutoff(super::wall_now_ms()) {
+            return Err(Failure::Unavailable);
         }
         store
             .save_notes(&self.id, &turns, &citations, &self.cancel)
