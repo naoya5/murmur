@@ -50,6 +50,9 @@ use crate::mic_lease::{Holder, MicLease};
 use crate::platform::macos;
 use crate::task;
 
+mod preview;
+pub use preview::{Caption, PreviewSnapshot};
+
 /// Longest the microphone permission prompt may hold a start (the contract's current bound).
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(120);
 /// Longest the two streams may take to close and seal.
@@ -132,7 +135,7 @@ pub struct Snapshot {
     pub interrupted: u32,
 }
 
-/// One record's turns, for the details pane. The only read that returns a transcript.
+/// One record's final turns, for the details pane.
 #[derive(Debug, Clone)]
 pub struct Detail {
     pub summary: Summary,
@@ -168,6 +171,7 @@ struct Session {
     started_at: Instant,
     ticking: Arc<AtomicBool>,
     ticker: Option<JoinHandle<()>>,
+    preview: Option<preview::Preview>,
 }
 
 /// Published state. One mutex, short critical sections, no I/O inside.
@@ -787,6 +791,7 @@ impl Meetings {
             started_at: Instant::now(),
             ticking,
             ticker,
+            preview: None,
         });
         inner.levels = [0.0, 0.0];
         inner.progress = None;
@@ -920,6 +925,10 @@ impl Meetings {
             if matches!(inner.machine.state(), State::Starting | State::Recording) {
                 let generation = inner.machine.generation();
                 let _ = inner.machine.step(generation, meetings::Event::Stop);
+            }
+            // Cancel before sealing, even if the blocking pool has not picked up the seal.
+            if let Some(session) = inner.session.as_mut() {
+                session.preview = None;
             }
             (inner.session.take(), inner.machine.generation())
         };

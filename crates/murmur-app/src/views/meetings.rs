@@ -40,13 +40,15 @@ pub fn view(main: &Main, t: Tokens) -> El {
         );
     };
     let snapshot = &view.snapshot;
+    // Read only at draw time: a slow library refresh must not bring old captions back.
+    let preview = main.meetings().and_then(|meetings| meetings.preview());
     let mut screen = col()
         .key("screen-meetings")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(space::S3)
-        .child(header(main, t, snapshot));
+        .child(header(main, t, snapshot, preview.is_some()));
     if !snapshot.enabled {
         return screen.child(
             ui::padded_panel(t)
@@ -80,11 +82,16 @@ pub fn view(main: &Main, t: Tokens) -> El {
     if !snapshot.warnings.is_empty() {
         screen = screen.child(warnings_card(main, t, snapshot));
     }
+    if snapshot.state == State::Recording
+        && let Some(preview) = &preview
+    {
+        return screen.child(captions(main, t, preview));
+    }
     screen.child(records(main, t, snapshot, view))
 }
 
 /// The title, the badge and the one primary action for the current state.
-fn header(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
+fn header(main: &Main, t: Tokens, snapshot: &Snapshot, showing: bool) -> El {
     let s = main.t();
     let state = snapshot.state;
     let mut trailing = row().key("meetings-actions").gap(space::S2).items_center();
@@ -107,14 +114,34 @@ fn header(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
                 false,
                 |main: &mut Main| main.meetings_stop(),
             )),
-            State::Recording => trailing.child(ui::button(
-                t,
-                "meetings-stop",
-                s.meetings.stop,
-                true,
-                false,
-                |main: &mut Main| main.meetings_stop(),
-            )),
+            State::Recording => {
+                let show = !showing;
+                trailing
+                    .child(ui::button(
+                        t,
+                        "meetings-toggle-captions",
+                        if show {
+                            s.meetings.preview_on
+                        } else {
+                            s.meetings.preview_off
+                        },
+                        false,
+                        false,
+                        move |main: &mut Main| {
+                            if let Some(meetings) = main.meetings() {
+                                meetings.set_preview(show);
+                            }
+                        },
+                    ))
+                    .child(ui::button(
+                        t,
+                        "meetings-stop",
+                        s.meetings.stop,
+                        true,
+                        false,
+                        |main: &mut Main| main.meetings_stop(),
+                    ))
+            }
             State::Stopping => trailing.child(ui::button(
                 t,
                 "meetings-stopping",
@@ -318,6 +345,76 @@ fn warnings_card(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
         );
     }
     card
+}
+
+/// A short, newest-first feed. The stop control and preview label stay outside the scroll area.
+fn captions(main: &Main, t: Tokens, preview: &murmur_runtime::meetings::PreviewSnapshot) -> El {
+    let labels = &main.t().meetings;
+    let mut feed = col()
+        .key("meetings-caption-feed")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(space::S2)
+        .scroll(rune::ScrollSpec::default());
+    if preview.rows.is_empty() {
+        feed = feed.child(
+            text(if preview.unavailable {
+                labels.preview_unavailable
+            } else {
+                labels.preview_waiting
+            })
+            .key("meetings-caption-status")
+            .role("status")
+            .font(type_::SMALL)
+            .color(if preview.unavailable {
+                t.yellow
+            } else {
+                t.ink2
+            })
+            .wrap(),
+        );
+    }
+    for caption in &preview.rows {
+        let source = match caption.source {
+            core_meetings::Source::Microphone => labels.level_mic,
+            core_meetings::Source::MacAudio => labels.level_mac,
+        };
+        let time = core_meetings::clock(core_meetings::ms_at_frame(caption.start_frame));
+        feed = feed.child(
+            col()
+                .key("meetings-caption")
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(format!("{time}   {source}"))
+                        .key("meetings-caption-time")
+                        .font(type_::CAPTION)
+                        .color(t.ink2),
+                )
+                .child(
+                    text(caption.raw.text.clone())
+                        .key("meetings-caption-text")
+                        .font(type_::BODY)
+                        .color(t.ink)
+                        .wrap(),
+                ),
+        );
+    }
+    col()
+        .key("meetings-captions")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(space::S2)
+        .child(
+            text(labels.preview_title)
+                .key("meetings-caption-title")
+                .font(type_::SMALL)
+                .color(t.ink2)
+                .wrap(),
+        )
+        .child(feed)
 }
 
 /// The recordings on the left and the selected transcript on the right.
@@ -700,4 +797,57 @@ fn detail_pane(
                         .child(turns)
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use murmur_core::ports::RawTranscript;
+    use murmur_runtime::meetings::{Caption, PreviewSnapshot};
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn provisional_rows_show_source_and_time_but_no_copy_or_save_actions() {
+        let mut rt = Runtime::new(
+            Main::unstarted(),
+            |main, _cx| {
+                let rows = core_meetings::Source::ALL
+                    .into_iter()
+                    .map(|source| Caption {
+                        source,
+                        start_frame: core_meetings::frame_at(12_000),
+                        raw: RawTranscript {
+                            text: "sample".into(),
+                            languages: vec![],
+                        }
+                        .into(),
+                    })
+                    .collect();
+                captions(
+                    main,
+                    main.tokens(),
+                    &PreviewSnapshot {
+                        rows,
+                        unavailable: false,
+                    },
+                )
+            },
+            (680.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let text = rt
+            .elements()
+            .into_iter()
+            .filter_map(|el| el.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let labels = &rt.state.t().meetings;
+        assert!(text.contains(labels.preview_title));
+        assert!(text.contains(labels.level_mic) && text.contains(labels.level_mac));
+        assert!(text.contains(&core_meetings::clock(12_000)));
+        assert!(rt.find("meetings-copy").is_none());
+    }
 }

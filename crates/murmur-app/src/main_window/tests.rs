@@ -1134,3 +1134,24 @@ fn meeting_notes_with_models_classify_and_reopen_from_the_japanese_detail() {
     assert!(!screen.services.settings().refine_enabled);
     screen.services.refiner().shutdown();
 }
+
+#[test]
+fn provisional_caption_toggle_keeps_stop_reachable_without_starting_a_device() {
+    for japanese in [false, true] {
+        let mut screen = meetings_screen("meetings-preview", true, japanese, SIZE);
+        screen.press("nav-meetings");
+        assert!(!screen.has("meetings-toggle-captions"));
+        // Only the UI has the recording snapshot. A delayed click must not activate
+        // captions over the actual idle coordinator.
+        screen.update(|main| {
+            let view = main.snapshot.as_mut().unwrap().meetings.as_mut().unwrap();
+            view.snapshot.state = murmur_core::meetings::State::Recording;
+        });
+        screen.settle();
+        let (toggle_x, _) = screen.rt.find("meetings-toggle-captions").unwrap();
+        let (stop_x, stop_y) = screen.rt.find("meetings-stop").unwrap();
+        assert!(toggle_x < stop_x && stop_x < SIZE.0 && stop_y < SIZE.1);
+        screen.press("meetings-toggle-captions");
+        assert!(screen.services.meetings().unwrap().preview().is_none());
+    }
+}

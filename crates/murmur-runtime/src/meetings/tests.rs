@@ -17,7 +17,7 @@ use super::*;
 use crate::adapters::store::{Store, TranscriptRow, TranscriptStatus};
 use crate::meeting_scratch::{Manifest, Scratch, TrackInfo};
 
-fn temp_root(name: &str) -> PathBuf {
+pub(super) fn temp_root(name: &str) -> PathBuf {
     let unique = uuid::Uuid::new_v4().simple().to_string();
     let root = std::env::temp_dir().join(format!("murmur-meetings-{name}-{unique}"));
     std::fs::create_dir_all(&root).expect("the scratch root is created");
@@ -25,7 +25,7 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 /// A coordinator with no `App` (so no host, no settings and no devices) and an in-memory store.
-fn coordinator(root: &Path, supported: bool) -> (Arc<Meetings>, Arc<Store>) {
+pub(super) fn coordinator(root: &Path, supported: bool) -> (Arc<Meetings>, Arc<Store>) {
     let store = Arc::new(Store::open_in_memory().expect("the store opens"));
     let meetings = Meetings::with_support(
         Weak::new(),
@@ -62,7 +62,7 @@ fn manifest(id: &str, started_at_ms: i64, frames: u64) -> Manifest {
     manifest
 }
 
-fn draft(scratch: &Scratch, id: &str, started_at_ms: i64, frames: u64) -> Manifest {
+pub(super) fn draft(scratch: &Scratch, id: &str, started_at_ms: i64, frames: u64) -> Manifest {
     let manifest = manifest(id, started_at_ms, frames);
     scratch
         .create(&manifest)
@@ -413,6 +413,7 @@ fn a_seal_without_sound_keeps_no_record() {
         started_at: Instant::now(),
         ticking: Arc::new(AtomicBool::new(false)),
         ticker: None,
+        preview: None,
     };
     let outcome = seal_session(&scratch, session, None);
     assert!(matches!(outcome, FinishOutcome::Empty));
@@ -483,7 +484,7 @@ fn one_stale_capture_never_moves_a_newer_state() {
 }
 
 /// The models the end-to-end run loads: `MURMUR_TEST_MODELS`, else the dev cache.
-fn models_dir() -> PathBuf {
+pub(super) fn models_dir() -> PathBuf {
     std::env::var("MURMUR_TEST_MODELS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -492,7 +493,7 @@ fn models_dir() -> PathBuf {
 }
 
 /// A 16 kHz mono s16 fixture, as the samples a track holds.
-fn fixture(name: &str) -> Vec<i16> {
+pub(super) fn fixture(name: &str) -> Vec<i16> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")
         .join(name);
@@ -506,7 +507,7 @@ fn fixture(name: &str) -> Vec<i16> {
 }
 
 /// Writes raw frames the way the capture does: 16 kHz mono s16le, no header.
-fn write_track(scratch: &Scratch, id: &str, source: Source, samples: &[i16]) {
+pub(super) fn write_track(scratch: &Scratch, id: &str, source: Source, samples: &[i16]) {
     let mut bytes = Vec::with_capacity(samples.len() * 2);
     for sample in samples {
         bytes.extend_from_slice(&sample.to_le_bytes());
