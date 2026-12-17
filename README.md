@@ -126,6 +126,10 @@ sound checks playback capture before the microphone opens. Use headphones: all M
 including notifications, is recorded separately from the microphone. If the check fails, allow
 system audio recording under **System Settings > Privacy & Security**, then try again.
 
+While a meeting records and its window isn't in focus, a small button on the primary
+display's right edge shows the time. Click it to re-open the live meeting without showing
+previous recordings. It is gone when recording stops.
+
 While recording, the menu bar shows a dot and the elapsed time. A warning replaces
 the dot if a source drops out. Open the menu to see which source stopped or choose
 **Stop meeting and transcribe** without switching windows. **Open Meetings** hides prior

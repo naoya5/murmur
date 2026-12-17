@@ -378,6 +378,11 @@ pub struct MeetingsText {
     pub open_settings: &'static str,
     pub unsupported_title: &'static str,
     pub unsupported_body: &'static str,
+    pub active_title: &'static str,
+    pub active_local: &'static str,
+    pub active_transcript: &'static str,
+    pub active_preview_off: &'static str,
+    pub active_preview_help: &'static str,
     pub preview_on: &'static str,
     pub preview_off: &'static str,
     pub preview_title: &'static str,
@@ -812,6 +817,23 @@ impl Strings {
                 Locale::Ja => "1 時間の上限で停止しました".to_owned(),
             },
         }
+    }
+
+    /// Accessible name for the floating return-to-recording control.
+    pub fn meeting_return_to_live(&self, clock: &str, lost: Option<Source>) -> String {
+        let name = pick(
+            self.locale.tight(),
+            "Open ongoing meeting recording",
+            "録音中の会議を開く",
+        );
+        let name = format!("{name} ({clock})");
+        if let Some(source) = lost {
+            return format!(
+                "{name}. {}",
+                self.meeting_notice(Notice::SourceLost(source))
+            );
+        }
+        name
     }
 
     /// What a coarse notice says, as a toast.
@@ -1285,6 +1307,11 @@ pub static EN: Strings = Strings {
         unsupported_title: "Meetings needs macOS 15",
         unsupported_body: "This Mac cannot capture its own audio for Meetings, so the feature is \
                            unavailable here. Dictation works as before.",
+        active_title: "Live meeting",
+        active_local: "Recording and transcription stay on this Mac.",
+        active_transcript: "Transcript preview",
+        active_preview_off: "Live captions are off",
+        active_preview_help: "You can show recent speech now. The full transcript is made after you stop.",
         preview_on: "Show live captions",
         preview_off: "Hide captions",
         preview_title: "Live preview · Recent speech only. The full transcript is made after you stop.",
@@ -1675,6 +1702,11 @@ pub static JA: Strings = Strings {
         open_settings: "設定を開く",
         unsupported_title: "会議には macOS 15 が必要です",
         unsupported_body: "この Mac では会議のために音を録れないため、この機能は使えません。音声入力はこれまで通り動きます。",
+        active_title: "会議セッション",
+        active_local: "録音と文字起こしは、このMacの中だけで行います。",
+        active_transcript: "文字起こしのプレビュー",
+        active_preview_off: "ライブ字幕はオフです",
+        active_preview_help: "直近の発言だけをプレビューできます。全文は録音停止後に文字起こしします。",
         preview_on: "ライブ字幕を表示",
         preview_off: "字幕を閉じる",
         preview_title: "仮の字幕 · 直近の発言のみ表示します。録音停止後に全体を文字起こしします。",
