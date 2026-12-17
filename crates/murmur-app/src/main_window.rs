@@ -156,6 +156,7 @@ pub struct Main {
     /// A suggestion can be opened during screen sharing. Do not render the library until
     /// the user explicitly shows it or navigates away.
     pub(crate) meeting_records_hidden: bool,
+    meeting_edge: crate::meeting_edge::Edge,
     /// The id of the next toast.
     next_toast: u64,
 }
@@ -218,6 +219,7 @@ impl Main {
             confirm: None,
             next_toast: 0,
             meeting_records_hidden: false,
+            meeting_edge: Default::default(),
         }
     }
 
@@ -307,6 +309,7 @@ impl Main {
         }
         self.meeting_records_hidden = false;
         self.tab = tab;
+        self.sync_meeting_edge();
         // A screen that reads the runtime shows what it reads now, not what it read at launch.
         self.refresh();
     }
@@ -397,6 +400,7 @@ impl Main {
         }
         self.settings = settings.clone();
         self.strings = crate::i18n::for_ui_language(settings.ui_language);
+        self.sync_meeting_edge();
         // Turning the experiment off hides its row: a window showing it returns to a screen that
         // exists rather than an empty one.
         self.keep_tab_reachable();
@@ -486,6 +490,7 @@ impl Main {
     /// Re-reads only the Meetings screen: the snapshot is memory, the turns are one short query.
     /// Called at most a few times a second by `RuneHost::meetings_changed`.
     pub fn meetings_changed(&mut self) {
+        self.sync_meeting_edge();
         let Some(services) = self.services.clone() else {
             return;
         };
@@ -548,6 +553,32 @@ impl Main {
     /// activation; a later snapshot with a selected record must not reveal it.
     pub(crate) fn open_meeting_suggestion(&mut self) {
         if self.settings.meeting_app_suggestions {
+            self.open_private_meetings();
+        }
+    }
+
+    pub(crate) fn meeting_window_focus(&mut self, focused: bool, _: &mut rune::Tx) {
+        self.meeting_edge.set_focused(focused);
+        self.sync_meeting_edge();
+    }
+
+    fn sync_meeting_edge(&mut self) {
+        let activity = self
+            .settings
+            .meetings_enabled
+            .then(|| self.meetings().and_then(|m| m.activity()))
+            .flatten();
+        let handle = self.handle();
+        let meetings_tab = self.tab() == Tab::Meetings;
+        self.meeting_edge
+            .sync(handle, activity, meetings_tab, self.strings);
+    }
+
+    pub(crate) fn open_live_meeting(&mut self, expected: murmur_core::meetings::Generation) {
+        use murmur_runtime::meetings::Activity;
+        if matches!(self.meetings().and_then(|m| m.activity()),
+            Some(Activity::Recording { generation, .. }) if expected == generation)
+        {
             self.open_private_meetings();
         }
     }

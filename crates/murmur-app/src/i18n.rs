@@ -814,6 +814,23 @@ impl Strings {
         }
     }
 
+    /// Accessible name for the floating return-to-recording control.
+    pub fn meeting_return_to_live(&self, clock: &str, lost: Option<Source>) -> String {
+        let name = pick(
+            self.locale.tight(),
+            "Open ongoing meeting recording",
+            "録音中の会議を開く",
+        );
+        let name = format!("{name} ({clock})");
+        if let Some(source) = lost {
+            return format!(
+                "{name}. {}",
+                self.meeting_notice(Notice::SourceLost(source))
+            );
+        }
+        name
+    }
+
     /// What a coarse notice says, as a toast.
     pub fn meeting_notice(&self, notice: Notice) -> String {
         let ja = self.locale.tight();

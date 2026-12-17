@@ -878,6 +878,15 @@ fn opening_from_the_tray_shields_recordings_without_enabling_suggestions() {
 }
 
 #[test]
+fn a_stale_live_indicator_cannot_open_the_meeting_history() {
+    let mut screen = meetings_screen("stale-live-indicator", true, false, SIZE);
+    screen.update(|main| main.open_live_meeting(murmur_core::meetings::Generation(42)));
+    assert_eq!(screen.rt.state.tab(), Tab::Home);
+    assert!(!screen.rt.state.meeting_records_hidden);
+    assert!(!screen.services.paths().meetings.exists());
+}
+
+#[test]
 fn enabling_the_experiment_adds_the_row_and_the_notice() {
     let mut screen = meetings_screen("meetings-on", true, false, SIZE);
     assert!(screen.has("nav-meetings"), "the row is there now");
