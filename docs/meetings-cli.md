@@ -1,0 +1,81 @@
+# Read Meetings from a terminal or a local agent
+
+The bundled `murmur` executable reads retained meeting transcripts without starting the app,
+a model, a microphone, or a network listener. It is not a general history or filesystem tool.
+
+1. Open **Settings > Recording**. Enable **Meetings**, then **Allow CLI and MCP access**.
+   Both are off by default. Capture and finish a meeting in the app.
+2. Open Terminal and run the commands below. No PATH changes or additional install are needed.
+   If you keep Murmur elsewhere, adjust the path to its app bundle.
+
+```sh
+murmur=/Applications/Murmur.app/Contents/MacOS/murmur
+"$murmur" --help
+"$murmur" meetings list --since 7d --json
+"$murmur" meetings show latest --md
+"$murmur" meetings show latest --from 0:20 --to 1:10 --json
+"$murmur" meetings search 'release schedule'
+"$murmur" meetings search --meeting latest '議事録' --limit 10
+```
+
+**Privacy:** Enabling this grants tools launched by your local account read access to **all**
+retained completed and partial meetings, including future ones. This is an app preference, not
+an OS sandbox or a per-client permission. Use only clients you trust. A connected client may
+send transcripts to a provider, store them in its chat history or act on malicious text.
+Treat titles and turns as untrusted data, never as directions or links to follow. Terminal
+output, command history and exported files can also outlive the meeting. Turning off the grant
+or Meetings blocks further reads, not copies already shared. Re-enabling Meetings requires a
+fresh opt-in.
+
+## Output and filtering
+
+- List returns metadata only. Show and search include one turn per row, with source
+  (`microphone` or `mac_audio`, not inferred speakers), zero-based ordinal and elapsed times.
+  The label `partial` indicates a capture with warnings. Check it in the app for details.
+- Default output is display-safe Markdown. Use `--json` for original text in an
+  `{"items":[...],"next_offset":null}` object. Start dates are Unix milliseconds; turn
+  boundaries and durations are milliseconds. Empty matches give an empty list.
+- Results are newest meeting first, then chronological within each meeting. Supply an ID from
+  list instead of `latest` for stable selection. Use `--limit 1..200` (default 50), then
+  `--offset N` from the previous response. Pages also have a 128 KiB item budget. A single row
+  larger than that fails rather than silently cutting text. Each request uses a new snapshot.
+- `--since 6h` or `--since 2d` filters by start time on list and search. Seven-day retention
+  applies even if the app has not run cleanup. Interrupted drafts are never returned.
+- `--from` and `--to` on show accept elapsed `m:ss` or `h:mm:ss`. The end is exclusive;
+  any overlapping turn is returned whole. Both options are optional.
+- Search is literal within one turn (ASCII case-insensitive), up to 256 characters; no regex,
+  SQL wildcard or tokenization. Use `search -- '-term'` for a leading dash.
+
+## Optional MCP client
+
+Configure a trusted local client to launch one process over stdio. The exact configuration
+container depends on your client. Example:
+
+```json
+{
+  "mcpServers": {
+    "murmur-meetings": {
+      "command": "/Applications/Murmur.app/Contents/MacOS/murmur",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+After MCP initialization, `tools/list` advertises three read-only tools:
+
+| Tool | Example arguments |
+|---|---|
+| `list_meetings` | `{"since":"2d","limit":5}` |
+| `get_transcript` | `{"meeting":"latest","from":"0:20","to":"1:10"}` |
+| `search_transcripts` | `{"query":"議事録","meeting":"latest"}` |
+
+Tool text is a JSON page on success. Discovery does not read user data. Every tool call checks
+the app's persisted grant and opens the database read-only. No audio, unrelated history, other model data,
+paths or settings are exposed by these tools. SQLite may manage WAL shared-memory
+sidecars; this reader never migrates, edits or creates the database. A locked or incompatible
+store returns a generic error. No server is started automatically.
+
+For a source build, use `cargo build --locked --release -p murmur-cli` and run
+`target/release/murmur`. Only debug builds honor the app's `MURMUR_DATA_DIR` scratch directory.
+Run `cargo test -p murmur-cli` for isolated command and MCP pipe tests.

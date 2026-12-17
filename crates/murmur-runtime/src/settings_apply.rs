@@ -59,6 +59,8 @@ pub fn update(
         next.meeting_app_suggestions = false;
     }
     next.schema_version = old.schema_version;
+    // Re-enabling Meetings must never silently restore agent access.
+    next.meetings_agent_access &= old.meetings_enabled && next.meetings_enabled;
     let mut first_error = None;
     let keys = old.diff(&next);
     for &key in &keys {
@@ -415,6 +417,8 @@ fn apply(
         SettingKey::RefineLists => Ok(()),
         // The shell starts or drops its focus sampler after the settings are durable.
         SettingKey::MeetingAppSuggestions => Ok(()),
+        // No service to start: standalone clients check the persisted choice on every call.
+        SettingKey::MeetingsAgentAccess => Ok(()),
         // Meetings (experimental). The coordinator owns the transition: on, it scans and cleans
         // old drafts; off, it stops a live capture, keeps committed records and hides the tab.
         // No permission prompt and no folder is created here.

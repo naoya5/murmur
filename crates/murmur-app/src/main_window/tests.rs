@@ -902,6 +902,25 @@ fn a_saved_meeting_lists_its_turns_and_copies_them() {
 }
 
 #[test]
+fn cli_access_is_separate_and_disabling_meetings_revokes_it() {
+    let mut screen = meetings_screen("agent-access", true, true, (980.0, 1_600.0));
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::JA.settings.recording));
+    assert!(!screen.services.settings().meetings_agent_access);
+    screen.press("settings-meetings-agent-access");
+    screen.settle();
+    assert!(screen.services.settings().meetings_agent_access);
+    screen.press("settings-meetings");
+    screen.settle();
+    assert!(!screen.services.settings().meetings_agent_access);
+    assert!(!screen.has("settings-meetings-agent-access"));
+    screen.press("settings-meetings");
+    screen.settle();
+    assert!(screen.has("settings-meetings-agent-access"));
+    assert!(!screen.services.settings().meetings_agent_access);
+}
+
+#[test]
 fn deleting_a_meeting_asks_first_and_then_removes_it() {
     let mut screen = meetings_screen("meetings-delete", true, false, (980.0, 900.0));
     let id = seed_meeting(&screen, 3);

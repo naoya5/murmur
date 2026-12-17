@@ -2354,6 +2354,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "murmur-cli"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "murmur-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "murmur-core"
 version = "0.2.0"
 dependencies = [

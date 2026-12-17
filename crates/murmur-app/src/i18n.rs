@@ -322,6 +322,8 @@ pub struct SettingsText {
     pub clean_start_failed: &'static str,
     pub translate_note: &'static str,
     pub meetings: &'static str,
+    pub meetings_agent_access: &'static str,
+    pub meetings_agent_access_hint: &'static str,
     pub meetings_hint: &'static str,
     pub suggestion: &'static str,
     pub suggestion_hint: &'static str,
@@ -1216,6 +1218,8 @@ pub static EN: Strings = Strings {
         meetings: "Meetings",
         suggestion: "Suggest recording in meeting apps",
         suggestion_hint: "Checks only whether Zoom, Teams or FaceTime is in front. No call detection or automatic recording.",
+        meetings_agent_access: "Allow CLI and MCP access",
+        meetings_agent_access_hint: "Local clients can read all saved meeting transcripts. An agent may send them to its provider. Turning off Meetings revokes access.",
         meetings_hint: "Record your microphone and this Mac's audio on one timeline, then \
                         transcribe it here. macOS 15 or later; nothing leaves this Mac.",
         meetings_note: "Off until you turn it on, and nothing is recorded until you press Start in \
@@ -1619,6 +1623,8 @@ pub static JA: Strings = Strings {
         suggestion: "会議アプリで録音を提案",
         suggestion_hint: "Zoom・Teams・FaceTime のいずれかが最前面のときに提案します。通話の検出や自動録音はしません。",
         meetings_hint: "マイクとこの Mac の音を 1 本の時間軸で録り、あとから文字起こしします。macOS 15 以降。音はこの Mac から出ません。",
+        meetings_agent_access: "CLI・MCP からの読み取りを許可",
+        meetings_agent_access_hint: "この Mac のクライアントが保存済みの全会議の文字起こしを読めます。エージェントが外部に送信する場合があります。会議をオフにすると許可も解除されます。",
         meetings_note: "オンにするまで動かず、会議の画面で「録音を開始」を押して注意書きに同意するまで録音しません。オフにすると画面は消え、保存済みの録音は残ります。録音中なら停止し、録れた分は中断した録音として残します。",
     },
     meetings: MeetingsText {
