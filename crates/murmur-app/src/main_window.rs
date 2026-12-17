@@ -547,7 +547,14 @@ impl Main {
     /// Open the existing notice, not Start. Apply the shield before requesting window
     /// activation; a later snapshot with a selected record must not reveal it.
     pub(crate) fn open_meeting_suggestion(&mut self) {
-        if !self.settings.meetings_enabled || !self.settings.meeting_app_suggestions {
+        if self.settings.meeting_app_suggestions {
+            self.open_private_meetings();
+        }
+    }
+
+    /// A tray action can run during screen sharing, even with suggestions switched off.
+    pub(crate) fn open_private_meetings(&mut self) {
+        if !self.settings.meetings_enabled {
             return;
         }
         self.dismiss();

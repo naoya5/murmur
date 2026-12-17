@@ -858,6 +858,26 @@ fn suggestion_shows_only_the_notice_until_the_user_reveals_recordings() {
 }
 
 #[test]
+fn opening_from_the_tray_shields_recordings_without_enabling_suggestions() {
+    let mut screen = meetings_screen("tray-shield", true, false, (980.0, 900.0));
+    let id = seed_meeting(&screen, 5);
+    screen.update(move |main| main.meetings_select(Some(id)));
+    screen.press("nav-meetings");
+    assert!(screen.text().contains("the local side"));
+    screen.press("nav-settings");
+    assert!(!screen.services.settings().meeting_app_suggestions);
+    screen.update(Main::open_private_meetings);
+    screen.update(Main::reload);
+    screen.settle();
+    assert!(screen.has("screen-meetings"));
+    assert!(!screen.text().contains("the local side"));
+    assert!(!screen.has("meetings-copy"));
+    assert!(screen.services.meetings().unwrap().can_suggest());
+    screen.press("meeting-show-recordings");
+    assert!(screen.text().contains("the local side"));
+}
+
+#[test]
 fn enabling_the_experiment_adds_the_row_and_the_notice() {
     let mut screen = meetings_screen("meetings-on", true, false, SIZE);
     assert!(screen.has("nav-meetings"), "the row is there now");

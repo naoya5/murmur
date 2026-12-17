@@ -267,18 +267,11 @@ fn on_tray_action(action: TrayAction, host: &Arc<RuneHost>, services: &Arc<App>)
                 });
             }
         }
-        TrayAction::OpenMeetings => {
-            host.show_main();
-            host.open_meetings();
-        }
-        TrayAction::StopMeeting => {
-            // The menu's Stop: the same call the screen's button makes, then the window shows the
-            // transcription it started.
+        TrayAction::OpenMeetings => host.open_meetings(),
+        TrayAction::StopMeeting(generation) => {
+            // Keep the current app frontmost: Stop must not expose a transcript mid-call.
             if let Some(meetings) = services.meetings() {
-                if meetings.live() {
-                    meetings.stop();
-                }
-                host.open_meetings();
+                meetings.stop_recording(generation);
             }
         }
         TrayAction::SetLanguage(language) => {

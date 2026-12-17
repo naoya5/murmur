@@ -429,6 +429,80 @@ fn a_seal_without_sound_keeps_no_record() {
 }
 
 #[test]
+fn live_status_is_private_and_a_stale_menu_cannot_stop_a_new_recording() {
+    let root = temp_root("tray-clock");
+    let (owner, _) = coordinator(&root, true);
+    assert_eq!(owner.activity(), None);
+    owner.set_enabled(true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let manifest = draft(&owner.scratch, &id, 1_000, 0);
+    let old = owner.lock().machine.generation();
+    owner
+        .lock()
+        .machine
+        .step(
+            old,
+            meetings::Event::Start {
+                id: MeetingId(1),
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    let current = owner.lock().machine.generation();
+    assert_eq!(owner.activity(), Some(Activity::Opening));
+    owner.stop_recording(current);
+    assert_eq!(owner.activity(), Some(Activity::Opening));
+    {
+        let mut inner = owner.lock();
+        for source in Source::ALL {
+            inner
+                .machine
+                .step(current, meetings::Event::SourceReady { source })
+                .unwrap();
+        }
+        inner.session = Some(Session {
+            id,
+            mic: None,
+            mac: None,
+            manifest,
+            lease: None,
+            started_at: Instant::now() - Duration::from_secs(12),
+            ticking: Arc::default(),
+            ticker: None,
+            preview: None,
+        });
+    }
+    owner.stop_recording(old);
+    assert!(matches!(owner.activity(), Some(Activity::Recording {
+        generation, elapsed_secs: 12.., lost: None
+    }) if generation == current));
+    owner
+        .lock()
+        .machine
+        .step(
+            current,
+            meetings::Event::SourceLost {
+                source: Source::MacAudio,
+                at_ms: 12_000,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        owner.activity(),
+        Some(Activity::Recording {
+            lost: Some(Source::MacAudio),
+            ..
+        })
+    ));
+    // Seal inline for a deterministic test: no device, no model and no work left running.
+    owner.stop_if(None, true, Some(current));
+    assert_eq!(owner.activity(), None);
+    owner.set_enabled(false);
+    assert_eq!(owner.activity(), None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn stopping_when_nothing_runs_changes_nothing() {
     let root = temp_root("stop-idle");
     let (meetings, _store) = coordinator(&root, true);

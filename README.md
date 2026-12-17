@@ -126,6 +126,11 @@ sound checks playback capture before the microphone opens. Use headphones: all M
 including notifications, is recorded separately from the microphone. If the check fails, allow
 system audio recording under **System Settings > Privacy & Security**, then try again.
 
+While recording, the menu bar shows a dot and the elapsed time. A warning replaces
+the dot if a source drops out. Open the menu to see which source stopped or choose
+**Stop meeting and transcribe** without switching windows. **Open Meetings** hides prior
+recordings until you reveal them or leave the tab.
+
 Choose **Stop and transcribe** within an hour. Successful transcription removes the audio.
 After an interruption, re-open Meetings and retry from the audio that made it to disk. Cleanup
 runs when you enable Meetings or launch with it on: unfinished audio older than 24 hours and

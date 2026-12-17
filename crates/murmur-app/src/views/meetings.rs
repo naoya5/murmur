@@ -215,7 +215,7 @@ fn live_card(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
         State::Idle => s.meetings.state_idle,
         State::Starting => s.meetings.state_opening,
         State::Recording => s.meetings.state_recording,
-        State::Stopping => s.meetings.state_idle,
+        State::Stopping => s.meetings.state_stopping,
         State::Processing => s.meetings.state_processing,
         State::Interrupted => s.meetings.state_idle,
     };

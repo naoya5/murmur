@@ -112,6 +112,19 @@ impl Notice {
     }
 }
 
+/// The status of ongoing work, without library rows, transcripts or a meeting title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    Opening,
+    Recording {
+        generation: Generation,
+        elapsed_secs: u64,
+        lost: Option<Source>,
+    },
+    Stopping,
+    Processing,
+}
+
 /// Everything the Meetings screen draws, read in one go from memory.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -264,6 +277,27 @@ impl Meetings {
     /// Whether a capture is running right now (the tray's Stop item).
     pub fn live(&self) -> bool {
         self.lock().machine.state().is_live()
+    }
+
+    /// A compact clock for the menu bar. Only show a recording after both sources opened.
+    pub fn activity(&self) -> Option<Activity> {
+        let inner = self.lock();
+        if !inner.enabled || !inner.supported {
+            return None;
+        }
+        match inner.machine.state() {
+            State::Starting => Some(Activity::Opening),
+            State::Recording => Some(Activity::Recording {
+                generation: inner.machine.generation(),
+                elapsed_secs: inner.session.as_ref()?.started_at.elapsed().as_secs(),
+                lost: Source::ALL.into_iter().find(|&source| {
+                    inner.machine.source_state(source) == meetings::SourceState::Failed
+                }),
+            }),
+            State::Stopping => Some(Activity::Stopping),
+            State::Processing => Some(Activity::Processing),
+            State::Off | State::Idle | State::Interrupted => None,
+        }
     }
 
     /// No transcript or recording list to clone on a focus check.
@@ -922,12 +956,29 @@ impl Meetings {
         self.stop_with(None, false);
     }
 
+    /// A menu may remain open across a stop and restart. Check its generation under
+    /// the same lock that takes the session so a stale command cannot stop the next capture.
+    pub fn stop_recording(&self, generation: Generation) {
+        self.stop_if(None, false, Some(generation));
+    }
+
     /// Stops the capture. `reason` is `Some` when the run ends for a reason other than the
     /// button (a disable, a quit): the audio is still kept, as an interrupted draft. `inline`
     /// seals on this thread (a blocking context that must not return before the audio is safe).
     fn stop_with(&self, reason: Option<ErrorCode>, inline: bool) {
+        self.stop_if(reason, inline, None);
+    }
+
+    fn stop_if(&self, reason: Option<ErrorCode>, inline: bool, expected: Option<Generation>) {
         let (session, generation) = {
             let mut inner = self.lock();
+            if let Some(expected) = expected
+                && (!inner.enabled
+                    || inner.machine.state() != State::Recording
+                    || inner.machine.generation() != expected)
+            {
+                return;
+            }
             if matches!(inner.machine.state(), State::Starting | State::Recording) {
                 let generation = inner.machine.generation();
                 let _ = inner.machine.step(generation, meetings::Event::Stop);
