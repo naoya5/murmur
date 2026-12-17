@@ -624,7 +624,7 @@ fn detail_pane(
             |main: &mut Main| main.library.full = !main.library.full,
         ));
     }
-    for turn in &detail.turns {
+    for (ordinal, turn) in detail.turns.iter().enumerate() {
         if !main.library.full
             && query
                 .as_ref()
@@ -634,7 +634,7 @@ fn detail_pane(
         }
         turns = turns.child(
             col()
-                .key("meetings-turn")
+                .key(format!("meetings-turn-{ordinal}"))
                 .w_full()
                 .gap(2.0)
                 .child(
@@ -685,6 +685,8 @@ fn detail_pane(
     }
     let mut actions = row()
         .key("meetings-detail-actions")
+        .w_full()
+        .flex_wrap()
         .gap(space::S2)
         .items_center();
     if summary.state != RecordState::Interrupted {
@@ -701,7 +703,7 @@ fn detail_pane(
                 )
                 .label(s.meetings.copy),
             )
-            .child(library::export_button(main, t, summary));
+            .children(library::export_buttons(main, t, summary));
         turns = col()
             .gap(space::S2)
             .child(
