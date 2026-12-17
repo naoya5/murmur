@@ -134,6 +134,7 @@ pub struct Main {
     snapshot: Option<Snapshot>,
     /// The history screen's own state: its search field, its page and its expanded rows.
     pub history: history::State,
+    pub library: meetings::Library,
     /// The dictionary screen's draft entry.
     pub dictionary: dictionary::State,
     /// The models screen's per-model download errors.
@@ -202,6 +203,7 @@ impl Main {
             settings,
             snapshot: None,
             history: history::State::default(),
+            library: meetings::Library::default(),
             dictionary: dictionary::State::default(),
             models: models::State::default(),
             settings_ui: settings::State::default(),
@@ -296,6 +298,9 @@ impl Main {
         if self.tab == tab {
             return;
         }
+        if self.tab == Tab::Meetings {
+            self.library.clear();
+        }
         self.tab = tab;
         // A screen that reads the runtime shows what it reads now, not what it read at launch.
         self.refresh();
@@ -382,6 +387,9 @@ impl Main {
 
     /// Takes new settings the runtime published (`RuntimeHost::settings_changed`).
     pub fn settings_changed(&mut self, settings: &Settings) {
+        if !settings.meetings_enabled {
+            self.library.clear();
+        }
         self.settings = settings.clone();
         self.strings = crate::i18n::for_ui_language(settings.ui_language);
         // Turning the experiment off hides its row: a window showing it returns to a screen that
@@ -489,10 +497,21 @@ impl Main {
     /// Takes a Meetings view the runtime just produced.
     pub fn apply_meetings(&mut self, view: Option<views::MeetingView>) {
         let notice = view.as_ref().and_then(|view| view.snapshot.notice);
+        // A live meter tick never reruns a transcript query. A changed library does.
+        let refresh_search = self.library.active()
+            && self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.meetings.as_ref())
+                .map(|v| &v.snapshot.records)
+                != view.as_ref().map(|v| &v.snapshot.records);
         match &mut self.snapshot {
             Some(snapshot) => snapshot.meetings = view,
             // No snapshot yet: read everything, which builds one.
             None => self.refresh(),
+        }
+        if refresh_search {
+            self.search_meetings();
         }
         // A new notice becomes a toast once; the runtime drops it so the next push is silent.
         if let Some(notice) = notice
@@ -567,6 +586,10 @@ impl Main {
     pub fn meetings_delete(&mut self, id: String) {
         if let Some(meetings) = self.meetings() {
             meetings.delete(&id);
+            // Results can include a recording older than the recent snapshot.
+            if self.library.active() {
+                self.search_meetings();
+            }
             self.meetings_changed();
         }
     }

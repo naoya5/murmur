@@ -9,6 +9,9 @@
 //! Layout: the notice and the live card above, then the recordings on the left and the selected
 //! transcript on the right, each in its own scroll area, so 980x660 keeps Stop and Copy reachable.
 
+mod library;
+pub use library::Library;
+
 use murmur_core::meetings::Summary;
 use murmur_core::meetings::{self as core_meetings, RecordState, State};
 use murmur_runtime::meetings::Snapshot;
@@ -319,18 +322,17 @@ fn warnings_card(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
 /// The recordings on the left and the selected transcript on the right.
 fn records(main: &Main, t: Tokens, snapshot: &Snapshot, view: &crate::views::MeetingView) -> El {
     let s = main.t();
-    let list = if snapshot.records.is_empty() {
-        ui::padded_panel(t).child(ui::empty_state(
-            t,
-            s.meetings.empty_title.to_owned(),
-            Some(s.meetings.empty_body),
-        ))
+    let records = main.library.rows(snapshot);
+    let selected = records.iter().find_map(|(summary, _)| {
+        (snapshot.selected.as_deref() == Some(summary.id.as_str())).then_some(*summary)
+    });
+    let list = if records.is_empty() {
+        main.library.empty(main, t)
     } else {
-        let rows: Vec<El> = snapshot
-            .records
-            .iter()
+        let rows: Vec<El> = records
+            .into_iter()
             .enumerate()
-            .map(|(index, record)| record_row(main, t, snapshot, record, index))
+            .map(|(index, (record, first))| record_row(main, t, snapshot, record, index, first))
             .collect();
         col()
             .key("meetings-list")
@@ -340,7 +342,7 @@ fn records(main: &Main, t: Tokens, snapshot: &Snapshot, view: &crate::views::Mee
             .scroll(rune::ScrollSpec::default())
             .child(ui::panel(t).children(rows))
     };
-    let detail = detail_pane(main, t, snapshot, view);
+    let detail = detail_pane(main, t, selected, view);
     row()
         .key("meetings-body")
         .w_full()
@@ -356,6 +358,7 @@ fn records(main: &Main, t: Tokens, snapshot: &Snapshot, view: &crate::views::Mee
                 .min_h(0.0)
                 .gap(space::S2)
                 .child(ui::section_header(t, s.meetings.list_title))
+                .child(library::search_bar(main, t))
                 .child(list),
         )
         .child(
@@ -372,11 +375,20 @@ fn records(main: &Main, t: Tokens, snapshot: &Snapshot, view: &crate::views::Mee
 }
 
 /// One recording: when, how long, how it ended, and how many turns it holds.
-fn record_row(main: &Main, t: Tokens, snapshot: &Snapshot, record: &Summary, index: usize) -> El {
+fn record_row(
+    main: &Main,
+    t: Tokens,
+    snapshot: &Snapshot,
+    record: &Summary,
+    index: usize,
+    first: Option<u64>,
+) -> El {
     let s = main.t();
     let ja = s.locale.tight();
     let selected = snapshot.selected.as_deref() == Some(record.id.as_str());
     let id = record.id.clone();
+    let when = format_when(record.started_at_ms, ja);
+    let title = record.title.as_deref().unwrap_or(&when);
     let status_tone = match record.state {
         RecordState::Ready => Tone::Ok,
         RecordState::Partial => Tone::Warn,
@@ -388,21 +400,16 @@ fn record_row(main: &Main, t: Tokens, snapshot: &Snapshot, record: &Summary, ind
         .items_center()
         .gap(space::S2)
         .child(
-            text(
-                record
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| format_when(record.started_at_ms, ja)),
-            )
-            .key("meetings-row-when")
-            .font(if selected {
-                type_::BODY_STRONG
-            } else {
-                type_::BODY
-            })
-            .color(t.ink)
-            .grow(1.0)
-            .min_w(0.0),
+            text(title.to_owned())
+                .key("meetings-row-when")
+                .font(if selected {
+                    type_::BODY_STRONG
+                } else {
+                    type_::BODY
+                })
+                .color(t.ink)
+                .grow(1.0)
+                .min_w(0.0),
         )
         .child(
             text(format_duration(record.duration_ms, s))
@@ -426,6 +433,14 @@ fn record_row(main: &Main, t: Tokens, snapshot: &Snapshot, record: &Summary, ind
     }) {
         line = line.child(ui::dot(t, crate::theme::DotTone::Warn));
     }
+    let mut caption = s.meeting_turns(record.turns);
+    if record.title.is_some() {
+        caption = format!("{when} · {caption}");
+    }
+    if let Some(frame) = first {
+        let clock = core_meetings::clock(core_meetings::ms_at_frame(frame));
+        caption = format!("{} {clock} · {caption}", s.meetings.match_time);
+    }
     col()
         .key(format!("meetings-row-{index}"))
         .w_full()
@@ -435,17 +450,20 @@ fn record_row(main: &Main, t: Tokens, snapshot: &Snapshot, record: &Summary, ind
         .fill(if selected { t.fill_active } else { t.fill })
         .border(1.0, if selected { t.glass_edge } else { t.hairline })
         .role("button")
-        .label(format_when(record.started_at_ms, ja))
+        .label(format!("{title} {caption}"))
         .focusable(true)
         .hover(if selected {
             t.fill_active
         } else {
             t.fill_hover
         })
-        .on_press(move |main: &mut Main| main.meetings_select(Some(id.clone())))
+        .on_press(move |main: &mut Main| {
+            main.library.full = false;
+            main.meetings_select(Some(id.clone()));
+        })
         .child(line)
         .child(
-            text(s.meeting_turns(record.turns))
+            text(caption)
                 .key("meetings-row-turns")
                 .font(type_::CAPTION)
                 .color(t.ink3),
@@ -456,7 +474,7 @@ fn record_row(main: &Main, t: Tokens, snapshot: &Snapshot, record: &Summary, ind
 fn detail_pane(
     main: &Main,
     t: Tokens,
-    snapshot: &Snapshot,
+    selected: Option<&Summary>,
     view: &crate::views::MeetingView,
 ) -> El {
     let s = main.t();
@@ -469,13 +487,10 @@ fn detail_pane(
                 .wrap(),
         )
     };
-    let (Some(summary), Some(detail)) = (
-        snapshot
-            .records
-            .iter()
-            .find(|record| snapshot.selected.as_deref() == Some(record.id.as_str())),
-        view.detail.as_ref(),
-    ) else {
+    let Some((summary, detail)) = selected
+        .zip(view.detail.as_ref())
+        .filter(|(summary, detail)| summary.id == detail.summary.id)
+    else {
         return col()
             .key("meetings-detail")
             .w_full()
@@ -483,10 +498,32 @@ fn detail_pane(
             .min_h(0.0)
             .child(empty());
     };
-    let ja = s.locale.tight();
+    let snapshot = &view.snapshot;
     let id = summary.id.clone();
     let mut turns = col().key("meetings-turns").w_full().gap(space::S2);
+    let query = main.library.turn_query(&id);
+    if query.is_some() {
+        turns = turns.child(ui::button(
+            t,
+            "meetings-toggle-matches",
+            if main.library.full {
+                s.meetings.matches_only
+            } else {
+                s.meetings.full_text
+            },
+            false,
+            false,
+            |main: &mut Main| main.library.full = !main.library.full,
+        ));
+    }
     for turn in &detail.turns {
+        if !main.library.full
+            && query
+                .as_ref()
+                .is_some_and(|q| !turn.text.to_ascii_lowercase().contains(q))
+        {
+            continue;
+        }
         turns = turns.child(
             col()
                 .key("meetings-turn")
@@ -527,11 +564,15 @@ fn detail_pane(
     }
     if detail.turns.is_empty() {
         turns = turns.child(
-            text(s.meetings.detail_empty.to_owned())
-                .key("meetings-detail-none")
-                .font(type_::SMALL)
-                .color(t.ink3)
-                .wrap(),
+            text(if summary.state == RecordState::Interrupted {
+                s.meeting_status(summary.state)
+            } else {
+                s.meetings.no_turns
+            })
+            .key("meetings-detail-none")
+            .font(type_::SMALL)
+            .color(t.ink3)
+            .wrap(),
         );
     }
     let mut actions = row()
@@ -540,14 +581,29 @@ fn detail_pane(
         .items_center();
     if summary.state != RecordState::Interrupted {
         let target = id.clone();
-        actions = actions.child(ui::button(
-            t,
-            "meetings-copy",
-            s.meetings.copy,
-            false,
-            false,
-            move |main: &mut Main| main.meetings_copy(target.clone()),
-        ));
+        actions = actions
+            .child(
+                ui::button(
+                    t,
+                    "meetings-copy",
+                    s.common.copy,
+                    false,
+                    false,
+                    move |main: &mut Main| main.meetings_copy(target.clone()),
+                )
+                .label(s.meetings.copy),
+            )
+            .child(library::export_button(main, t, summary));
+        turns = col()
+            .gap(space::S2)
+            .child(
+                text(s.meetings.export_note)
+                    .key("meetings-export-note")
+                    .font(type_::CAPTION)
+                    .color(t.ink2)
+                    .wrap(),
+            )
+            .child(turns);
     }
     if summary.state == RecordState::Interrupted {
         let retryable = view.retry.as_ref().is_some_and(|check| check.retryable);
@@ -609,7 +665,7 @@ fn detail_pane(
                         .items_center()
                         .gap(space::S2)
                         .child(
-                            text(format_when(summary.started_at_ms, ja))
+                            text(library::local_time(summary.started_at_ms, "%Y-%m-%d %H:%M"))
                                 .key("meetings-detail-when")
                                 .font(type_::BODY_STRONG)
                                 .color(t.ink)

@@ -981,3 +981,86 @@ fn meetings_require_confirmation_and_a_busy_microphone_never_opens_a_second_stre
         assert!(!screen.services.paths().meetings.exists());
     }
 }
+
+#[test]
+fn meetings_search_uses_the_ime_and_saves_only_after_the_dialog() {
+    let mut screen = meetings_screen("library", true, true, SIZE);
+    let id = seed_meeting(&screen, 5);
+    let store = screen.services.store();
+    let mut row = store.meeting(&id).unwrap().unwrap();
+    row.title = Some("Weekly".into());
+    let mut turns = store.meeting_turns(&id).unwrap();
+    turns[1].text = "次の開発の予定".to_owned();
+    store.complete_meeting(&row, &turns).unwrap();
+    seed_meeting(&screen, 3);
+    screen.press("nav-meetings");
+    screen.press("meetings-search");
+    screen
+        .rt
+        .ime(Ime::Preedit("かいはつ".into(), None, Vec::new()));
+    screen.settle();
+    assert!(screen.has("meetings-row-1"), "composition does not filter");
+    screen.rt.ime(Ime::Commit("開発".into()));
+    screen.settle();
+    screen.key(Key::Enter);
+    screen.settle();
+    assert!(!screen.has("meetings-row-1"));
+    assert!(screen.text().contains("0:02"), "first match on the list");
+    screen.press("meetings-row-0");
+    assert!(screen.text().contains("次の開発の予定"));
+    assert!(!screen.text().contains("the local side"));
+    screen.press("meetings-toggle-matches");
+    assert!(screen.text().contains("the local side"));
+    screen.press("meetings-toggle-matches");
+    let path = screen._scratch.path().join("saved.md");
+    screen.press("meetings-export");
+    let (kind, options) = screen.rt.file_dialog().expect("save picker");
+    assert_eq!(kind, rune::FileDialogKind::Save);
+    assert!(
+        options
+            .file_name
+            .as_ref()
+            .is_some_and(|name| name.starts_with("Murmur-") && name.ends_with(".md"))
+    );
+    screen.rt.resolve_file_dialog(None).unwrap();
+    screen.settle();
+    assert!(!path.exists());
+    screen.press("meetings-export");
+    screen.rt.resolve_file_dialog(Some(path.clone())).unwrap();
+    screen.settle();
+    let exported = std::fs::read_to_string(&path).expect("full Japanese Markdown");
+    assert!(exported.contains("the local side"));
+    assert!(exported.contains("[0:02] 相手側 / Mac の出力音"));
+    assert!(exported.contains("次の開発の予定"));
+    screen.press("meetings-delete");
+    screen.press("sheet-confirm");
+    assert!(screen.text().contains(i18n::JA.meetings.no_matches));
+    assert!(!screen.has("meetings-copy"));
+    assert!(path.exists(), "exports have their own lifetime");
+    screen.press("meetings-search");
+    screen.key(Key::Escape);
+    screen.settle();
+    assert!(
+        screen.has("meetings-row-0"),
+        "Escape restores recent meetings"
+    );
+}
+
+#[test]
+fn meetings_search_hides_nonmatching_selection_and_clears_on_navigation() {
+    let mut screen = meetings_screen("library-empty", true, false, SIZE);
+    let id = seed_meeting(&screen, 5);
+    screen.update(|main| main.meetings_select(Some(id)));
+    screen.press("nav-meetings");
+    assert!(screen.has("meetings-export"));
+    screen.press("meetings-search");
+    screen.key(Key::Text("%".to_owned()));
+    screen.press("meetings-find");
+    assert!(screen.text().contains(i18n::EN.meetings.no_matches));
+    assert!(!screen.has("meetings-export"));
+    assert!(!screen.has("meetings-delete"));
+    screen.press("nav-home");
+    screen.press("nav-meetings");
+    assert!(screen.has("meetings-export"));
+    assert!(!screen.rt.state.library.active());
+}

@@ -284,11 +284,7 @@ fn a_retry_check_names_the_part_that_fails() {
 fn the_markdown_orders_the_turns_and_labels_their_source() {
     let root = temp_root("markdown");
     let (meetings, store) = coordinator(&root, true);
-    let manifest = manifest(
-        &uuid::Uuid::new_v4().to_string(),
-        1_700_000_000_000,
-        160_000,
-    );
+    let manifest = manifest(&uuid::Uuid::new_v4().to_string(), wall_now_ms(), 160_000);
     let turns = vec![
         turn(Source::MacAudio, 80_000, 112_000, "the remote side"),
         turn(Source::Microphone, 0, 32_000, "the local side"),
@@ -801,4 +797,134 @@ fn toggling_the_experiment_fences_delayed_permission_and_notice_delivery() {
     assert!(!meetings.take_notice_if(Notice::SystemAudioUnavailable));
     assert_eq!(meetings.snapshot().state, State::Idle);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn meetings_search_is_literal_and_finds_matches_older_than_the_recent_list() {
+    let root = temp_root("library");
+    let (meetings, store) = coordinator(&root, true);
+    meetings.set_enabled(true);
+    let now = wall_now_ms();
+    let oldest = manifest(&uuid::Uuid::new_v4().to_string(), now - 60_000, 160_000);
+    let mut row = finished_row_for(&oldest);
+    row.title = Some("Sprint Review".into());
+    store
+        .insert_meeting(
+            &row,
+            &[
+                turn(Source::MacAudio, 64_000, 96_000, "公開日 80%_"),
+                turn(Source::Microphone, 16_000, 32_000, "公開日の確認"),
+            ],
+        )
+        .unwrap();
+    for n in 0..LIST_LIMIT {
+        let newer = manifest(
+            &uuid::Uuid::new_v4().to_string(),
+            now - i64::from(n),
+            160_000,
+        );
+        store
+            .insert_meeting(&finished_row_for(&newer), &[])
+            .unwrap();
+    }
+    meetings.reload();
+    assert!(meetings.snapshot().records.iter().all(|r| r.id != row.id));
+    let hits = meetings.search(" 公開日 ").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].first_frame, Some(16_000));
+    assert_eq!(meetings.search("%_").unwrap()[0].first_frame, Some(64_000));
+    assert_eq!(meetings.search("REVIEW").unwrap()[0].first_frame, None);
+    let date = local_datetime(oldest.started_at_ms);
+    assert!(
+        meetings
+            .search(&date)
+            .unwrap()
+            .iter()
+            .any(|hit| hit.record.id == row.id)
+    );
+    assert!(meetings.search("  ").unwrap().is_empty());
+    assert!(meetings.search("' OR true").unwrap().is_empty());
+    meetings.set_enabled(false);
+    assert!(meetings.search("公開").unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn meetings_export_never_overwrites_or_resurrects_a_deleted_record() {
+    let root = temp_root("export");
+    let (meetings, store) = coordinator(&root, true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let record = manifest(&id, wall_now_ms(), 160_000);
+    store
+        .insert_meeting(
+            &finished_row_for(&record),
+            &[turn(Source::Microphone, 0, 16_000, "開発")],
+        )
+        .unwrap();
+    let path = root.join("meeting.md");
+    assert_eq!(
+        meetings.export_markdown(&id, true, &path),
+        Err(ExportError::Unavailable)
+    );
+    meetings.set_enabled(true);
+    assert_eq!(
+        meetings.export_markdown(&id, true, &root.join("meeting.sh")),
+        Err(ExportError::InvalidName)
+    );
+    assert!(!path.exists());
+    meetings.export_markdown(&id, true, &path).unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap() == meetings.markdown(&id, true).unwrap());
+    assert_eq!(
+        meetings.export_markdown(&id, false, &path),
+        Err(ExportError::NameTaken)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        let link = root.join("link.md");
+        symlink(&path, &link).unwrap();
+        assert_eq!(
+            meetings.export_markdown(&id, false, &link),
+            Err(ExportError::NameTaken)
+        );
+    }
+    store.delete_meeting(&id).unwrap();
+    let gone = root.join("gone.md");
+    assert_eq!(
+        meetings.export_markdown(&id, true, &gone),
+        Err(ExportError::Unavailable)
+    );
+    assert!(!gone.exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn meetings_expired_since_startup_cannot_be_found_read_or_exported() {
+    let root = temp_root("expired");
+    let (meetings, store) = coordinator(&root, true);
+    meetings.set_enabled(true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let record = manifest(&id, library::cutoff(wall_now_ms()) - 1, 160_000);
+    store
+        .insert_meeting(
+            &finished_row_for(&record),
+            &[turn(Source::Microphone, 0, 16_000, "開発")],
+        )
+        .unwrap();
+    meetings.reload();
+    assert!(meetings.snapshot().records.is_empty());
+    assert!(meetings.search("開発").unwrap().is_empty());
+    assert!(meetings.detail(&id).unwrap().is_none());
+    assert!(meetings.markdown(&id, false).is_err());
+    let path = root.join("expired.md");
+    assert_eq!(
+        meetings.export_markdown(&id, true, &path),
+        Err(ExportError::Unavailable)
+    );
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(root);
 }

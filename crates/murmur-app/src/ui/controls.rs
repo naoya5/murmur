@@ -20,6 +20,20 @@ pub fn button<S: 'static>(
     disabled: bool,
     action: impl Fn(&mut S) + 'static,
 ) -> El {
+    button_tx(t, key, label, primary, disabled, move |state: &mut S, _| {
+        action(state)
+    })
+}
+
+/// A button whose action needs the event transaction, for example to request a native dialog.
+pub fn button_tx<S: 'static>(
+    t: Tokens,
+    key: impl Into<String>,
+    label: impl Into<String>,
+    primary: bool,
+    disabled: bool,
+    action: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
     let (fill, ink) = if primary {
         (t.accent, t.accent_ink)
     } else {
@@ -50,7 +64,7 @@ pub fn button<S: 'static>(
     control = control
         .hover(if primary { t.accent_hi } else { t.fill_hover })
         .press(if primary { t.accent_lo } else { t.fill_active })
-        .on_press(action);
+        .on_press_tx(action);
     control
 }
 

@@ -772,6 +772,45 @@ impl Store {
         Ok(out)
     }
 
+    /// Search all retained meetings, not just the recent list. The only transcript data that
+    /// leaves SQLite is the first matching frame. SQLite lower() folds ASCII; other scripts,
+    /// including Japanese, match literally. No LIKE wildcards, FTS copy or search history.
+    pub fn search_meetings(
+        &self,
+        query: &str,
+        cutoff_ms: i64,
+    ) -> Result<Vec<(MeetingRow, Option<u64>)>, StoreError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(concat!(
+            "WITH hits AS (
+                SELECT meeting_id, MIN(start_frame) AS first_frame
+                FROM meeting_turns WHERE instr(lower(text), lower(?1)) > 0
+                GROUP BY meeting_id
+             )
+             SELECT ",
+            meeting_select_columns!(),
+            ", hits.first_frame FROM meetings LEFT JOIN hits ON hits.meeting_id = meetings.id
+             WHERE started_at_ms >= ?2 AND (hits.first_frame IS NOT NULL
+                OR instr(lower(title), lower(?1)) > 0
+                OR instr(strftime('%Y-%m-%d %H:%M', started_at_ms/1000, 'unixepoch', 'localtime'),
+                         replace(?1, '/', '-')) > 0)
+             ORDER BY started_at_ms DESC, id DESC"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params![query, cutoff_ms], |row| {
+            let frame = row.get::<_, Option<i64>>("first_frame")?.map(to_u64);
+            Ok(meeting_row(row)?.map(|meeting| (meeting, frame)))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
     pub fn meeting(&self, id: &str) -> Result<Option<MeetingRow>, StoreError> {
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(concat!(
