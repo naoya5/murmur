@@ -755,6 +755,12 @@ impl Controller {
             },
         };
         let lease = self.services.mic_lease().try_acquire(holder);
+        // Foreground dictation has priority over the shared cleanup sidecar.
+        if lease.is_some()
+            && let Some(meetings) = self.services.meetings()
+        {
+            meetings.cancel_notes();
+        }
         // A refused start warms nothing and opens nothing: it reports at once.
         let busy = lease.is_none();
         let spool_path = self

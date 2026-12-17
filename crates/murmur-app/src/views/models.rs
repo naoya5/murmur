@@ -2,7 +2,7 @@
 //!
 //! A port of `src/views/Models.tsx`. A download pushes its progress into this window from the
 //! blocking task that runs it (`Main::download_model`), so the meter moves without the UI thread
-//! ever waiting on a socket. The cleanup and translation models appear while either experiment is
+//! ever waiting on a socket. The cleanup and translation models appear while a related experiment is
 //! on, or while one of them still sits on disk to be deleted.
 
 use std::collections::HashMap;
@@ -98,6 +98,7 @@ pub fn view(main: &Main, t: Tokens) -> El {
     let show_refiners = !refiners.is_empty()
         && (main.settings().refine_enabled
             || main.settings().translate_enabled
+            || main.settings().meetings_enabled
             || refiners
                 .iter()
                 .any(|info| info.status.installed || info.status.downloading.is_some()));

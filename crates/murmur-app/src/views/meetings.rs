@@ -11,6 +11,7 @@
 
 mod library;
 pub use library::Library;
+mod notes;
 
 use murmur_core::meetings::Summary;
 use murmur_core::meetings::{self as core_meetings, RecordState, State};
@@ -689,6 +690,14 @@ fn detail_pane(
                         )),
                 )
                 .child(actions)
-                .child(turns),
+                .child(if main.library.active() {
+                    col()
+                        .child(turns)
+                        .child(notes::panel(main, t, detail, view.snapshot.state))
+                } else {
+                    col()
+                        .child(notes::panel(main, t, detail, view.snapshot.state))
+                        .child(turns)
+                }),
         )
 }

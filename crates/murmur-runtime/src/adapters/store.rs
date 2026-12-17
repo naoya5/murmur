@@ -20,6 +20,8 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
+mod meeting_notes;
+
 /// Append-only. Index N holds the SQL that takes `user_version` N to N + 1. Never edit a shipped entry.
 const MIGRATIONS: &[&str] = &[
     // Migration 1: the initial schema (with daily_stats keyed by day number and language).
@@ -101,6 +103,12 @@ const MIGRATIONS: &[&str] = &[
         end_frame INTEGER NOT NULL,
         text TEXT NOT NULL,
         PRIMARY KEY (meeting_id, ordinal)
+    );",
+    // Migration 5: only indexes into the original transcript, no second copy of the words.
+    "CREATE TABLE meeting_notes (
+        meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+        transcript_hash BLOB NOT NULL,
+        citations TEXT NOT NULL
     );",
 ];
 
@@ -827,7 +835,10 @@ impl Store {
 
     /// One record's turns, in stored order.
     pub fn meeting_turns(&self, id: &str) -> Result<Vec<TurnRow>, StoreError> {
-        let conn = self.conn();
+        Self::meeting_turns_on(&self.conn(), id)
+    }
+
+    fn meeting_turns_on(conn: &Connection, id: &str) -> Result<Vec<TurnRow>, StoreError> {
         let mut stmt = conn.prepare_cached(
             "SELECT source, start_frame, end_frame, text FROM meeting_turns
              WHERE meeting_id = ?1 ORDER BY ordinal ASC",

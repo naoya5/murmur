@@ -928,3 +928,83 @@ fn meetings_expired_since_startup_cannot_be_found_read_or_exported() {
     assert!(!path.exists());
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn meeting_notes_are_bound_to_a_transcript_and_follow_retention() {
+    use murmur_core::meeting_notes::{Citation, Kind};
+    let root = temp_root("note-links");
+    let (meetings, store) = coordinator(&root, true);
+    let started_at = wall_now_ms();
+    let row = finished_row_for(&manifest("linked", started_at, 32_000));
+    let turns = [turn(Source::Microphone, 16_000, 32_000, "予算は未定です。")];
+    let citation = Citation {
+        kind: Kind::Question,
+        turn: 0,
+        bytes: 0..turns[0].text.len(),
+    };
+    let token = CancelToken::new();
+    store.insert_meeting(&row, &turns).unwrap();
+    let mut invalid = citation.clone();
+    invalid.turn = 1;
+    assert!(
+        store
+            .save_notes(&row.id, &turns, &[invalid], &token)
+            .is_err()
+    );
+    let mut edited = turns.clone();
+    edited[0].source = Source::MacAudio;
+    assert!(store.save_notes(&row.id, &edited, &[], &token).is_err());
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert!(store.save_notes(&row.id, &turns, &[], &cancelled).is_err());
+    store
+        .save_notes(&row.id, &turns, std::slice::from_ref(&citation), &token)
+        .unwrap();
+    assert!(store.save_notes(&row.id, &turns, &[], &token).is_err());
+    assert!(store.meeting_notes(&row.id, &edited).is_err());
+    let detail = meetings.detail(&row.id).unwrap().unwrap();
+    assert_eq!(detail.notes, notes::Status::Ready(vec![citation]));
+    assert_eq!(detail.turns, turns);
+    assert!(!format!("{detail:?}").contains("予算"));
+    store.purge_meetings_before(started_at + 1).unwrap();
+    assert!(store.meeting_notes(&row.id, &turns).unwrap().is_none());
+    assert!(store.save_notes(&row.id, &turns, &[], &token).is_err());
+    store.insert_meeting(&row, &turns).unwrap();
+    store.save_notes(&row.id, &turns, &[], &token).unwrap();
+    store.delete_meeting(&row.id).unwrap();
+    assert!(store.meeting_notes(&row.id, &turns).unwrap().is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn meeting_notes_are_explicit_cancellable_and_retryable() {
+    let root = temp_root("note-requests");
+    let (meetings, store) = coordinator(&root, true);
+    let row = finished_row_for(&manifest("selected", wall_now_ms(), 32_000));
+    let turns = [turn(Source::Microphone, 16_000, 32_000, "予算は未定です。")];
+    store.insert_meeting(&row, &turns).unwrap();
+    meetings.select(Some(row.id.clone()));
+    assert!(meetings.begin_notes(&row.id).is_none());
+    meetings.set_enabled(true);
+    meetings.select(Some(row.id.clone()));
+    let job = meetings.begin_notes(&row.id).unwrap();
+    assert_eq!(
+        meetings.notes_status(&row.id, &turns),
+        notes::Status::Running
+    );
+    assert!(meetings.begin_notes(&row.id).is_none());
+    meetings.select(None);
+    job.run();
+    assert_eq!(meetings.notes_status(&row.id, &turns), notes::Status::Idle);
+    meetings.select(Some(row.id.clone()));
+    meetings.begin_notes(&row.id).unwrap().run();
+    assert_eq!(
+        meetings.notes_status(&row.id, &turns),
+        notes::Status::Failed(notes::Failure::Unavailable)
+    );
+    let job = meetings.begin_notes(&row.id).unwrap();
+    meetings.set_enabled(false);
+    job.run();
+    assert_eq!(meetings.notes_status(&row.id, &turns), notes::Status::Idle);
+    std::fs::remove_dir_all(root).unwrap();
+}

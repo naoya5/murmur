@@ -1064,3 +1064,73 @@ fn meetings_search_hides_nonmatching_selection_and_clears_on_navigation() {
     assert!(screen.has("meetings-export"));
     assert!(!screen.rt.state.library.active());
 }
+
+#[test]
+fn meeting_notes_offer_the_existing_model_without_enabling_cleanup() {
+    let mut screen = meetings_screen("notes-unavailable", true, true, (980.0, 900.0));
+    let id = seed_meeting(&screen, 1);
+    screen.update(move |main| main.meetings_select(Some(id)));
+    screen.press("nav-meetings");
+    assert!(screen.has("notes-models"));
+    assert!(!screen.has("notes-create"));
+    assert!(screen.has("meetings-copy"));
+    screen.press("notes-models");
+    assert!(screen.has("models-refine-hint"));
+    assert!(!screen.services.settings().refine_enabled);
+}
+
+/// Supply only the existing model and its verified marker from a test directory, and put
+/// the bundled sidecar and its Metal libraries beside the test executable. No live audio,
+/// network, paste or clipboard access. The press goes through the actual Rune hit target.
+#[test]
+#[ignore = "requires MURMUR_TEST_VERIFIED_MODELS and the bundled murmur-llm"]
+fn meeting_notes_with_models_classify_and_reopen_from_the_japanese_detail() {
+    use murmur_core::meeting_notes::Kind;
+    use murmur_runtime::meetings::notes::Status;
+    let mut screen = meetings_screen("notes-local", true, true, (980.0, 900.0));
+    let source = std::path::PathBuf::from(std::env::var_os("MURMUR_TEST_VERIFIED_MODELS").unwrap());
+    let model = murmur_core::catalog::refine_model(RefineKind::Clean);
+    for file in [model.file.to_owned(), format!("{}.verified", model.file)] {
+        std::os::unix::fs::symlink(
+            source.join(&file),
+            screen.services.paths().models.join(&file),
+        )
+        .unwrap();
+    }
+    let id = seed_meeting(&screen, 1);
+    let store = screen.services.store();
+    let mut row = store.meeting(&id).unwrap().unwrap();
+    row.language = Language::Ja;
+    let mut turns = store.meeting_turns(&id).unwrap();
+    turns[0].text =
+        "リリース日は金曜日に決定しました。田中さんが木曜日までに資料を作ります。".to_owned();
+    turns[1].text = "予算はどうしますか？".to_owned();
+    store.complete_meeting(&row, &turns).unwrap();
+    screen.services.meetings().unwrap().reload();
+    screen.update(|main| main.meetings_select(Some(id.clone())));
+    screen.press("nav-meetings");
+    assert!(screen.has("notes-create"));
+    screen.press("notes-create");
+    assert!(screen.has("notes-copy"));
+    assert!(screen.text().contains("0:02 ·"));
+    screen.update(|main| main.meetings_select(None));
+    screen.update(|main| main.meetings_select(Some(id.clone())));
+    assert!(screen.has("notes-copy"));
+    let detail = screen
+        .services
+        .meetings()
+        .unwrap()
+        .detail(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.turns, turns);
+    let Status::Ready(items) = detail.notes else {
+        panic!("no saved notes")
+    };
+    assert_eq!(
+        items.iter().map(|item| item.kind).collect::<Vec<_>>(),
+        Kind::ALL
+    );
+    assert!(!screen.services.settings().refine_enabled);
+    screen.services.refiner().shutdown();
+}

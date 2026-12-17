@@ -89,7 +89,7 @@ Cleanup and translation (experimental) use five columns in `transcripts`: `refin
 `+`) and `refine_ms`. `text` stays what went out. The day totals count `pre_refine_text`, what was spoken. The
 two models are ordinary catalog entries in `models/`.
 
-Meetings (experimental) add the `meetings` and `meeting_turns` tables in `murmur.db` and the folder
+Meetings (experimental) add the `meetings`, `meeting_turns` and `meeting_notes` tables in `murmur.db` and the folder
 `meetings/<uuid>/` with `manifest.json`, `microphone.pcm` and `mac_audio.pcm` (16 kHz mono s16le,
 headerless). A manifest holds the schema version, the times, the language and model the meeting took,
 the per-track frame counts, trim, first and last host timestamps, measured drift and the frame gaps
@@ -217,6 +217,23 @@ one converter thread downsamples to 16 kHz mono s16le, flushes as it goes, compu
 and records a gap where the ring overflowed. The session's origin is the later of the two first
 timestamps (`mach_absolute_time`), and each track's leading frames before it are trimmed, so frame 0
 is the same instant in both files.
+
+**Create notes** is a separate, explicit action on a saved transcript. It uses the bundled
+cleanup sidecar and the installed cleanup model; the cleanup setting need not be on. No
+download, agent, calendar or external action runs on this path. The core's `meeting_notes.rs`
+selects explicit cues in Japanese or English, then asks the model to classify bounded,
+numbered sentences. A label is accepted only if it agrees with the source cue. The transcript
+is untrusted: no generated free text is used, no speaker identity is inferred and timestamps
+always refer to the start of the original turn. Long sentences over the encoded input budget
+are skipped, not truncated. These are reviewable extracts, not a comprehensive summary;
+implicit decisions and questions resolved later still need human review.
+
+The coordinator's `meetings/notes.rs` cancels classification on selection changes, disabling,
+shutdown or a foreground recording. The model runtime keeps its existing idle and cancellation
+policy. Only a complete result is inserted, once. Migration 5 stores a transcript fingerprint and
+source references (turn ordinal, UTF-8 byte range and category), not a second copy of the words.
+Removing or expiring a meeting cascades to its notes. **Copy notes** resolves quotes again and
+does not modify **Copy transcript**. No audio paths or retention rules change.
 
 | Where | Role |
 |---|---|
