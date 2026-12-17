@@ -266,6 +266,12 @@ impl Meetings {
         self.lock().machine.state().is_live()
     }
 
+    /// No transcript or recording list to clone on a focus check.
+    pub fn can_suggest(&self) -> bool {
+        let inner = self.lock();
+        inner.enabled && inner.supported && inner.machine.state().accepts_start()
+    }
+
     pub fn supported(&self) -> bool {
         self.lock().supported
     }

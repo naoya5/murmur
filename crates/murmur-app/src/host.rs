@@ -24,6 +24,7 @@ use murmur_runtime::task;
 use rune::{AppHandle, OverlayHandle, OverlayInput, Tray};
 
 use crate::main_window::Main;
+use crate::meeting_prompt::Suggestions;
 use crate::overlay::{Overlay, configured as overlay_spec};
 use crate::pill::{Pill, wants_japanese};
 use crate::tray::{self, TrayModel};
@@ -50,6 +51,7 @@ pub struct RuneHost {
     tray: Mutex<Option<Arc<Tray>>>,
     /// The pill's UI language, which the tray labels follow. Read from the settings on every push.
     ui_ja: Mutex<bool>,
+    suggestions: Suggestions,
 }
 
 impl RuneHost {
@@ -64,6 +66,7 @@ impl RuneHost {
             overlay_phase: Mutex::new(OverlayPhase::Hidden),
             tray: Mutex::new(None),
             ui_ja: Mutex::new(ui_ja),
+            suggestions: Suggestions::default(),
         }
     }
 
@@ -79,6 +82,7 @@ impl RuneHost {
     /// shell can make one.
     pub fn attach_main(&self, main: AppHandle<Main>) {
         if let Ok(mut slot) = self.main.lock() {
+            self.suggestions.sync(&self.services, &main);
             *slot = Some(main);
         }
         if self.overlay_wanted.load(Ordering::SeqCst)
@@ -278,6 +282,7 @@ impl RuntimeHost for RuneHost {
         }
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
+            self.suggestions.sync(&self.services, &main);
             let settings = settings.clone();
             // The window takes the new settings (its strings move with the UI language) and
             // re-reads what they change: the dictionary hint, the model choice, the refiner's

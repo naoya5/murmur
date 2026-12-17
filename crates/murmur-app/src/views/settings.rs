@@ -765,6 +765,28 @@ fn meetings_group(main: &Main, t: Tokens) -> El {
         ui::toggle(t, on),
         Some(|main: &mut Main| main.toggle_meetings()),
     )];
+    if on
+        && main
+            .snapshot()
+            .and_then(|s| s.meetings.as_ref())
+            .is_some_and(|view| view.snapshot.supported)
+    {
+        let suggest = main.settings().meeting_app_suggestions;
+        rows.push(ui::setting_row(
+            t,
+            "settings-meeting-suggestions",
+            s.settings.suggestion.to_owned(),
+            Some(s.settings.suggestion_hint.to_owned()),
+            None,
+            Some(suggest),
+            ui::toggle(t, suggest),
+            Some(|main: &mut Main| {
+                main.save(|settings| {
+                    settings.meeting_app_suggestions = !settings.meeting_app_suggestions;
+                })
+            }),
+        ));
+    }
     rows.push(ui::note_row(
         t,
         "settings-meetings-note",

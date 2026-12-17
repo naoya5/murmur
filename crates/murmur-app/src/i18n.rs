@@ -323,6 +323,8 @@ pub struct SettingsText {
     pub translate_note: &'static str,
     pub meetings: &'static str,
     pub meetings_hint: &'static str,
+    pub suggestion: &'static str,
+    pub suggestion_hint: &'static str,
     pub meetings_note: &'static str,
 }
 
@@ -331,6 +333,10 @@ pub struct SettingsText {
 pub struct MeetingsText {
     pub title: &'static str,
     pub badge: &'static str,
+    pub show_recordings: &'static str,
+    pub suggestion_open: &'static str,
+    pub suggestion_skip: &'static str,
+    pub suggestion_hint: &'static str,
     pub consent_title: &'static str,
     pub consent_body: &'static str,
     pub consent_scope: &'static str,
@@ -519,6 +525,13 @@ pub struct Strings {
 }
 
 impl Strings {
+    pub fn meeting_app_in_front(&self, name: &str) -> String {
+        match self.locale {
+            Locale::En => format!("In a meeting on {name}?"),
+            Locale::Ja => format!("{name} で会議中ですか？"),
+        }
+    }
+
     /// "1 today" / "3 today".
     pub fn today(&self, n: u32) -> String {
         match self.locale {
@@ -1201,6 +1214,8 @@ pub static EN: Strings = Strings {
         translate_note: "Only Japanese to English. When a translation fails, nothing is pasted \
                          and the Japanese is copied. The models stop after 5 minutes without use.",
         meetings: "Meetings",
+        suggestion: "Suggest recording in meeting apps",
+        suggestion_hint: "Checks only whether Zoom, Teams or FaceTime is in front. No call detection or automatic recording.",
         meetings_hint: "Record your microphone and this Mac's audio on one timeline, then \
                         transcribe it here. macOS 15 or later; nothing leaves this Mac.",
         meetings_note: "Off until you turn it on, and nothing is recorded until you press Start in \
@@ -1211,6 +1226,10 @@ pub static EN: Strings = Strings {
     meetings: MeetingsText {
         title: "Meetings",
         badge: "Preview",
+        show_recordings: "Show recordings and transcripts",
+        suggestion_open: "Open Meetings",
+        suggestion_skip: "Not now",
+        suggestion_hint: "To record, review the notice and press Start.",
         consent_title: "Before you start",
         consent_body: "Murmur records two tracks at once: your microphone and this Mac's audio \
                        output. Anything else playing on this Mac is recorded too, and the call \
@@ -1597,12 +1616,18 @@ pub static JA: Strings = Strings {
         clean_start_failed: "整形のモデルを起動できませんでした。",
         translate_note: "訳すのは日本語から英語だけです。翻訳に失敗したときは貼り付けず、日本語をコピーします。モデルは 5 分使わないと止まります。",
         meetings: "会議",
+        suggestion: "会議アプリで録音を提案",
+        suggestion_hint: "Zoom・Teams・FaceTime のいずれかが最前面のときに提案します。通話の検出や自動録音はしません。",
         meetings_hint: "マイクとこの Mac の音を 1 本の時間軸で録り、あとから文字起こしします。macOS 15 以降。音はこの Mac から出ません。",
         meetings_note: "オンにするまで動かず、会議の画面で「録音を開始」を押して注意書きに同意するまで録音しません。オフにすると画面は消え、保存済みの録音は残ります。録音中なら停止し、録れた分は中断した録音として残します。",
     },
     meetings: MeetingsText {
         title: "会議",
         badge: "実験中",
+        show_recordings: "録音一覧と文字起こしを表示",
+        suggestion_open: "会議を開く",
+        suggestion_skip: "今はしない",
+        suggestion_hint: "注意事項を確認し、「録音を開始」を押すまで録音しません。",
         consent_title: "始める前に",
         consent_body: "Murmur はマイクと、この Mac が再生している音の 2 つを同時に録音します。この Mac で鳴っている他の音も入り、通話の声がマイクに回り込むこともあります。ヘッドホンをおすすめします。録音のたびに、開始前に短い確認音が鳴ります。",
         consent_scope: "音声は文字起こしの完了後に削除します。中断した音声は 24 時間、文字起こしは 7 日を過ぎると、会議をオンにしたときか、オンの状態でアプリを起動したときに削除します。オフの間は削除しません。",

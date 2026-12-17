@@ -802,6 +802,7 @@ fn the_sidebar_hides_meetings_while_the_experiment_is_off() {
     screen.press("nav-settings");
     screen.press(&format!("tab-{}", i18n::EN.settings.recording));
     assert!(screen.has("settings-meetings"), "the switch is in Settings");
+    assert!(!screen.has("settings-meeting-suggestions"));
     assert!(
         screen.has("settings-meetings-note"),
         "with what turning it on does"
@@ -810,6 +811,50 @@ fn the_sidebar_hides_meetings_while_the_experiment_is_off() {
         !screen.services.paths().meetings.exists(),
         "no folder appears while it is off"
     );
+}
+
+#[test]
+fn meeting_app_suggestions_have_a_separate_switch_and_never_start_capture() {
+    let mut screen = meetings_screen("meeting-suggestions", true, false, (980.0, 1400.0));
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    for expected in [true, false] {
+        assert_eq!(
+            screen.services.settings().meeting_app_suggestions,
+            !expected
+        );
+        screen.press("settings-meeting-suggestions");
+        screen.settle();
+        assert_eq!(screen.services.settings().meeting_app_suggestions, expected);
+        assert!(screen.services.meetings().unwrap().can_suggest());
+        assert!(!screen.services.paths().meetings.exists());
+    }
+}
+
+#[test]
+fn suggestion_shows_only_the_notice_until_the_user_reveals_recordings() {
+    let mut screen = meetings_screen("suggestion-shield", true, false, (980.0, 1400.0));
+    let id = seed_meeting(&screen, 5);
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("settings-meeting-suggestions");
+    screen.update(move |main| main.meetings_select(Some(id)));
+    screen.press("nav-meetings");
+    assert!(screen.text().contains("the local side"));
+    screen.update(Main::open_meeting_suggestion);
+    screen.update(Main::reload);
+    screen.settle();
+    assert!(screen.has("meetings-notice-consent"));
+    assert!(screen.has("meetings-start"));
+    assert!(screen.services.meetings().unwrap().can_suggest());
+    assert!(!screen.text().contains("the local side"));
+    assert!(!screen.has("meetings-list-pane"));
+    assert!(!screen.has("meetings-copy"));
+    screen.press("meeting-show-recordings");
+    assert!(screen.text().contains("the local side"));
+    screen.press("nav-settings");
+    screen.press("settings-meetings");
+    assert!(!screen.services.settings().meeting_app_suggestions);
 }
 
 #[test]
