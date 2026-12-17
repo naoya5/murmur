@@ -258,6 +258,15 @@ Stop  -> both streams sealed, manifest written -> Processing: bounded windows re
 Quit or disable -> seal what was captured, keep it as an interrupted recording
 ```
 
+During recording, **Show live captions** starts a per-capture preview
+(`murmur-runtime/src/meetings/preview.rs`). It reads only complete two-second windows
+flushed to the existing tracks, from activation onward, and displays at most twelve recent
+utterances tagged by source on the shared clock. One preview request may be queued or running
+across activations. Slow readers skip older windows; silence, clipped words and incomplete tails
+can leave gaps. Hiding captions cancels the reader, not the recording. Stop, quit and disable
+also discard the preview. No captions go to storage, export or the final pass: the sealed
+transcription starts from the beginning and remains the authority.
+
 The library starts with the newest recordings. Submitting a search (Return or Find) scans
 all retained meetings by stored title, local date (YYYY-MM-DD) or literal text within a turn,
 with ASCII case folding and no wildcard syntax. Results show the first matching timestamp;

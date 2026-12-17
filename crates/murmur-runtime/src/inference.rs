@@ -211,6 +211,9 @@ enum Job {
     /// meeting processing thread, not a tokio task.
     MeetingWindow {
         req: MeetingWindowRequest,
+        // Limit preview audio even when an old caller has timed out or toggled captions off.
+        preview: Option<tokio::sync::OwnedSemaphorePermit>,
+        queued_at: Instant,
         reply: std::sync::mpsc::Sender<Result<Option<MeetingWindowText>, InferenceError>>,
     },
     /// Wakes the worker so it looks at the background lane, without taking the foreground lane.
@@ -229,6 +232,7 @@ pub struct Inference {
     /// The background lane: meeting windows only. Never shares the foreground queue, so a
     /// meeting cannot push a dictation out of the way.
     background: std::sync::mpsc::Sender<Job>,
+    preview: Arc<tokio::sync::Semaphore>,
     warm_pending: Arc<AtomicBool>,
     loaded: Arc<Mutex<Option<&'static str>>>,
     /// When the worker last finished a job: the end of the model's latest use (S5).
@@ -258,8 +262,11 @@ impl Inference {
                     loaded: worker_loaded,
                     warm_pending: worker_warm_pending,
                 };
+                let mut recheck = false;
                 loop {
-                    let job = if worker.stream.as_ref().is_some_and(|s| !s.dead) {
+                    let job = if recheck {
+                        Job::Wake
+                    } else if worker.stream.as_ref().is_some_and(|s| !s.dead) {
                         match rx.recv_timeout(Duration::from_millis(10)) {
                             Ok(job) => job,
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -279,11 +286,7 @@ impl Inference {
                         let _ = ack.send(());
                         return;
                     }
-                    if matches!(job, Job::Wake) {
-                        // A background job arrived: serve it only when nothing foreground waits.
-                        worker.serve_background(&background_rx);
-                        continue;
-                    }
+                    // Even a wake must yield to foreground work already in the queue.
                     worker.handle(job);
                     // Foreground priority: every queued foreground job goes before the next
                     // background window.
@@ -297,7 +300,9 @@ impl Inference {
                             worker.handle(queued);
                         }
                     }
-                    worker.serve_background(&background_rx);
+                    // Multiple wakes may have coalesced. Recheck after every window, always
+                    // draining the foreground again before serving the next one.
+                    recheck = worker.serve_background(&background_rx);
                     worker.poll_stream();
                     if let Ok(mut at) = worker_last_used.lock() {
                         *at = Instant::now();
@@ -312,6 +317,7 @@ impl Inference {
         Inference {
             tx,
             background,
+            preview: Arc::new(tokio::sync::Semaphore::new(1)),
             warm_pending,
             loaded,
             last_used,
@@ -435,22 +441,55 @@ impl Inference {
         &self,
         req: MeetingWindowRequest,
     ) -> Result<Option<MeetingWindowText>, InferenceError> {
+        self.queue_window(req, None)
+    }
+
+    /// Preview has a single slot across sessions. Contention drops a provisional window;
+    /// an authoritative pass always has its own lane into the queue.
+    pub(crate) fn preview_window(
+        &self,
+        req: MeetingWindowRequest,
+    ) -> Result<Option<MeetingWindowText>, InferenceError> {
+        let Ok(permit) = Arc::clone(&self.preview).try_acquire_owned() else {
+            return Ok(None);
+        };
+        self.queue_window(req, Some(permit))
+    }
+
+    fn queue_window(
+        &self,
+        req: MeetingWindowRequest,
+        preview: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<Option<MeetingWindowText>, InferenceError> {
         let deadline = req.deadline;
+        let preview_cancel = preview.as_ref().map(|_| req.cancel.clone());
         let (reply, rx) = std::sync::mpsc::channel();
         self.background
-            .send(Job::MeetingWindow { req, reply })
+            .send(Job::MeetingWindow {
+                req,
+                reply,
+                preview,
+                queued_at: Instant::now(),
+            })
             .map_err(|_| InferenceError::Shutdown)?;
         // Wake the worker without taking the foreground lane: it looks at the background queue
         // only when nothing foreground waits, so this cannot delay a dictation.
         let _ = self.tx.send(Job::Wake);
         match rx.recv_timeout(deadline) {
             Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(InferenceError::Timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // A final pass shares its token with the whole coordinator; a timeout
+                // is not a user cancellation. Preview has its own disposable token.
+                if let Some(cancel) = preview_cancel {
+                    cancel.cancel();
+                }
+                Err(InferenceError::Timeout)
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(InferenceError::Shutdown),
         }
     }
 
-    /// Waits until every job sent before this call is done. False on timeout.
+    /// Waits until every foreground job sent before this call is done. False on timeout.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let (ack, done) = std::sync::mpsc::channel();
         self.tx.send(Job::Sync(ack)).is_ok() && done.recv_timeout(timeout).is_ok()
@@ -556,8 +595,18 @@ impl Worker {
                     self.drop_stream();
                 }
             }
-            Job::MeetingWindow { req, reply } => {
-                let result = self.meeting_window(req);
+            Job::MeetingWindow {
+                req,
+                reply,
+                preview,
+                queued_at,
+            } => {
+                let result = if queued_at.elapsed() >= req.deadline {
+                    Err(InferenceError::Timeout)
+                } else {
+                    self.meeting_window(req)
+                };
+                drop(preview);
                 let _ = reply.send(result);
             }
             Job::Wake => {}
@@ -575,11 +624,12 @@ impl Worker {
 
     /// One background window, if one is waiting: called only after the foreground lane is
     /// drained, which is what makes a dictation win at every job boundary.
-    fn serve_background(&mut self, background: &std::sync::mpsc::Receiver<Job>) {
-        if let Ok(Job::MeetingWindow { req, reply }) = background.try_recv() {
-            let result = self.meeting_window(req);
-            let _ = reply.send(result);
-        }
+    fn serve_background(&mut self, background: &std::sync::mpsc::Receiver<Job>) -> bool {
+        let Ok(job) = background.try_recv() else {
+            return false;
+        };
+        self.handle(job);
+        true
     }
 
     /// One bounded window of a meeting track: VAD finds the speech span, the engine transcribes
@@ -1547,6 +1597,70 @@ mod tests {
             .block_on(inference.transcribe(request(vec![0.0; 16_000], catalog::DEFAULT_JA_MODEL)));
         assert!(text.is_ok());
         assert!(inference.unused_for() < Duration::from_millis(300));
+        inference.shutdown(Duration::from_secs(10));
+    }
+
+    #[test]
+    fn timed_out_preview_keeps_one_slot_and_yields_to_dictation_and_final_windows() {
+        let _serial = serial();
+        let inference = Inference::spawn(engines, vads);
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *ENGINE_GATE.lock().unwrap() = Some((entered_tx, release));
+        inference.warm(spec(catalog::DEFAULT_JA_MODEL), spec(catalog::VAD_MODEL));
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let window = |cancel| MeetingWindowRequest {
+            pcm: vec![0.5; 32_000],
+            language: Language::Ja,
+            model: spec(catalog::DEFAULT_JA_MODEL),
+            vad: spec(catalog::VAD_MODEL),
+            vocabulary: Arc::from([]),
+            cancel,
+            deadline: Duration::from_millis(5),
+        };
+        let cancel = CancelToken::new();
+        assert!(matches!(
+            inference.preview_window(window(cancel.clone())),
+            Err(InferenceError::Timeout)
+        ));
+        assert!(cancel.is_cancelled());
+        assert!(
+            inference
+                .preview_window(window(CancelToken::new()))
+                .unwrap()
+                .is_none()
+        );
+        // Model a stop with both wakes coalesced behind a foreground job.
+        let (reply, final_window) = std::sync::mpsc::channel();
+        inference
+            .background
+            .send(Job::MeetingWindow {
+                req: MeetingWindowRequest {
+                    deadline: Duration::from_secs(10),
+                    ..window(CancelToken::new())
+                },
+                reply,
+                preview: None,
+                queued_at: Instant::now(),
+            })
+            .unwrap();
+        inference.tx.send(Job::Wake).unwrap();
+        let (reply, mut dictation) = oneshot::channel();
+        inference
+            .tx
+            .send(Job::Transcribe {
+                req: request(vec![0.5; 16_000], catalog::DEFAULT_JA_MODEL),
+                reply,
+            })
+            .unwrap();
+        release_tx.send(()).unwrap();
+        let result = final_window
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert!(result.is_some());
+        assert!(dictation.try_recv().unwrap().is_ok());
+        assert_eq!(inference.preview.available_permits(), 1);
         inference.shutdown(Duration::from_secs(10));
     }
 
