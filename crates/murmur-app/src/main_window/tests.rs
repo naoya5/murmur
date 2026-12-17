@@ -1229,22 +1229,55 @@ fn meeting_notes_with_models_classify_and_reopen_from_the_japanese_detail() {
 }
 
 #[test]
-fn provisional_caption_toggle_keeps_stop_reachable_without_starting_a_device() {
+fn recording_canvas_keeps_stop_and_caption_toggle_reachable_without_disclosing_past_meetings() {
     for japanese in [false, true] {
-        let mut screen = meetings_screen("meetings-preview", true, japanese, SIZE);
-        screen.press("nav-meetings");
-        assert!(!screen.has("meetings-toggle-captions"));
-        // Only the UI has the recording snapshot. A delayed click must not activate
-        // captions over the actual idle coordinator.
-        screen.update(|main| {
-            let view = main.snapshot.as_mut().unwrap().meetings.as_mut().unwrap();
-            view.snapshot.state = murmur_core::meetings::State::Recording;
-        });
-        screen.settle();
-        let (toggle_x, _) = screen.rt.find("meetings-toggle-captions").unwrap();
-        let (stop_x, stop_y) = screen.rt.find("meetings-stop").unwrap();
-        assert!(toggle_x < stop_x && stop_x < SIZE.0 && stop_y < SIZE.1);
-        screen.press("meetings-toggle-captions");
-        assert!(screen.services.meetings().unwrap().preview().is_none());
+        for size in [SIZE, (720.0, 480.0)] {
+            let mut screen = meetings_screen("meetings-preview", true, japanese, size);
+            let id = seed_meeting(&screen, 5);
+            screen.update(move |main| main.meetings_select(Some(id)));
+            screen.press("nav-meetings");
+            assert!(screen.has("meetings-export"));
+            assert!(!screen.has("meetings-toggle-captions"));
+            // Only the UI has the recording snapshot. A delayed click must not activate
+            // captions over the actual idle coordinator.
+            screen.update(|main| {
+                let view = main.snapshot.as_mut().unwrap().meetings.as_mut().unwrap();
+                view.snapshot.state = murmur_core::meetings::State::Recording;
+                view.snapshot.elapsed_ms = 74_000;
+                view.snapshot.levels = [0.30, 0.65];
+                view.snapshot.warnings = vec![murmur_core::meetings::Warning::SourceLost {
+                    source: murmur_core::meetings::Source::MacAudio,
+                    at_ms: 5_000,
+                }];
+            });
+            screen.settle();
+            let text = screen.text();
+            assert!(text.contains("1:14"));
+            assert!(text.contains(screen.rt.state.t().meetings.active_preview_off));
+            assert!(!text.contains("the local side"));
+            assert!(screen.has("meetings-warning-0"));
+            assert!(!screen.has("meetings-notice"));
+            assert!(!screen.has("meetings-export"));
+            for key in [
+                "meetings-stop",
+                "meetings-toggle-captions",
+                "meetings-level-mic",
+                "meetings-level-mac",
+            ] {
+                let control = screen
+                    .rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap();
+                let [x, y, w, h] = control.visible;
+                assert!(
+                    w > 0.0 && h > 0.0 && x + w <= size.0 && y + h <= size.1,
+                    "{key}: {control:?}"
+                );
+            }
+            screen.press("meetings-toggle-captions");
+            assert!(screen.services.meetings().unwrap().preview().is_none());
+        }
     }
 }
