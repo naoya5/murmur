@@ -136,6 +136,26 @@ pub fn group_with_badge(
     badge_el: Option<El>,
     rows: impl IntoIterator<Item = El>,
 ) -> El {
+    // Two groups of one screen are siblings: the title keeps their keys apart, so a key lookup
+    // finds the group it names rather than the first one drawn.
+    group_keyed(
+        t,
+        &format!("group-{}", title.unwrap_or("rows")),
+        title,
+        badge_el,
+        rows,
+    )
+}
+
+/// The same, with a key the caller names: two groups may share a title (two "Experimental"
+/// cards) and still be found apart.
+pub fn group_keyed(
+    t: Tokens,
+    key: &str,
+    title: Option<&str>,
+    badge_el: Option<El>,
+    rows: impl IntoIterator<Item = El>,
+) -> El {
     let rows: Vec<El> = rows.into_iter().collect();
     let count = rows.len();
     let mut card = panel(t);
@@ -152,12 +172,7 @@ pub fn group_with_badge(
             );
         }
     }
-    // Two groups of one screen are siblings: the title keeps their keys apart, so a key lookup
-    // finds the group it names rather than the first one drawn.
-    let mut column = col()
-        .key(format!("group-{}", title.unwrap_or("rows")))
-        .w_full()
-        .gap(space::S2);
+    let mut column = col().key(key.to_owned()).w_full().gap(space::S2);
     if let Some(title) = title {
         let mut head = row()
             .key("group-head")

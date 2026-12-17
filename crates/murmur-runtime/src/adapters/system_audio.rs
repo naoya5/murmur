@@ -1,0 +1,769 @@
+//! Adapter: Mac playback through public Core Audio process taps.
+//!
+//! What: every sound the Mac plays, as one 16 kHz mono track, with
+//! the same bounded transport as the microphone (`adapters/track.rs`). This is the only file that
+//! uses the tap API; no CPAL here.
+//!
+//! Why: a meeting needs the other side of the call, and Murmur must capture it without a bot, a
+//! browser integration, a virtual driver or a private TCC API. The public route is a global tap
+//! (`AudioHardwareCreateProcessTap` + a private aggregate device) that is device independent, so
+//! changing the output device (built-in to Bluetooth) does not change what is captured.
+//!
+//! CPAL 0.18.2's loopback was not enough for this scope: `cpal/src/host/coreaudio/macos/loopback.rs`
+//! builds its tap with `initWithProcesses:andDeviceUID:withStream:` on the one output device's UID,
+//! sets `exclusive(true)` over an empty process list, and offers no way to reach the tap format,
+//! the aggregate's lifetime or its stream status. That is device specific and expresses an
+//! exclusive filter over an empty set. Here the tap is a stereo global mixdown that excludes
+//! nothing, the aggregate is private, and the IOProc reads the format the tap reports.
+//!
+//! Where: the session coordinator (`crates/murmur-runtime/src/meetings.rs`) opens one of these
+//! while recording; the microphone is `adapters/audio.rs`. Permission is checked in
+//! `platform/macos.rs` right before the tap is made (G8).
+//!
+//! Order of ownership, unwound in reverse on stop: tap description -> process tap -> private
+//! aggregate device -> IOProc -> `AudioDeviceStart`; stop stops the device, destroys the IOProc,
+//! destroys the aggregate, destroys the tap, and only then seals the track.
+//!
+//! The tap is only as good as its authorization, and a denied tap reads as a quiet room rather
+//! than as an error. Two things are therefore not negotiable: the bundle carries
+//! `NSAudioCaptureUsageDescription` (without it `tccd` refuses `kTCCServiceAudioCapture` for the
+//! responsible process, and the aggregate delivers zeros), and this adapter never guesses that
+//! silence means permission. Measured on macOS 26.5.2 arm64, inside an ad-hoc-signed bundle with
+//! that key, playing `tests/fixtures/en.wav` through the default output: 39 424 frames (2.46 s) at
+//! 16 kHz, peak 20 313, drift 11 ms. The same binary run outside a bundle gets 0-valued buffers.
+
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+mod probe;
+
+use objc2::AnyThread;
+use objc2::rc::Retained;
+use objc2_core_audio::{
+    AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceStart, AudioDeviceStop,
+    AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap,
+    AudioHardwareDestroyAggregateDevice, AudioHardwareDestroyProcessTap,
+    AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
+    AudioObjectSetPropertyData, CATapDescription, CATapMuteBehavior,
+    kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceIsStackedKey,
+    kAudioAggregateDeviceNameKey, kAudioAggregateDeviceTapAutoStartKey,
+    kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey,
+    kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyStreamFormat,
+    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyScopeInput, kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey,
+    kAudioTapPropertyFormat, kAudioTapPropertyUID,
+};
+use objc2_core_audio_types::{
+    AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp, AudioTimeStampFlags,
+    kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked,
+    kAudioFormatLinearPCM,
+};
+use objc2_core_foundation::{
+    CFArray, CFDictionary, CFMutableDictionary, CFRetained, CFString, kCFAllocatorDefault,
+    kCFTypeArrayCallBacks, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks,
+};
+use objc2_foundation::{NSArray, NSNumber, NSString, NSUUID};
+
+use crate::adapters::track::{Producer, Track, TrackEvent, TrackStats, host_now_ns};
+
+/// Longest a stop may wait for the converter to seal the track.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, thiserror::Error)]
+pub enum SystemAudioError {
+    /// macOS is older than 15, or the tap symbols are unavailable: Meetings cannot capture
+    /// playback here.
+    #[error("system audio capture is not available on this macOS")]
+    Unsupported,
+    /// The tap could not be created, usually because the system audio recording permission was
+    /// refused.
+    #[error("the system audio tap could not be created")]
+    Denied,
+    #[error("the private aggregate device could not be created")]
+    Aggregate,
+    /// A property read or write failed (`kAudioHardwareIllegalOperationError` included).
+    #[error("the tap format is unusable")]
+    Format,
+    #[error("the device did not start")]
+    Start,
+    #[error("the track file could not be created: {0}")]
+    Io(String),
+}
+
+/// One open playback capture. Dropping it stops it (the coordinator calls `stop` so it can read
+/// the seal result).
+pub struct SystemAudio {
+    aggregate: AudioObjectID,
+    tap: AudioObjectID,
+    io_proc: Option<objc2_core_audio::AudioDeviceIOProcID>,
+    client: *mut ClientData,
+    track: Option<Track>,
+    rate: u32,
+    channels: usize,
+    gate: Arc<CaptureGate>,
+}
+
+#[derive(Default)]
+struct CaptureGate {
+    checking: AtomicBool,
+    heard_probe: AtomicBool,
+    recording: AtomicBool,
+}
+
+/// What the IOProc reads. Owned by the box the IOProc points at; reclaimed after the IOProc is
+/// destroyed.
+struct ClientData {
+    producer: Producer,
+    channels: usize,
+    gate: Arc<CaptureGate>,
+    detector: probe::Detector,
+    /// Mach ticks to nanoseconds, read once: the callback cannot ask the kernel.
+    numer: u64,
+    denom: u64,
+}
+
+// SAFETY: the pointer is created from a `Box` this struct owns and is only handed to the IOProc
+// until `stop` destroys it, after the device has stopped.
+unsafe impl Send for SystemAudio {}
+
+impl SystemAudio {
+    pub(crate) fn first_host_ns(&self) -> u64 {
+        self.track.as_ref().map_or(0, |track| track.first_host_ns())
+    }
+
+    pub(crate) fn level(&self) -> f32 {
+        self.track.as_ref().map_or(0.0, |track| track.level())
+    }
+
+    pub(crate) fn stop_input(&self) {
+        if let Some(track) = &self.track {
+            track.stop_input();
+        }
+    }
+
+    pub(crate) fn stalled(&self, elapsed: Duration) -> bool {
+        self.track
+            .as_ref()
+            .is_none_or(|track| track.stalled(elapsed))
+    }
+
+    /// Starts the device in check-only mode. It does not save any audio until armed.
+    pub fn open(path: PathBuf) -> Result<SystemAudio, SystemAudioError> {
+        let (numer, denom) = mach_timebase();
+        let bytes_per_frame = 4_u32;
+        // 1. The tap: a stereo mixdown of every process, unmuted, private to this process.
+        let (tap, tap_uid, rate, channels) = unsafe { create_tap()? };
+        // 2. The private aggregate device that carries the tap's stream.
+        let (aggregate, rate, channels) =
+            match unsafe { create_aggregate(&tap_uid, rate, channels, bytes_per_frame) } {
+                Ok(aggregate) => aggregate,
+                Err(error) => {
+                    unsafe { AudioHardwareDestroyProcessTap(tap) };
+                    return Err(error);
+                }
+            };
+        // 3. The bounded transport: the IOProc pushes, the converter writes the file.
+        let (producer, track) = match Track::open(
+            path,
+            rate,
+            channels,
+            Box::new(|event: TrackEvent| {
+                if matches!(event, TrackEvent::Lost) {
+                    tracing::warn!("system audio reported a stream error");
+                }
+            }),
+        ) {
+            Ok(pair) => pair,
+            Err(error) => {
+                unsafe {
+                    AudioHardwareDestroyAggregateDevice(aggregate);
+                    AudioHardwareDestroyProcessTap(tap);
+                }
+                return Err(SystemAudioError::Io(error.to_string()));
+            }
+        };
+        let gate = Arc::new(CaptureGate::default());
+        let client = Box::into_raw(Box::new(ClientData {
+            producer,
+            channels,
+            gate: Arc::clone(&gate),
+            detector: probe::Detector::new(rate, channels),
+            numer,
+            denom,
+        }));
+        // 4. The IOProc and the start.
+        let mut io_proc: objc2_core_audio::AudioDeviceIOProcID = None;
+        let status = unsafe {
+            AudioDeviceCreateIOProcID(
+                aggregate,
+                Some(io_proc_callback),
+                client.cast(),
+                NonNull::from(&mut io_proc),
+            )
+        };
+        if status != 0 {
+            unsafe {
+                drop(Box::from_raw(client));
+                AudioHardwareDestroyAggregateDevice(aggregate);
+                AudioHardwareDestroyProcessTap(tap);
+            }
+            return Err(SystemAudioError::Start);
+        }
+        let status = unsafe { AudioDeviceStart(aggregate, io_proc) };
+        if status != 0 {
+            unsafe {
+                AudioDeviceDestroyIOProcID(aggregate, io_proc);
+                drop(Box::from_raw(client));
+                AudioHardwareDestroyAggregateDevice(aggregate);
+                AudioHardwareDestroyProcessTap(tap);
+            }
+            return Err(SystemAudioError::Start);
+        }
+        tracing::info!(rate, channels, "system audio capture started");
+        Ok(SystemAudio {
+            aggregate,
+            tap,
+            io_proc: Some(io_proc),
+            client,
+            track: Some(track),
+            rate,
+            channels,
+            gate,
+        })
+    }
+
+    /// Plays the known output and checks that the same tap sees it. This is not a TCC query.
+    pub fn verify_output(&self, tone_path: &std::path::Path, cancelled: impl Fn() -> bool) -> bool {
+        self.gate.checking.store(true, Ordering::Release);
+        let verified = probe::verify(tone_path, &self.gate.heard_probe, cancelled);
+        self.gate.checking.store(false, Ordering::Release);
+        verified
+    }
+
+    /// Start writing only after the signal was heard and its playback has drained.
+    pub fn arm(&self) {
+        self.gate.recording.store(true, Ordering::Release);
+    }
+
+    /// The rate the tap runs at before downsampling (diagnostics).
+    pub fn source_rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// The tap's channel count before the downmix.
+    pub fn source_channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Whether the aggregate device still reports itself alive. A route change that cannot be
+    /// followed shows here, instead of as a quiet track (which would be a silence heuristic).
+    pub fn alive(&self) -> bool {
+        let address = AudioObjectPropertyAddress {
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let mut alive: u32 = 0;
+        let mut size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                self.aggregate,
+                NonNull::from(&address),
+                0,
+                std::ptr::null(),
+                NonNull::from(&mut size),
+                NonNull::from(&mut alive).cast(),
+            )
+        };
+        status == 0 && alive != 0
+    }
+
+    /// Stops the device and unwinds ownership in reverse, then seals the track. Idempotent: a
+    /// second call returns an empty result.
+    pub fn stop(mut self) -> TrackStats {
+        self.stop_inner()
+    }
+
+    fn stop_inner(&mut self) -> TrackStats {
+        let Some(track) = self.track.take() else {
+            return TrackStats::empty();
+        };
+        unsafe {
+            AudioDeviceStop(self.aggregate, self.io_proc.unwrap_or(None));
+        }
+        if let Some(io_proc) = self.io_proc.take() {
+            unsafe {
+                AudioDeviceDestroyIOProcID(self.aggregate, io_proc);
+            }
+        }
+        unsafe {
+            // The IOProc is gone: the callback can no longer run, so the producer may be freed.
+            drop(Box::from_raw(self.client));
+            AudioHardwareDestroyAggregateDevice(self.aggregate);
+            AudioHardwareDestroyProcessTap(self.tap);
+        }
+        self.aggregate = 0;
+        self.tap = 0;
+        self.client = std::ptr::null_mut();
+        track.stop(STOP_TIMEOUT)
+    }
+}
+
+impl Drop for SystemAudio {
+    fn drop(&mut self) {
+        if self.track.is_some() {
+            let _ = self.stop_inner();
+        }
+    }
+}
+
+/// Mach ticks to nanoseconds. A failure (which the API does not document) leaves 1:1, and the
+/// timestamps stay monotonic even if they are in the wrong unit.
+#[allow(deprecated)] // `mach_timebase_info` has no safe wrapper in the dependency set.
+fn mach_timebase() -> (u64, u64) {
+    let mut info = libc::mach_timebase_info { numer: 1, denom: 1 };
+    // SAFETY: `mach_timebase_info` only writes the two fields of a valid `mach_timebase_info`.
+    let status = unsafe { libc::mach_timebase_info(&mut info) };
+    if status != 0 || info.numer == 0 || info.denom == 0 {
+        return (1, 1);
+    }
+    (u64::from(info.numer), u64::from(info.denom))
+}
+
+/// Builds the tap. Returns its object id, the UID the aggregate must name, the tap's sample rate
+/// and its channel count.
+unsafe fn create_tap() -> Result<(AudioObjectID, Retained<NSString>, u32, usize), SystemAudioError>
+{
+    // SAFETY: everything below is the documented tap sequence. `CATapDescription` methods only
+    // touch the description; the statuses are checked before the ids are used.
+    unsafe {
+        let processes: Retained<NSArray<NSNumber>> = NSArray::new();
+        let description = CATapDescription::initStereoGlobalTapButExcludeProcesses(
+            CATapDescription::alloc(),
+            &processes,
+        );
+        description.setName(&NSString::from_str("Murmur meeting"));
+        // A UID of our own, so the aggregate names a tap that exists even if the system would
+        // generate one. The one the tap reports below is authoritative either way.
+        let uuid = NSUUID::new();
+        description.setUUID(&uuid);
+        // Unmuted: the meeting still plays through the speakers/headphones as it did before.
+        description.setMuteBehavior(CATapMuteBehavior::Unmuted);
+        description.setPrivate(true);
+        // The tap is visible to this process alone: no device shows up in other apps' lists.
+        let mut tap: AudioObjectID = 0;
+        let status = AudioHardwareCreateProcessTap(Some(&description), &mut tap);
+        if status != 0 || tap == 0 {
+            tracing::warn!(status, "the system audio tap was refused");
+            return Err(
+                if status == 0x6e6f7065
+                /* kAudioHardwareIllegalOperationError */
+                {
+                    SystemAudioError::Unsupported
+                } else {
+                    SystemAudioError::Denied
+                },
+            );
+        }
+        // The tap reports the format it mixes down to; the aggregate must use the same rate.
+        let mut format = AudioStreamBasicDescription {
+            mSampleRate: 0.0,
+            mFormatID: 0,
+            mFormatFlags: 0,
+            mBytesPerPacket: 0,
+            mFramesPerPacket: 0,
+            mBytesPerFrame: 0,
+            mChannelsPerFrame: 0,
+            mBitsPerChannel: 0,
+            mReserved: 0,
+        };
+        let address = AudioObjectPropertyAddress {
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let mut size =
+            u32::try_from(std::mem::size_of::<AudioStreamBasicDescription>()).unwrap_or(40);
+        let status = AudioObjectGetPropertyData(
+            tap,
+            NonNull::from(&address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut format).cast(),
+        );
+        if status != 0
+            || format.mFormatID != kAudioFormatLinearPCM
+            || format.mSampleRate <= 0.0
+            || format.mChannelsPerFrame == 0
+            || format.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
+        {
+            tracing::warn!(status, "the tap format is unusable");
+            AudioHardwareDestroyProcessTap(tap);
+            return Err(SystemAudioError::Format);
+        }
+        let rate = format.mSampleRate.round().max(1.0) as u32;
+        let channels = format.mChannelsPerFrame as usize;
+        // The UID the tap reports is the one the aggregate's sub-tap list must name. A tap named
+        // with anything else is silently absent from the mix, which reads as a quiet track.
+        let tap_uid = tap_uid(tap).unwrap_or_else(|| uuid.UUIDString());
+        Ok((tap, tap_uid, rate, channels))
+    }
+}
+
+/// The UID the tap object reports, as an `NSString` the aggregate dictionary can hold.
+unsafe fn tap_uid(tap: AudioObjectID) -> Option<Retained<NSString>> {
+    // SAFETY: the property is read into a pointer the HAL fills with a +1 CFString, which is
+    // adopted by `CFRetained` and released with it.
+    unsafe {
+        let address = AudioObjectPropertyAddress {
+            mSelector: kAudioTapPropertyUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let mut size = u32::try_from(std::mem::size_of::<*mut c_void>()).unwrap_or(8);
+        let status = AudioObjectGetPropertyData(
+            tap,
+            NonNull::from(&address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut out).cast(),
+        );
+        if status != 0 {
+            tracing::warn!(status, "the tap did not report its UID");
+            return None;
+        }
+        let pointer = NonNull::new(out.cast::<CFString>())?;
+        let retained = CFRetained::from_raw(pointer);
+        Some(NSString::from_str(&retained.to_string()))
+    }
+}
+
+/// Creates the private aggregate device that carries the tap, and asks for a float format it can
+/// be read with. Returns its object id.
+unsafe fn create_aggregate(
+    tap_uid: &NSString,
+    rate: u32,
+    channels: usize,
+    bytes_per_frame: u32,
+) -> Result<(AudioObjectID, u32, usize), SystemAudioError> {
+    // SAFETY: the dictionary is built from immortal Core Foundation constants and owned strings;
+    // the ids are checked before use.
+    unsafe {
+        let properties = aggregate_properties(tap_uid).ok_or(SystemAudioError::Aggregate)?;
+        let mut aggregate: AudioObjectID = 0;
+        let status =
+            AudioHardwareCreateAggregateDevice(properties.as_ref(), NonNull::from(&mut aggregate));
+        if status != 0 || aggregate == 0 {
+            tracing::warn!(status, "the meeting aggregate device was refused");
+            return Err(SystemAudioError::Aggregate);
+        }
+        // Read the aggregate's input format back: the tap dictates the rate, and the read must be
+        // interleaved float so a callback never has to allocate.
+        let mut format = AudioStreamBasicDescription {
+            mSampleRate: f64::from(rate),
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: bytes_per_frame * u32::try_from(channels).unwrap_or(1),
+            mFramesPerPacket: 1,
+            mBytesPerFrame: bytes_per_frame * u32::try_from(channels).unwrap_or(1),
+            mChannelsPerFrame: u32::try_from(channels).unwrap_or(1),
+            mBitsPerChannel: 32,
+            mReserved: 0,
+        };
+        let address = AudioObjectPropertyAddress {
+            mSelector: kAudioDevicePropertyStreamFormat,
+            mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let size = u32::try_from(std::mem::size_of::<AudioStreamBasicDescription>()).unwrap_or(40);
+        let status = AudioObjectSetPropertyData(
+            aggregate,
+            NonNull::from(&address),
+            0,
+            std::ptr::null(),
+            size,
+            NonNull::from(&mut format).cast(),
+        );
+        if status != 0 {
+            tracing::warn!(status, "the aggregate refused the float format");
+        }
+        // The HAL can refuse the requested format yet open another (notably 44.1 kHz).
+        // Only the delivered stream format is valid for both the probe and the resampler.
+        let mut actual_size = size;
+        let status = AudioObjectGetPropertyData(
+            aggregate,
+            NonNull::from(&address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut actual_size),
+            NonNull::from(&mut format).cast(),
+        );
+        if status != 0 || actual_size != size || !valid_format(&format) {
+            AudioHardwareDestroyAggregateDevice(aggregate);
+            return Err(SystemAudioError::Format);
+        }
+        Ok((
+            aggregate,
+            format.mSampleRate.round() as u32,
+            format.mChannelsPerFrame as usize,
+        ))
+    }
+}
+
+fn valid_format(format: &AudioStreamBasicDescription) -> bool {
+    format.mFormatID == kAudioFormatLinearPCM
+        && (8_000.0..=384_000.0).contains(&format.mSampleRate)
+        && (1..=2).contains(&format.mChannelsPerFrame)
+        && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        && format.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0
+        && format.mBitsPerChannel == 32
+        && format.mBytesPerFrame == format.mChannelsPerFrame * 4
+}
+
+/// The aggregate device's description: private, named, carrying the tap with drift compensation.
+fn aggregate_properties(tap_uid: &NSString) -> Option<CFRetained<CFDictionary>> {
+    // SAFETY: CFMutableDictionary and CFArray are built with the standard callbacks and only
+    // hold Core Foundation values created here; the casts follow cpal's working sequence.
+    unsafe {
+        let tap_entry = CFMutableDictionary::new(
+            kCFAllocatorDefault,
+            2,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        )?;
+        let uid_key = CFString::from_str(&kAudioSubTapUIDKey.to_string_lossy());
+        let drift_key = CFString::from_str(&kAudioSubTapDriftCompensationKey.to_string_lossy());
+        CFMutableDictionary::set_value(
+            Some(tap_entry.as_ref()),
+            &*uid_key as *const _ as *const c_void,
+            tap_uid as *const NSString as *const c_void,
+        );
+        let yes = NSNumber::new_bool(true);
+        CFMutableDictionary::set_value(
+            Some(tap_entry.as_ref()),
+            &*drift_key as *const _ as *const c_void,
+            &*yes as *const _ as *const c_void,
+        );
+        let one = [tap_entry];
+        let taps = CFArray::new(
+            kCFAllocatorDefault,
+            one.as_ptr() as *mut *const c_void,
+            isize::try_from(one.len()).unwrap_or(1),
+            &kCFTypeArrayCallBacks,
+        )?;
+
+        let properties = CFMutableDictionary::new(
+            kCFAllocatorDefault,
+            5,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        )?;
+        let name_key = CFString::from_str(&kAudioAggregateDeviceNameKey.to_string_lossy());
+        let name = CFString::from_str("Murmur meeting");
+        let uid_key = CFString::from_str(&kAudioAggregateDeviceUIDKey.to_string_lossy());
+        let uid = CFString::from_str(&format!(
+            "io.github.naoya5.murmur.aggregate.{}",
+            uuid::Uuid::new_v4()
+        ));
+        let taps_key = CFString::from_str(&kAudioAggregateDeviceTapListKey.to_string_lossy());
+        let private_key = CFString::from_str(&kAudioAggregateDeviceIsPrivateKey.to_string_lossy());
+        // A tap-only aggregate: name the sub-taps, let the device start them with itself, and keep
+        // it flat, since there is one tap and no sub-devices to stack.
+        let auto_start_key =
+            CFString::from_str(&kAudioAggregateDeviceTapAutoStartKey.to_string_lossy());
+        let stacked_key = CFString::from_str(&kAudioAggregateDeviceIsStackedKey.to_string_lossy());
+        let yes = NSNumber::new_bool(true);
+        let no = NSNumber::new_bool(false);
+        CFMutableDictionary::set_value(
+            Some(properties.as_ref()),
+            &*name_key as *const _ as *const c_void,
+            &*name as *const _ as *const c_void,
+        );
+        CFMutableDictionary::set_value(
+            Some(properties.as_ref()),
+            &*uid_key as *const _ as *const c_void,
+            &*uid as *const _ as *const c_void,
+        );
+        CFMutableDictionary::set_value(
+            Some(properties.as_ref()),
+            &*taps_key as *const _ as *const c_void,
+            &*taps as *const _ as *const c_void,
+        );
+        CFMutableDictionary::set_value(
+            Some(properties.as_ref()),
+            &*private_key as *const _ as *const c_void,
+            &*yes as *const _ as *const c_void,
+        );
+        CFMutableDictionary::set_value(
+            Some(properties.as_ref()),
+            &*auto_start_key as *const _ as *const c_void,
+            &*yes as *const _ as *const c_void,
+        );
+        CFMutableDictionary::set_value(
+            Some(properties.as_ref()),
+            &*stacked_key as *const _ as *const c_void,
+            &*no as *const _ as *const c_void,
+        );
+        Some(CFRetained::cast_unchecked::<CFDictionary>(properties))
+    }
+}
+
+/// The callback: reads the interleaved float input and pushes it. No allocation, no lock, no I/O.
+unsafe extern "C-unwind" fn io_proc_callback(
+    _device: AudioObjectID,
+    _now: NonNull<AudioTimeStamp>,
+    input: NonNull<AudioBufferList>,
+    input_time: NonNull<AudioTimeStamp>,
+    _output: NonNull<AudioBufferList>,
+    _output_time: NonNull<AudioTimeStamp>,
+    client: *mut c_void,
+) -> i32 {
+    if client.is_null() {
+        return 0;
+    }
+    // SAFETY: the coordinator owns this box until the IOProc is destroyed, and the HAL calls this
+    // function on one thread at a time for a given proc id.
+    unsafe {
+        let client = &mut *client.cast::<ClientData>();
+        let buffers = &*input.as_ptr();
+        if buffers.mNumberBuffers == 0 {
+            return 0;
+        }
+        let buffer = &buffers.mBuffers[0];
+        if buffer.mData.is_null() || buffer.mNumberChannels == 0 {
+            return 0;
+        }
+        if buffers.mNumberBuffers != 1
+            || buffer.mNumberChannels as usize != client.channels
+            || !buffer.mData.cast::<f32>().is_aligned()
+            || !(buffer.mDataByteSize as usize).is_multiple_of(client.channels * size_of::<f32>())
+        {
+            client.producer.set_failed();
+            return 0;
+        }
+        let samples = buffer.mDataByteSize as usize / std::mem::size_of::<f32>();
+        let data = std::slice::from_raw_parts(buffer.mData.cast::<f32>(), samples);
+        if !client.gate.recording.load(Ordering::Acquire) {
+            if client.gate.checking.load(Ordering::Acquire)
+                && !client.gate.heard_probe.load(Ordering::Relaxed)
+                && client.detector.push(data)
+            {
+                client.gate.heard_probe.store(true, Ordering::Release);
+            }
+            return 0;
+        }
+        let time = &*input_time.as_ptr();
+        let host_ns = if time.mFlags.contains(AudioTimeStampFlags::HostTimeValid) {
+            mach_to_nanos(time.mHostTime, client.numer, client.denom)
+        } else {
+            host_now_ns()
+        };
+        client.producer.push(data, host_ns);
+    }
+    0
+}
+
+/// Mach ticks to uptime nanoseconds, without dividing by zero.
+fn mach_to_nanos(ticks: u64, numer: u64, denom: u64) -> u64 {
+    if denom == 0 {
+        return ticks;
+    }
+    // Split the multiplication so an hour of ticks (about 2.4e14 at 24 MHz) stays in range.
+    ticks.saturating_mul(numer).saturating_div(denom.max(1))
+}
+
+/// The tap API exists from macOS 14.2; Meetings starts at 15, so this is only a guard for the
+/// rest of the app, which keeps its 14.0 floor.
+pub fn supported() -> bool {
+    crate::platform::macos::meetings_supported()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_timebase_conversion_is_monotonic_and_bounded() {
+        assert_eq!(mach_to_nanos(1_000, 125, 3), 41_666);
+        assert_eq!(mach_to_nanos(0, 125, 3), 0);
+        assert_eq!(mach_to_nanos(1_000, 1, 0), 1_000, "no division by zero");
+        assert!(mach_to_nanos(u64::MAX, 125, 3) >= mach_to_nanos(u64::MAX / 2, 125, 3));
+    }
+
+    #[test]
+    fn the_timebase_reads_a_usable_ratio() {
+        let (numer, denom) = mach_timebase();
+        assert!(numer > 0 && denom > 0);
+    }
+
+    /// The real tap, against this Mac's own output: it plays a fixture through `afplay` and reads
+    /// the capture back. It needs the Audio Capture permission, so it is opt-in:
+    /// `MURMUR_TAP_PROBE=1 cargo test -p murmur-runtime --lib a_real_tap -- --ignored --nocapture`.
+    ///
+    /// `tccd` attributes the request to the *responsible* process, so a bare `cargo test` run asks
+    /// for the permission on behalf of the terminal (which has no `NSAudioCaptureUsageDescription`)
+    /// and is refused; the tap then still opens and the buffers read as silence. To see real
+    /// audio, run the same test binary inside a throwaway bundle that carries the key:
+    /// `cp target/debug/deps/murmur_runtime-<hash> Foo.app/Contents/MacOS/Foo`, an `Info.plist`
+    /// with `NSAudioCaptureUsageDescription`, `codesign --force --sign - Foo.app`, then
+    /// `open -W Foo.app --args a_real_tap --ignored --nocapture` with `MURMUR_TAP_PROBE=1`.
+    #[test]
+    #[ignore = "opens a real system audio tap; needs the Audio Capture permission"]
+    fn a_real_tap_captures_the_macs_playback() {
+        if std::env::var_os("MURMUR_TAP_PROBE").is_none() {
+            eprintln!("set MURMUR_TAP_PROBE=1 to run this probe");
+            return;
+        }
+        assert!(supported(), "this macOS can create a tap");
+        let dir = std::env::temp_dir().join(format!("murmur-tap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("the scratch folder is created");
+        let path = dir.join("mac_audio.pcm");
+        let capture = SystemAudio::open(path.clone()).expect("the tap opens");
+        assert!(capture.verify_output(&dir.join("output-check.wav"), || false));
+        assert_eq!(std::fs::metadata(&path).expect("track exists").len(), 0);
+        capture.arm();
+        // The mixer in `tests/fixtures/en.wav`, played through this Mac's default output.
+        let playing = std::process::Command::new("afplay")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/en.wav"
+            ))
+            .spawn()
+            .expect("afplay starts");
+        std::thread::sleep(Duration::from_millis(1_800));
+        assert!(capture.alive(), "the aggregate device stayed alive");
+        let stats = capture.stop();
+        let mut playing = playing;
+        let _ = playing.wait();
+        assert!(stats.first_host_ns > 0, "{stats:?}");
+        assert!(stats.frames > 0, "the tap wrote frames: {stats:?}");
+        let bytes = std::fs::read(&path).expect("the track file is readable");
+        let samples: Vec<i16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair))
+            .collect();
+        let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        eprintln!(
+            "tap probe: {} frames, {:.3} s, peak {peak}, drift {} ms",
+            stats.frames,
+            stats.frames as f64 / 16_000.0,
+            stats.drift_ms
+        );
+        assert!(
+            peak > 1_000,
+            "the playback reached the track (peak {peak}); a silent capture means the Audio \
+             Capture permission was refused for the responsible process, see this test's doc \
+             comment"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

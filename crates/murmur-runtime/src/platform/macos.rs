@@ -32,6 +32,9 @@ pub enum PrivacyPane {
     Microphone,
     Accessibility,
     ScreenCapture,
+    /// Where macOS 15 lists "System Audio Recording Only". Meetings names it so a refused
+    /// playback capture can send the user to the right switch.
+    SystemAudio,
 }
 
 impl PrivacyPane {
@@ -46,8 +49,37 @@ impl PrivacyPane {
             PrivacyPane::ScreenCapture => {
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
             }
+            PrivacyPane::SystemAudio => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"
+            }
         }
     }
+}
+
+/// Whether this Mac can run the Meetings experiment: Apple silicon and macOS 15 or newer.
+///
+/// The tap symbols are marked 14.2 in the SDK; Meetings starts at 15 on purpose and Murmur's own
+/// bundle floor stays 14.0. Nothing here resolves a symbol: the check is the CPU and the running
+/// system version, so an older Mac never loads the tap path.
+pub fn meetings_supported() -> bool {
+    cfg!(target_arch = "aarch64") && macos_major_version() >= 15
+}
+
+/// The running macOS major version (11 and later report their marketing major).
+fn macos_major_version() -> u32 {
+    let info = objc2_foundation::NSProcessInfo::processInfo();
+    let version = info.operatingSystemVersion();
+    u32::try_from(version.majorVersion).unwrap_or(0)
+}
+
+/// The verbatim version, for the log: no transcript, no personal data.
+pub fn macos_version_string() -> String {
+    let info = objc2_foundation::NSProcessInfo::processInfo();
+    let version = info.operatingSystemVersion();
+    format!(
+        "{}.{}.{}",
+        version.majorVersion, version.minorVersion, version.patchVersion
+    )
 }
 
 // SAFETY (all declarations below): these are plain C functions and constants exported by the

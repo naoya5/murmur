@@ -30,6 +30,7 @@ impl RuntimeHost for SilentHost {
     fn pill_state(&self, _state: &PillSnapshot) {}
     fn audio_level(&self, _level: f32) {}
     fn history_changed(&self) {}
+    fn meetings_changed(&self) {}
     fn settings_changed(&self, _settings: &Settings) {}
     fn overlay_state(&self, _state: OverlayPhase) {}
     fn set_pill_visible(&self, _visible: bool) {}
@@ -701,4 +702,282 @@ fn the_about_tab_words_a_failed_check() {
         !screen.has("banner-install"),
         "a failed check has nothing to install"
     );
+}
+
+// --- Meetings (experimental) ---
+
+/// A window over an `App` that has the Meetings coordinator installed, as the shell does.
+fn meetings_screen(name: &str, enabled: bool, japanese: bool, viewport: (f32, f32)) -> Screen {
+    let settings = Settings {
+        onboarding_completed: true,
+        meetings_enabled: enabled,
+        ui_language: if japanese {
+            UiLanguage::Ja
+        } else {
+            UiLanguage::En
+        },
+        ..Settings::default()
+    };
+    let (services, scratch) = app_on_scratch(name);
+    services.replace_settings(settings);
+    let meetings = services.install_meetings();
+    if enabled {
+        meetings.set_enabled(true);
+    }
+    let host: Host = Arc::new(SilentHost);
+    let main = Main::attached(Arc::clone(&services), Arc::downgrade(&host));
+    let mut rt = Runtime::new(main, view, viewport, Env::new(true, 1.0));
+    rt.frame(0.0);
+    Screen {
+        rt,
+        services,
+        _host: host,
+        _scratch: scratch,
+    }
+}
+
+/// A stored meeting: `minutes` old, with one turn per source.
+fn seed_meeting(screen: &Screen, minutes: i64) -> String {
+    let meetings = screen
+        .services
+        .meetings()
+        .expect("the coordinator is installed");
+    let now = chrono::Utc::now().timestamp_millis();
+    let started = now - minutes * 60_000;
+    let id = format!("{started}-meeting");
+    let row = murmur_runtime::adapters::store::MeetingRow {
+        id: id.clone(),
+        schema_version: murmur_core::meetings::SCHEMA_VERSION,
+        started_at_ms: started,
+        ended_at_ms: started + 60_000,
+        duration_ms: 60_000,
+        title: None,
+        state: murmur_core::meetings::RecordState::Ready,
+        language: Language::En,
+        model_id: "test-model".to_owned(),
+        warnings: Vec::new(),
+        error: None,
+        turns: 0,
+    };
+    let turns = vec![
+        murmur_runtime::adapters::store::TurnRow {
+            source: murmur_core::meetings::Source::Microphone,
+            start_frame: 0,
+            end_frame: 16_000,
+            text: "the local side".to_owned(),
+        },
+        murmur_runtime::adapters::store::TurnRow {
+            source: murmur_core::meetings::Source::MacAudio,
+            start_frame: 32_000,
+            end_frame: 48_000,
+            text: "the remote side".to_owned(),
+        },
+    ];
+    screen
+        .services
+        .store()
+        .insert_meeting(&row, &turns)
+        .expect("the meeting is stored");
+    meetings.reload();
+    id
+}
+
+#[test]
+fn the_sidebar_hides_meetings_while_the_experiment_is_off() {
+    let mut screen = Screen::sized(
+        "meetings-off",
+        Settings {
+            onboarding_completed: true,
+            ui_language: UiLanguage::En,
+            ..Settings::default()
+        },
+        &[],
+        (980.0, 1_200.0),
+    );
+    assert!(
+        !screen.has("nav-meetings"),
+        "no row while the experiment is off"
+    );
+    // The switch is still where the user turns it on.
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    assert!(screen.has("settings-meetings"), "the switch is in Settings");
+    assert!(
+        screen.has("settings-meetings-note"),
+        "with what turning it on does"
+    );
+    assert!(
+        !screen.services.paths().meetings.exists(),
+        "no folder appears while it is off"
+    );
+}
+
+#[test]
+fn enabling_the_experiment_adds_the_row_and_the_notice() {
+    let mut screen = meetings_screen("meetings-on", true, false, SIZE);
+    assert!(screen.has("nav-meetings"), "the row is there now");
+    screen.press("nav-meetings");
+    assert!(screen.has("screen-meetings"));
+    assert!(
+        screen.has("meetings-notice-body"),
+        "the notice is above Start"
+    );
+    assert!(screen.has("meetings-notice-consent"), "and says who to ask");
+    assert!(screen.has("meetings-start"), "one primary action: Start");
+    assert!(!screen.has("meetings-level-mic"), "nothing is live");
+}
+
+#[test]
+fn a_saved_meeting_lists_its_turns_and_copies_them() {
+    let mut screen = Screen::sized(
+        "meetings-detail",
+        Settings {
+            onboarding_completed: true,
+            meetings_enabled: true,
+            ui_language: UiLanguage::En,
+            ..Settings::default()
+        },
+        &[],
+        (980.0, 900.0),
+    );
+    screen.services.install_meetings().set_enabled(true);
+    let id = seed_meeting(&screen, 5);
+    screen.update(move |main: &mut Main| main.meetings_select(Some(id)));
+    screen.press("nav-meetings");
+    screen.settle();
+    let text = screen.text();
+    assert!(text.contains("the local side"), "the transcript is shown");
+    assert!(text.contains("the remote side"));
+    assert!(text.contains("You / microphone"), "with its source label");
+    assert!(screen.has("meetings-copy"), "and a copy button");
+    assert!(
+        !screen.has("meetings-retry"),
+        "a finished record offers no retry"
+    );
+}
+
+#[test]
+fn deleting_a_meeting_asks_first_and_then_removes_it() {
+    let mut screen = meetings_screen("meetings-delete", true, false, (980.0, 900.0));
+    let id = seed_meeting(&screen, 3);
+    screen.update(|main: &mut Main| main.meetings_select(Some(id.clone())));
+    screen.press("nav-meetings");
+    screen.settle();
+    screen.press("meetings-delete");
+    assert!(
+        screen.has("confirm-delete-meeting"),
+        "the sheet names what goes"
+    );
+    screen.press("sheet-confirm");
+    screen.settle();
+    assert!(
+        !screen.has("meetings-copy"),
+        "the details are gone with the record"
+    );
+    assert!(
+        screen
+            .services
+            .store()
+            .meeting(&id)
+            .expect("the read works")
+            .is_none(),
+        "the row was deleted"
+    );
+}
+
+#[test]
+fn turning_it_off_returns_to_home_and_keeps_the_records() {
+    let mut screen = meetings_screen("meetings-off-again", true, false, (980.0, 1_200.0));
+    seed_meeting(&screen, 2);
+    screen.press("nav-meetings");
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("settings-meetings");
+    screen.settle();
+    assert!(
+        !screen.services.settings().meetings_enabled,
+        "the switch saved off"
+    );
+    assert!(!screen.has("nav-meetings"), "the row is gone");
+    assert_eq!(
+        screen.rt.state.tab(),
+        Tab::Settings,
+        "the screen the user was on stays, because it still exists"
+    );
+    assert!(
+        !screen
+            .services
+            .store()
+            .list_meetings(10)
+            .expect("the list reads")
+            .is_empty(),
+        "saved records stay on this Mac"
+    );
+
+    // A window that is showing the hidden screen returns to Home instead of an empty pane.
+    screen.update(|main: &mut Main| {
+        main.settings.meetings_enabled = true;
+        main.tab = Tab::Meetings;
+        main.settings_changed(&Settings {
+            meetings_enabled: false,
+            ..Settings::default()
+        });
+    });
+    screen.settle();
+    assert_eq!(
+        screen.rt.state.tab(),
+        Tab::Home,
+        "an off experiment cannot be the open screen"
+    );
+}
+
+#[test]
+fn a_meeting_never_lands_in_the_dictation_history() {
+    let screen = meetings_screen("meetings-history", true, false, SIZE);
+    seed_meeting(&screen, 1);
+    let page = screen
+        .services
+        .store()
+        .list_page("", 20, 0)
+        .expect("the history reads");
+    assert_eq!(page.1, 0, "no dictation row was written");
+    let totals = screen
+        .services
+        .store()
+        .day_totals()
+        .expect("the totals read");
+    assert!(
+        totals.iter().all(|day| day.sessions == 0),
+        "no session was counted"
+    );
+}
+
+#[test]
+fn meetings_require_confirmation_and_a_busy_microphone_never_opens_a_second_stream() {
+    use murmur_runtime::mic_lease::Holder;
+    let mut screen = meetings_screen("meetings-consent", true, false, (980.0, 900.0));
+    let _lease = screen
+        .services
+        .mic_lease()
+        .try_acquire(Holder::Dictation)
+        .unwrap();
+    screen.press("nav-meetings");
+    screen.press("meetings-start");
+    assert!(screen.has("confirm-start-meeting"));
+    screen.press("sheet-cancel");
+    assert!(screen.has("meetings-start"));
+    assert!(!screen.services.paths().meetings.exists());
+    for _ in 0..2 {
+        screen.press("meetings-start");
+        screen.press("sheet-confirm");
+        screen.update(Main::meetings_changed);
+        screen.settle();
+        assert!(screen.text().contains("The microphone is in use"));
+        assert!(screen.has("meetings-start"));
+        assert_eq!(
+            screen.services.mic_lease().current(),
+            Some(Holder::Dictation)
+        );
+        assert!(!screen.services.paths().meetings.exists());
+    }
 }

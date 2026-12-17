@@ -19,6 +19,7 @@ REQUIRED_SOT_IDS=(
   ui-strings
   design-tokens
   annotations
+  meetings
   refine
   llm-sidecar-protocol
   runtime-host

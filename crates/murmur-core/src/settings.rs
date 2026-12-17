@@ -139,6 +139,10 @@ pub struct Settings {
     pub refine_enabled: bool,
     /// Convert spoken enumerations into bullet lists. Snapshotted at recording start.
     pub refine_lists: bool,
+    /// Experimental: Meetings (the microphone and the Mac's playback, transcribed locally).
+    /// Off by default; while off there is no tab, no folder, no permission prompt, no capture
+    /// and no model work (`core/meetings.rs`).
+    pub meetings_enabled: bool,
 }
 
 /// Default accelerator of the annotations hotkey.
@@ -182,6 +186,7 @@ impl Default for Settings {
             translate_hotkey: DEFAULT_TRANSLATE_HOTKEY.to_owned(),
             refine_enabled: false,
             refine_lists: true,
+            meetings_enabled: false,
         }
     }
 }
@@ -217,6 +222,7 @@ pub enum SettingKey {
     TranslateHotkey,
     RefineEnabled,
     RefineLists,
+    MeetingsEnabled,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -280,6 +286,7 @@ impl Settings {
             translate_hotkey,
             refine_enabled,
             refine_lists,
+            meetings_enabled,
         } = self;
         let mut keys = Vec::new();
         let mut check = |changed: bool, key: SettingKey| {
@@ -359,6 +366,10 @@ impl Settings {
             SettingKey::RefineEnabled,
         );
         check(*refine_lists != new.refine_lists, SettingKey::RefineLists);
+        check(
+            *meetings_enabled != new.meetings_enabled,
+            SettingKey::MeetingsEnabled,
+        );
         keys
     }
 
@@ -1070,6 +1081,29 @@ mod tests {
                 Err(SettingsError::Parse(_))
             ));
         }
+    }
+
+    #[test]
+    fn meetings_are_off_by_default_and_an_old_file_keeps_them_off() {
+        assert!(!Settings::default().meetings_enabled);
+        assert!(!Settings::migrate("{}").unwrap().meetings_enabled);
+        assert!(
+            !Settings::migrate(r#"{"annotations_enabled":true}"#)
+                .unwrap()
+                .meetings_enabled,
+            "an older file never turns the experiment on"
+        );
+        let on = Settings {
+            meetings_enabled: true,
+            ..Settings::default()
+        };
+        assert_eq!(
+            Settings::default().diff(&on),
+            vec![SettingKey::MeetingsEnabled]
+        );
+        let json = serde_json::to_string(&on).unwrap();
+        assert!(json.contains("\"meetings_enabled\":true"));
+        assert_eq!(Settings::migrate(&json).unwrap(), on);
     }
 
     #[test]

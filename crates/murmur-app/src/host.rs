@@ -104,6 +104,18 @@ impl RuneHost {
         }
     }
 
+    /// Brings the window forward on the Meetings screen, for the tray's Stop and its Open item.
+    pub fn open_meetings(&self) {
+        let main = self.main.lock().ok().and_then(|slot| slot.clone());
+        if let Some(main) = main {
+            main.update(|main: &mut Main, _tx| {
+                main.set_tab(crate::main_window::Tab::Meetings);
+                main.meetings_changed();
+            });
+            main.open();
+        }
+    }
+
     /// The services, for the shell's own wiring (the tray's actions, the hotkeys).
     pub fn services(&self) -> &Arc<App> {
         &self.services
@@ -242,6 +254,16 @@ impl RuntimeHost for RuneHost {
         self.refresh_tray();
     }
 
+    fn meetings_changed(&self) {
+        // The coordinator already bounds level ticks. Never throttle state changes: a
+        // refusal, cancelled open or completed run has no subsequent tick to correct the UI.
+        let main = self.main.lock().ok().and_then(|slot| slot.clone());
+        if let Some(main) = main {
+            main.update(|main: &mut Main, _tx| main.meetings_changed());
+        }
+        self.refresh_tray();
+    }
+
     fn settings_changed(&self, settings: &Settings) {
         let ui_ja = wants_japanese(settings.ui_language);
         if let Ok(mut slot) = self.ui_ja.lock() {
@@ -339,6 +361,7 @@ impl RuntimeHost for RuneHost {
         overlay.update(move |overlay: &mut Overlay, _tx| overlay.interactive = interactive);
     }
 
+    /// Replaces the menu. `rune::Tray::set_menu` may be called from any thread.
     fn refresh_tray(&self) {
         let tray = self.tray.lock().ok().and_then(|slot| slot.clone());
         let Some(tray) = tray else {

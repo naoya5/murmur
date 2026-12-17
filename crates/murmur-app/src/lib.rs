@@ -212,6 +212,14 @@ fn start() -> Result<Shell, String> {
         .map_err(|error| format!("no async runtime: {error}"))?;
     let ui_ja = pill::wants_japanese(services.settings().ui_language);
     let host = Arc::new(RuneHost::new(Arc::clone(&services), ui_ja));
+    // The runtime's port back into the shell, and the Meetings coordinator's owner: both are
+    // installed before anything can ask for them.
+    services.set_host(Arc::clone(&host) as Host);
+    let meetings = services.install_meetings();
+    if services.settings().meetings_enabled {
+        // Enabled at launch: Idle, then the background scan offers the drafts a crash left.
+        meetings.set_enabled(true);
+    }
 
     let controller = {
         // Inside the executor's context, so the controller loop and every blocking job the
@@ -256,6 +264,20 @@ fn on_tray_action(action: TrayAction, host: &Arc<RuneHost>, services: &Arc<App>)
                     mode: RecordMode::Toggle,
                     refine: None,
                 });
+            }
+        }
+        TrayAction::OpenMeetings => {
+            host.show_main();
+            host.open_meetings();
+        }
+        TrayAction::StopMeeting => {
+            // The menu's Stop: the same call the screen's button makes, then the window shows the
+            // transcription it started.
+            if let Some(meetings) = services.meetings() {
+                if meetings.live() {
+                    meetings.stop();
+                }
+                host.open_meetings();
             }
         }
         TrayAction::SetLanguage(language) => {
@@ -386,6 +408,11 @@ pub fn shutdown(services: &Arc<App>) {
     if let Some(controller) = services.controller() {
         controller.send(Msg::Shutdown);
     }
+    // A meeting that is live is sealed first: quitting keeps what it captured, as an interrupted
+    // recording whose audio can still be transcribed. Bounded inside the coordinator.
+    if let Some(meetings) = services.meetings() {
+        meetings.shutdown();
+    }
     // A sidecar also exits by itself when Murmur's end closes its input.
     services.refiner().shutdown();
     services.inference().shutdown(INFERENCE_SHUTDOWN);
@@ -458,6 +485,7 @@ pub(crate) mod tests {
             db: dir.join("murmur.db"),
             settings: dir.join("settings.json"),
             annotations: dir.join("annotations"),
+            meetings: dir.join("meetings"),
             logs: dir.join("logs"),
             data: dir.clone(),
         };

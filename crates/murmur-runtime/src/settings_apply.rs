@@ -409,6 +409,15 @@ fn apply(
         SettingKey::RefineEnabled => Ok(()),
         // Carried by the core RefinePlan from the next hotkey press, including warm-up.
         SettingKey::RefineLists => Ok(()),
+        // Meetings (experimental). The coordinator owns the transition: on, it scans and cleans
+        // old drafts; off, it stops a live capture, keeps committed records and hides the tab.
+        // No permission prompt and no folder is created here.
+        SettingKey::MeetingsEnabled => {
+            if let Some(meetings) = services.meetings() {
+                meetings.set_enabled(next.meetings_enabled);
+            }
+            Ok(())
+        }
         // Translation registers only its hotkey here. Teardown is applied after save and keeps
         // the shared cleanup model while dictation cleanup is on.
         SettingKey::TranslateEnabled => {

@@ -47,6 +47,7 @@ use crate::inference::{
     InferenceError, InferenceOutput, RangesRequest, RegionsRequest, StreamId, StreamRequest,
     TranscribeRequest,
 };
+use crate::mic_lease::{Holder, MicLease};
 use crate::platform::macos::{self, Permission, PrivacyPane};
 use crate::task;
 
@@ -195,6 +196,9 @@ struct SessionCtx {
     t_hotkey: Instant,
     t_stop: Option<Instant>,
     recorder: Option<Recorder>,
+    /// The microphone lease: held from the start until the session ends, so a meeting cannot open
+    /// the same device meanwhile. Only held, never read: dropping the context releases it.
+    _lease: Option<MicLease>,
     paused: bool,
     stop_requested: bool,
     /// Resolves once the recorder has stopped and the spool is complete.
@@ -741,6 +745,18 @@ impl Controller {
         let settings = self.services.settings();
         let language = self.language_override.take().unwrap_or(settings.language);
         self.last_language = language;
+        // The microphone is one resource: a meeting holding it refuses this start instead of
+        // opening the device beside it. Nothing is warmed or deferred when it is taken.
+        let holder = match kind {
+            SessionKind::Annotation => Holder::Annotation,
+            SessionKind::Dictation => match self.machine.active_refine() {
+                Some(RefineKind::Translate) => Holder::Translation,
+                _ => Holder::Dictation,
+            },
+        };
+        let lease = self.services.mic_lease().try_acquire(holder);
+        // A refused start warms nothing and opens nothing: it reports at once.
+        let busy = lease.is_none();
         let spool_path = self
             .services
             .paths()
@@ -753,10 +769,13 @@ impl Controller {
         // An annotation session is transcribed per segment at stop instead; it only warms the
         // model here.
         let annotation = kind == SessionKind::Annotation;
-        if annotation && let Some((model, vad)) = self.services.model_specs(language) {
+        if annotation
+            && !busy
+            && let Some((model, vad)) = self.services.model_specs(language)
+        {
             self.services.inference().warm(model, vad);
         }
-        let specs = (!annotation)
+        let specs = (!annotation && !busy)
             .then(|| self.services.model_specs(language))
             .flatten();
         let stream = specs.map(|(model, vad)| {
@@ -785,6 +804,7 @@ impl Controller {
                 t_hotkey: Instant::now(),
                 t_stop: None,
                 recorder: None,
+                _lease: lease,
                 paused: false,
                 stop_requested: false,
                 audio_tx: Some(audio_tx),
@@ -802,6 +822,21 @@ impl Controller {
                 screen_done: None,
             },
         );
+        // Refused: the microphone is held by a meeting. Report at once and open nothing.
+        if busy {
+            tracing::warn!(
+                session = session.0,
+                "the microphone is held by another capture"
+            );
+            let tx = self.tx.clone();
+            task::spawn(async move {
+                let _ = tx.send(Msg::CaptureOpened {
+                    session,
+                    result: Err(CaptureError::Busy),
+                });
+            });
+            return;
+        }
         // The model may still be loading; recording starts anyway.
         if stream.is_none() {
             self.services.ensure_model_loaded(language);

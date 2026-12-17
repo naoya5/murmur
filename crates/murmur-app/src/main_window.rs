@@ -34,7 +34,9 @@ use crate::i18n::Strings;
 use crate::theme::{Tokens, geometry, radius, space, text as type_};
 use crate::ui::{self, Confirm, Toast};
 use crate::updater;
-use crate::views::{self, Snapshot, dictionary, history, home, models, onboarding, settings};
+use crate::views::{
+    self, Snapshot, dictionary, history, home, meetings, models, onboarding, settings,
+};
 
 /// The window's size in points: room for the sidebar and a content panel.
 pub const SIZE: (f32, f32) = (980.0, 660.0);
@@ -47,6 +49,8 @@ const TOAST_LIFE: Duration = Duration::from_millis(1_800);
 pub enum Tab {
     Home,
     History,
+    /// Meetings, while the experiment is on (it sits next to History, as the mockup has it).
+    Meetings,
     Dictionary,
     Models,
     Settings,
@@ -58,20 +62,30 @@ impl Tab {
         match self {
             Tab::Home => "nav-home",
             Tab::History => "nav-history",
+            Tab::Meetings => "nav-meetings",
             Tab::Dictionary => "nav-dictionary",
             Tab::Models => "nav-models",
             Tab::Settings => "nav-settings",
         }
     }
 
-    /// All five, in sidebar order.
-    pub const ALL: [Tab; 5] = [
+    /// All six, in sidebar order. [`Tab::Meetings`] is only drawn while the experiment is on.
+    pub const ALL: [Tab; 6] = [
         Tab::Home,
         Tab::History,
+        Tab::Meetings,
         Tab::Dictionary,
         Tab::Models,
         Tab::Settings,
     ];
+
+    /// The tabs the sidebar draws, given whether the experiment is on.
+    pub fn visible(meetings: bool) -> Vec<Tab> {
+        Tab::ALL
+            .into_iter()
+            .filter(|tab| meetings || *tab != Tab::Meetings)
+            .collect()
+    }
 }
 
 /// A confirmation the window is waiting for, and what to do when it is confirmed.
@@ -96,6 +110,12 @@ pub enum ConfirmAction {
     ResetStats,
     /// Finish the first-run guide, or show it again.
     SetOnboarding(bool),
+    /// The user confirmed the two-source scope and participants' consent.
+    StartMeeting,
+    /// Delete one recording and the audio kept for it.
+    DeleteMeeting(String),
+    /// Turn the Meetings experiment off after the sheet named the outcome.
+    DisableMeetings,
 }
 
 /// The main window's state.
@@ -364,6 +384,9 @@ impl Main {
     pub fn settings_changed(&mut self, settings: &Settings) {
         self.settings = settings.clone();
         self.strings = crate::i18n::for_ui_language(settings.ui_language);
+        // Turning the experiment off hides its row: a window showing it returns to a screen that
+        // exists rather than an empty one.
+        self.keep_tab_reachable();
     }
 
     /// Saves a change through `settings_apply`, which validates it, applies its side effects and
@@ -440,6 +463,158 @@ impl Main {
     /// Re-reads the permissions, after the user granted one in System Settings.
     pub fn refresh_permissions(&mut self) {
         self.refresh();
+    }
+
+    /// The Meetings coordinator, when the shell installed one.
+    pub fn meetings(&self) -> Option<&Arc<murmur_runtime::meetings::Meetings>> {
+        self.services.as_ref()?.meetings()
+    }
+
+    /// Re-reads only the Meetings screen: the snapshot is memory, the turns are one short query.
+    /// Called at most a few times a second by `RuneHost::meetings_changed`.
+    pub fn meetings_changed(&mut self) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let Some(handle) = self.handle() else {
+            self.apply_meetings(views::meeting_view(&services));
+            return;
+        };
+        let _job = task::spawn_blocking(move || {
+            let view = views::meeting_view(&services);
+            handle.update(move |main: &mut Main, _tx| main.apply_meetings(view));
+        });
+    }
+
+    /// Takes a Meetings view the runtime just produced.
+    pub fn apply_meetings(&mut self, view: Option<views::MeetingView>) {
+        let notice = view.as_ref().and_then(|view| view.snapshot.notice);
+        match &mut self.snapshot {
+            Some(snapshot) => snapshot.meetings = view,
+            // No snapshot yet: read everything, which builds one.
+            None => self.refresh(),
+        }
+        // A new notice becomes a toast once; the runtime drops it so the next push is silent.
+        if let Some(notice) = notice
+            && self
+                .meetings()
+                .is_some_and(|meetings| meetings.take_notice_if(notice))
+        {
+            let sentence = self.strings.meeting_notice(notice);
+            self.toast(sentence);
+        }
+        // A sidebar row that disappeared under the selection returns to Home.
+        self.keep_tab_reachable();
+    }
+
+    /// Whether the Meetings row belongs in the sidebar: the experiment is on.
+    pub fn shows_meetings_tab(&self) -> bool {
+        self.settings.meetings_enabled
+    }
+
+    /// Returns to Home when the open screen is no longer in the sidebar.
+    pub fn keep_tab_reachable(&mut self) {
+        if self.tab() == Tab::Meetings && !self.shows_meetings_tab() {
+            self.tab = Tab::Home;
+        }
+    }
+
+    /// Opening the screen or dismissing this sheet never opens a device.
+    pub fn meetings_start(&mut self) {
+        let strings = self.t();
+        let overlay = Confirm {
+            key: "confirm-start-meeting",
+            title: strings.meetings.consent_title.to_owned(),
+            body: strings.meetings.confirm_scope.to_owned(),
+            confirm_label: strings.meetings.start.to_owned(),
+            cancel_label: strings.common.cancel.to_owned(),
+            destructive: false,
+        };
+        self.ask(overlay, ConfirmAction::StartMeeting);
+    }
+
+    /// Stops the live capture (or cancels a start that is still opening).
+    pub fn meetings_stop(&mut self) {
+        if let Some(meetings) = self.meetings() {
+            meetings.stop();
+        }
+    }
+
+    /// Cancels a transcription and keeps its audio for a retry.
+    pub fn meetings_cancel(&mut self) {
+        if let Some(meetings) = self.meetings() {
+            meetings.cancel_processing();
+        }
+    }
+
+    /// Asks the runtime which record to show. Details are read on the next refresh.
+    pub fn meetings_select(&mut self, id: Option<String>) {
+        if let Some(meetings) = self.meetings() {
+            meetings.select(id);
+            self.meetings_changed();
+        }
+    }
+
+    /// Transcribes an interrupted record again from the audio it kept.
+    pub fn meetings_retry(&mut self, id: String) {
+        if let Some(meetings) = self.meetings() {
+            meetings.retry(&id);
+            self.meetings_changed();
+        }
+    }
+
+    /// Deletes a record and its audio, after the sheet asked.
+    pub fn meetings_delete(&mut self, id: String) {
+        if let Some(meetings) = self.meetings() {
+            meetings.delete(&id);
+            self.meetings_changed();
+        }
+    }
+
+    /// Copies the selected transcript as Markdown. The read and the clipboard write both run off
+    /// the UI thread; the words are drawn nowhere but the window and the clipboard.
+    pub fn meetings_copy(&mut self, id: String) {
+        let Some(meetings) = self.meetings().cloned() else {
+            return;
+        };
+        let japanese = self.strings.locale.tight();
+        self.run(
+            move || meetings.markdown(&id, japanese),
+            |main: &mut Main, result: Result<String, String>| match result {
+                Ok(markdown) => main.copy(&markdown),
+                Err(error) => main.toast(error),
+            },
+        );
+    }
+
+    /// Turns the Meetings experiment on, or asks before turning it off while it is working: the
+    /// sheet names what happens to the audio that is already captured.
+    pub fn toggle_meetings(&mut self) {
+        if !self.settings.meetings_enabled {
+            self.save(|settings| settings.meetings_enabled = true);
+            return;
+        }
+        let working = self
+            .meetings()
+            .map(|meetings| {
+                let snapshot = meetings.snapshot();
+                snapshot.state.is_live()
+                    || snapshot.state == murmur_core::meetings::State::Processing
+            })
+            .unwrap_or(false);
+        if !working {
+            self.save(|settings| settings.meetings_enabled = false);
+            return;
+        }
+        let overlay = Confirm {
+            key: "confirm-disable-meetings",
+            title: self.t().meetings.disable_title.to_owned(),
+            body: self.t().meetings.disable_body.to_owned(),
+            confirm_label: self.t().meetings.disable_confirm.to_owned(),
+            cancel_label: self.t().common.cancel.to_owned(),
+            destructive: true,
+        };
+        self.ask(overlay, ConfirmAction::DisableMeetings);
     }
 
     /// Opens the System Settings pane of one permission and polls briefly for the grant.
@@ -910,6 +1085,13 @@ fn confirm_action(main: &mut Main, action: ConfirmAction) {
         ConfirmAction::SetOnboarding(done) => main.save(move |settings| {
             settings.onboarding_completed = done;
         }),
+        ConfirmAction::StartMeeting => {
+            if let Some(meetings) = main.meetings() {
+                meetings.start();
+            }
+        }
+        ConfirmAction::DeleteMeeting(id) => main.meetings_delete(id),
+        ConfirmAction::DisableMeetings => main.save(|settings| settings.meetings_enabled = false),
     }
 }
 
@@ -933,11 +1115,12 @@ fn sidebar(main: &Main, t: Tokens) -> El {
         .px(space::S3)
         .pb(space::S3)
         .gap(3.0);
-    for tab in Tab::ALL {
+    for tab in Tab::visible(main.shows_meetings_tab()) {
         let selected = main.tab() == tab;
         let (label, icon_kind) = match tab {
             Tab::Home => (main.t().nav.home, ui::Icon::Home),
             Tab::History => (main.t().nav.history, ui::Icon::History),
+            Tab::Meetings => (main.t().nav.meetings, ui::Icon::Mic),
             Tab::Dictionary => (main.t().nav.dictionary, ui::Icon::Dictionary),
             Tab::Models => (main.t().nav.models, ui::Icon::Models),
             Tab::Settings => (main.t().nav.settings, ui::Icon::Settings),
@@ -1003,6 +1186,7 @@ fn content(main: &Main, t: Tokens) -> El {
     let screen = match main.tab() {
         Tab::Home => home::view(main, t),
         Tab::History => history::view(main, t),
+        Tab::Meetings => meetings::view(main, t),
         Tab::Dictionary => dictionary::view(main, t),
         Tab::Models => models::view(main, t),
         Tab::Settings => settings::view(main, t),

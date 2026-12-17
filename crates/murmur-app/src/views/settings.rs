@@ -600,7 +600,8 @@ fn recording(main: &Main, t: Tokens) -> El {
         .min_h(0.0)
         .gap(space::S4)
         .scroll(rune::ScrollSpec::default())
-        .child(recording_group);
+        .child(recording_group)
+        .child(meetings_group(main, t));
     for group in experimental_groups(main, t) {
         panel = panel.child(group);
     }
@@ -746,6 +747,41 @@ fn experimental_groups(main: &Main, t: Tokens) -> Vec<El> {
     let translate_group = ui::group(t, None, translate_rows);
 
     vec![ann_group, refine_group, translate_group]
+}
+
+/// The Meetings experiment's switch. Turning it off while a capture or a transcription runs asks
+/// first, because the sheet names what happens to the audio that is already captured.
+fn meetings_group(main: &Main, t: Tokens) -> El {
+    let s = main.t();
+    let on = main.settings().meetings_enabled;
+    let mut rows = vec![ui::setting_row_with_icon(
+        t,
+        Some(ui::Icon::Mic),
+        "settings-meetings",
+        s.settings.meetings.to_owned(),
+        Some(s.settings.meetings_hint.to_owned()),
+        None,
+        Some(on),
+        ui::toggle(t, on),
+        Some(|main: &mut Main| main.toggle_meetings()),
+    )];
+    rows.push(ui::note_row(
+        t,
+        "settings-meetings-note",
+        s.settings.meetings_note.to_owned(),
+    ));
+    ui::group_keyed(
+        t,
+        "group-meetings",
+        Some(s.settings.experimental_title),
+        Some(ui::badge(
+            t,
+            "settings-meetings-badge",
+            s.settings.experimental_badge,
+            crate::theme::Tone::Accent,
+        )),
+        rows,
+    )
 }
 
 /// Whether the cleanup model is on this Mac, and why its sidecar did not start.

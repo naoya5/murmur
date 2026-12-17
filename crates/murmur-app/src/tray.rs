@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use murmur_core::Language;
+use murmur_core::meetings::State;
 use murmur_core::refine::{RefineKind, RefineStatus};
 use murmur_runtime::adapters::store;
 use murmur_runtime::app::App;
@@ -30,12 +31,25 @@ const PREVIEW_CHARS: usize = 40;
 pub struct TrayModel {
     /// A session is running: the toggle reads "Stop recording".
     pub recording: bool,
+    /// A meeting is being captured or transcribed: the menu shows it with a Stop command.
+    pub meeting: Option<MeetingItem>,
     /// The dictation language the checkmarks follow.
     pub language: Language,
     /// The newest rows, already cut to their previews.
     pub recent: Vec<RecentItem>,
     /// The menu's language, from the UI language setting.
     pub ui_ja: bool,
+}
+
+/// The Meetings line the tray shows while the experiment is working.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeetingItem {
+    /// Both sources are opening.
+    Opening,
+    /// The microphone and this Mac's audio are being captured: Stop is offered.
+    Recording,
+    /// The sealed audio is being transcribed.
+    Processing,
 }
 
 /// One recent history row: its id, its text and, when it differs, the text before the model step.
@@ -51,6 +65,10 @@ pub struct RecentItem {
 pub enum TrayAction {
     OpenMain,
     ToggleRecording,
+    /// Open the Meetings screen beside the menu.
+    OpenMeetings,
+    /// Stop the live meeting capture and transcribe it.
+    StopMeeting,
     SetLanguage(Language),
     CopyLast,
     CopyRecent(String),
@@ -63,6 +81,9 @@ pub enum TrayAction {
 
 const ID_OPEN: &str = "open";
 const ID_TOGGLE: &str = "toggle";
+const ID_MEETING_STATE: &str = "meeting-state";
+const ID_MEETING_STOP: &str = "meeting-stop";
+const ID_MEETING_OPEN: &str = "meeting-open";
 const ID_LANG: &str = "language";
 const ID_LANG_JA: &str = "lang-ja";
 const ID_LANG_EN: &str = "lang-en";
@@ -79,6 +100,8 @@ pub fn action_from_id(id: &str) -> Option<TrayAction> {
     match id {
         ID_OPEN => Some(TrayAction::OpenMain),
         ID_TOGGLE => Some(TrayAction::ToggleRecording),
+        ID_MEETING_STOP => Some(TrayAction::StopMeeting),
+        ID_MEETING_OPEN => Some(TrayAction::OpenMeetings),
         ID_LANG_JA => Some(TrayAction::SetLanguage(Language::Ja)),
         ID_LANG_EN => Some(TrayAction::SetLanguage(Language::En)),
         ID_COPY_LAST => Some(TrayAction::CopyLast),
@@ -110,6 +133,12 @@ struct Labels {
     no_history: &'static str,
     updates: &'static str,
     quit: &'static str,
+    /// The live meeting's state line, and its Stop command.
+    meeting_opening: &'static str,
+    meeting_recording: &'static str,
+    meeting_processing: &'static str,
+    meeting_stop: &'static str,
+    meeting_open: &'static str,
 }
 
 fn labels(ui_ja: bool) -> Labels {
@@ -126,6 +155,11 @@ fn labels(ui_ja: bool) -> Labels {
             no_history: "履歴はありません",
             updates: "アップデートを確認",
             quit: "Murmur を終了",
+            meeting_opening: "会議: 準備中",
+            meeting_recording: "会議: 録音中",
+            meeting_processing: "会議: 文字起こし中",
+            meeting_stop: "会議を停止して文字起こし",
+            meeting_open: "会議を開く",
         }
     } else {
         Labels {
@@ -140,6 +174,11 @@ fn labels(ui_ja: bool) -> Labels {
             no_history: "No history yet",
             updates: "Check for updates",
             quit: "Quit Murmur",
+            meeting_opening: "Meeting: opening",
+            meeting_recording: "Meeting: recording",
+            meeting_processing: "Meeting: transcribing",
+            meeting_stop: "Stop meeting and transcribe",
+            meeting_open: "Open Meetings",
         }
     }
 }
@@ -188,15 +227,38 @@ pub fn menu(model: &TrayModel) -> Vec<TrayItem> {
         TrayItem::action(ID_OPEN, t.open),
         TrayItem::action(ID_TOGGLE, if model.recording { t.stop } else { t.start }),
         TrayItem::Separator,
-        TrayItem::action(ID_LANG, t.language).enabled(false),
-        TrayItem::action(ID_LANG_JA, language_name(Language::Ja))
-            .checked(model.language == Language::Ja),
-        TrayItem::action(ID_LANG_EN, language_name(Language::En))
-            .checked(model.language == Language::En),
-        TrayItem::Separator,
-        TrayItem::action(ID_COPY_LAST, t.copy_last).enabled(!model.recent.is_empty()),
-        TrayItem::action(ID_RECENT_HEADER, t.recent).enabled(false),
     ];
+    // The meeting, while there is one: its state as a disabled line, then what can be done about
+    // it. No hotkey, as the contract says.
+    if let Some(meeting) = model.meeting {
+        let state = match meeting {
+            MeetingItem::Opening => t.meeting_opening,
+            MeetingItem::Recording => t.meeting_recording,
+            MeetingItem::Processing => t.meeting_processing,
+        };
+        items.push(TrayItem::action(ID_MEETING_STATE, state).enabled(false));
+        if meeting == MeetingItem::Recording {
+            items.push(TrayItem::action(ID_MEETING_STOP, t.meeting_stop));
+        }
+        items.push(TrayItem::action(ID_MEETING_OPEN, t.meeting_open));
+        items.push(TrayItem::Separator);
+    }
+    let mut items = {
+        let mut full = items;
+        full.push(TrayItem::action(ID_LANG, t.language).enabled(false));
+        full.push(
+            TrayItem::action(ID_LANG_JA, language_name(Language::Ja))
+                .checked(model.language == Language::Ja),
+        );
+        full.push(
+            TrayItem::action(ID_LANG_EN, language_name(Language::En))
+                .checked(model.language == Language::En),
+        );
+        full.push(TrayItem::Separator);
+        full.push(TrayItem::action(ID_COPY_LAST, t.copy_last).enabled(!model.recent.is_empty()));
+        full.push(TrayItem::action(ID_RECENT_HEADER, t.recent).enabled(false));
+        full
+    };
     if model.recent.is_empty() {
         items.push(TrayItem::action(ID_NO_HISTORY, t.no_history).enabled(false));
     } else {
@@ -254,6 +316,15 @@ pub fn model(services: &App, ui_ja: bool) -> TrayModel {
             services.pill_state().view,
             murmur_core::session::PillView::Hidden | murmur_core::session::PillView::Notice { .. }
         ),
+        meeting: services.meetings().and_then(|meetings| {
+            let snapshot = meetings.snapshot();
+            match snapshot.state {
+                State::Starting | State::Stopping => Some(MeetingItem::Opening),
+                State::Recording => Some(MeetingItem::Recording),
+                State::Processing => Some(MeetingItem::Processing),
+                _ => None,
+            }
+        }),
         language: settings.language,
         recent,
         ui_ja,
@@ -379,6 +450,7 @@ mod tests {
     fn sample(recent: Vec<RecentItem>) -> TrayModel {
         TrayModel {
             recording: false,
+            meeting: None,
             language: Language::Ja,
             recent,
             ui_ja: false,

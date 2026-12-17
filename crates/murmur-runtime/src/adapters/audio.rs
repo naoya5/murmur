@@ -805,7 +805,7 @@ fn append(
     }
 }
 
-fn to_s16(sample: f32) -> i16 {
+pub(crate) fn to_s16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
 
@@ -837,7 +837,7 @@ fn downmix_into(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
 }
 
 /// Source rate / channels -> 16 kHz mono. Streaming: `push` any number of whole frames, then `finish`.
-struct Converter {
+pub(crate) struct Converter {
     channels: usize,
     source_rate: u32,
     resampler: Option<Fft<f32>>,
@@ -854,7 +854,7 @@ struct Converter {
 }
 
 impl Converter {
-    fn new(source_rate: u32, channels: usize) -> Result<Converter, AudioError> {
+    pub(crate) fn new(source_rate: u32, channels: usize) -> Result<Converter, AudioError> {
         if channels == 0 || source_rate == 0 {
             return Err(AudioError::Device("invalid source format".into()));
         }
@@ -908,7 +908,11 @@ impl Converter {
     }
 
     /// Takes interleaved source samples (whole frames) and appends finished 16 kHz mono samples to `out`.
-    fn push(&mut self, interleaved: &[f32], out: &mut Vec<f32>) -> Result<(), AudioError> {
+    pub(crate) fn push(
+        &mut self,
+        interleaved: &[f32],
+        out: &mut Vec<f32>,
+    ) -> Result<(), AudioError> {
         let frames = interleaved.len() / self.channels;
         self.in_frames += frames as u64;
         let Some(rs) = self.resampler.as_mut() else {
@@ -943,7 +947,7 @@ impl Converter {
     }
 
     /// Flushes the resampler tail so the output length matches the input duration.
-    fn finish(&mut self, out: &mut Vec<f32>) -> Result<(), AudioError> {
+    pub(crate) fn finish(&mut self, out: &mut Vec<f32>) -> Result<(), AudioError> {
         let Some(rs) = self.resampler.as_mut() else {
             return Ok(());
         };
@@ -996,7 +1000,7 @@ fn emit(produced: &[f32], delay_left: &mut usize, out_frames: &mut u64, out: &mu
 }
 
 /// RMS level meter over windows of 1/30 s of 16 kHz audio.
-struct LevelMeter {
+pub(crate) struct LevelMeter {
     window: usize,
     sum_sq: f64,
     count: usize,
@@ -1004,14 +1008,20 @@ struct LevelMeter {
 
 impl LevelMeter {
     fn new() -> LevelMeter {
+        LevelMeter::with_rate(LEVEL_RATE)
+    }
+
+    /// A meter that emits `events_per_second` (a meeting track asks for ten, a dictation for
+    /// thirty).
+    pub(crate) fn with_rate(events_per_second: u32) -> LevelMeter {
         LevelMeter {
-            window: (TARGET_RATE / LEVEL_RATE) as usize,
+            window: (TARGET_RATE / events_per_second.max(1)) as usize,
             sum_sq: 0.0,
             count: 0,
         }
     }
 
-    fn feed(&mut self, samples: &[f32], mut emit: impl FnMut(f32)) {
+    pub(crate) fn feed(&mut self, samples: &[f32], mut emit: impl FnMut(f32)) {
         for &s in samples {
             self.sum_sq += f64::from(s) * f64::from(s);
             self.count += 1;
@@ -1032,6 +1042,264 @@ fn level_from_rms(rms: f32) -> f32 {
     }
     let db = 20.0 * rms.log10();
     ((db - LEVEL_FLOOR_DB) / (LEVEL_CEIL_DB - LEVEL_FLOOR_DB)).clamp(0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Meetings (experimental): the microphone as one bounded, streaming track.
+// ---------------------------------------------------------------------------------------------
+
+/// Longest opening a meeting microphone may take. The contract targets five seconds per source
+/// after the permission, and the window never waits for it.
+const MEETING_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest a meeting stop may wait for the owner thread to drop the stream.
+const MEETING_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Where a meeting's microphone track goes, and which device feeds it.
+pub struct MeetingMicConfig {
+    /// The configured microphone, or the system default.
+    pub device: Option<String>,
+    /// The raw s16le file the track writes (created by the caller's scratch folder).
+    pub path: PathBuf,
+}
+
+/// One open meeting microphone. The cpal stream lives on the owner thread; `stop` seals the
+/// track and returns what reached the disk.
+pub struct MeetingMic {
+    stop_owner: Arc<AtomicBool>,
+    lost: Arc<AtomicBool>,
+    owner: Option<JoinHandle<()>>,
+    owner_done: mpsc::Receiver<()>,
+    track: Option<crate::adapters::track::Track>,
+    rate: u32,
+    channels: usize,
+}
+
+impl MeetingMic {
+    pub(crate) fn first_host_ns(&self) -> u64 {
+        self.track.as_ref().map_or(0, |track| track.first_host_ns())
+    }
+
+    pub(crate) fn level(&self) -> f32 {
+        self.track.as_ref().map_or(0.0, |track| track.level())
+    }
+
+    pub(crate) fn stop_input(&self) {
+        if let Some(track) = &self.track {
+            track.stop_input();
+        }
+    }
+
+    pub(crate) fn stalled(&self, elapsed: Duration) -> bool {
+        self.track
+            .as_ref()
+            .is_none_or(|track| track.stalled(elapsed))
+    }
+
+    /// The source rate before downsampling (diagnostics; a meeting stores 16 kHz mono).
+    pub fn source_rate(&self) -> u32 {
+        self.rate
+    }
+
+    pub fn source_channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Whether the device reported an error while recording (a lost device, a route change).
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    /// Closes the stream, then seals the track. Bounded: a stuck device call cannot hang the
+    /// session.
+    pub fn stop(mut self, timeout: Duration) -> crate::adapters::track::TrackStats {
+        self.stop_inner(timeout)
+    }
+
+    fn stop_inner(&mut self, timeout: Duration) -> crate::adapters::track::TrackStats {
+        self.stop_owner.store(true, Ordering::Release);
+        if let Some(owner) = self.owner.take() {
+            owner.thread().unpark();
+            if self.owner_done.recv_timeout(MEETING_CLOSE_TIMEOUT).is_ok() {
+                let _ = owner.join();
+            }
+        }
+        match self.track.take() {
+            Some(track) => track.stop(timeout),
+            None => crate::adapters::track::TrackStats::empty(),
+        }
+    }
+}
+
+impl Drop for MeetingMic {
+    fn drop(&mut self) {
+        if self.track.is_some() {
+            let _ = self.stop_inner(MEETING_CLOSE_TIMEOUT);
+        }
+    }
+}
+
+/// Opens the microphone for a meeting. Does not check permissions (the coordinator does, G8).
+pub fn open_meeting_microphone(
+    cfg: MeetingMicConfig,
+    on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
+) -> Result<MeetingMic, AudioError> {
+    use crate::adapters::track::Track;
+    let stop_owner = Arc::new(AtomicBool::new(false));
+    let lost = Arc::new(AtomicBool::new(false));
+    let (open_tx, open_rx) = mpsc::channel::<Result<(Track, u32, usize), AudioError>>();
+    let (done_tx, done) = mpsc::channel::<()>();
+    let owner = {
+        let stop_owner = Arc::clone(&stop_owner);
+        let lost = Arc::clone(&lost);
+        let device = cfg.device.clone();
+        let path = cfg.path.clone();
+        thread::Builder::new()
+            .name("murmur-meeting-mic".into())
+            .spawn(move || {
+                meeting_mic_owner(device, path, &stop_owner, &lost, &open_tx, on_event);
+                let _ = done_tx.send(());
+            })
+            .map_err(|e| AudioError::Device(e.to_string()))?
+    };
+    match open_rx.recv_timeout(MEETING_OPEN_TIMEOUT) {
+        Ok(Ok((track, rate, channels))) => Ok(MeetingMic {
+            stop_owner,
+            lost,
+            owner: Some(owner),
+            owner_done: done,
+            track: Some(track),
+            rate,
+            channels,
+        }),
+        Ok(Err(error)) => {
+            // The owner thread ends by itself: nothing was opened.
+            stop_owner.store(true, Ordering::Release);
+            owner.thread().unpark();
+            Err(error)
+        }
+        Err(_) => {
+            // The OS call may still be running; tell the owner to quit when it returns.
+            stop_owner.store(true, Ordering::Release);
+            owner.thread().unpark();
+            Err(AudioError::OpenTimeout)
+        }
+    }
+}
+
+/// The owner thread: open the device, create the track, run the stream, then drop it.
+fn meeting_mic_owner(
+    device: Option<String>,
+    path: PathBuf,
+    stop_owner: &Arc<AtomicBool>,
+    lost: &Arc<AtomicBool>,
+    open_tx: &mpsc::Sender<Result<(crate::adapters::track::Track, u32, usize), AudioError>>,
+    on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
+) {
+    use crate::adapters::track::Track;
+    let host = cpal::default_host();
+    let selected = match select_device(&host, device.as_deref()) {
+        Ok(device) => device,
+        Err(error) => {
+            let _ = open_tx.send(Err(error));
+            return;
+        }
+    };
+    let supported = match selected.default_input_config() {
+        Ok(supported) => supported,
+        Err(error) => {
+            let _ = open_tx.send(Err(device_err(&error)));
+            return;
+        }
+    };
+    let format = supported.sample_format();
+    let rate = supported.sample_rate();
+    let channels = usize::from(supported.channels());
+    if channels == 0 || rate == 0 {
+        let _ = open_tx.send(Err(AudioError::Device("device reports no channels".into())));
+        return;
+    }
+    let config = supported.config();
+    // The track's events are forwarded through a channel-free closure: the level meter is the
+    // only producer, on the converter thread.
+    let (producer, track) = match Track::open(path, rate, channels, on_event) {
+        Ok(pair) => pair,
+        Err(error) => {
+            let _ = open_tx.send(Err(AudioError::Io(error.to_string())));
+            return;
+        }
+    };
+    let lost_flag = Arc::clone(lost);
+    let stream =
+        match build_meeting_stream(&selected, config, format, channels, producer, lost_flag) {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = open_tx.send(Err(device_err(&error)));
+                return;
+            }
+        };
+    if let Err(error) = stream.play() {
+        let _ = open_tx.send(Err(device_err(&error)));
+        return;
+    }
+    if open_tx.send(Ok((track, rate, channels))).is_err() {
+        return; // the caller gave up
+    }
+    // Keep the stream (and the track) alive until the coordinator stops the session.
+    while !stop_owner.load(Ordering::Acquire) {
+        thread::park_timeout(Duration::from_millis(50));
+    }
+    drop(stream);
+}
+
+/// The stream whose callback pushes into the meeting track.
+fn build_meeting_stream(
+    device: &cpal::Device,
+    config: StreamConfig,
+    format: SampleFormat,
+    channels: usize,
+    mut producer: crate::adapters::track::Producer,
+    lost: Arc<AtomicBool>,
+) -> Result<Stream, cpal::Error> {
+    use crate::adapters::track::host_now_ns;
+    let error_callback = move |_e: cpal::Error| {
+        lost.store(true, Ordering::Release);
+    };
+    // Real-time callback: one host clock read, one lock-free push.
+    let push = move |producer: &mut crate::adapters::track::Producer, samples: &[f32]| {
+        let frames = samples.len() / channels.max(1);
+        if frames > 0 {
+            producer.push(&samples[..frames * channels.max(1)], host_now_ns());
+        }
+    };
+    match format {
+        SampleFormat::F32 => device.build_input_stream(
+            config,
+            move |data: &[f32], _: &cpal::InputCallbackInfo| push(&mut producer, data),
+            error_callback,
+            Some(Duration::from_secs(2)),
+        ),
+        SampleFormat::I16 => {
+            device.build_input_stream(
+                config,
+                move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                    // A stack buffer, as the dictation recorder does: no allocation here.
+                    let mut buffer = [0.0_f32; 1024];
+                    for chunk in data.chunks(buffer.len()) {
+                        for (dst, src) in buffer.iter_mut().zip(chunk) {
+                            *dst = f32::from(*src);
+                        }
+                        push(&mut producer, &buffer[..chunk.len()]);
+                    }
+                },
+                error_callback,
+                Some(Duration::from_secs(2)),
+            )
+        }
+        other => Err(cpal::Error::with_message(
+            cpal::ErrorKind::DeviceNotAvailable,
+            format!("unsupported sample format {other:?}"),
+        )),
+    }
 }
 
 #[cfg(test)]
