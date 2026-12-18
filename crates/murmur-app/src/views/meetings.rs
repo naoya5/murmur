@@ -685,6 +685,8 @@ fn detail_pane(
     }
     let mut actions = row()
         .key("meetings-detail-actions")
+        .w_full()
+        .flex_wrap()
         .gap(space::S2)
         .items_center();
     if summary.state != RecordState::Interrupted {
