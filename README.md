@@ -174,6 +174,10 @@ runs when you enable Meetings or launch with it on: unfinished audio older than 
 transcripts older than 7 days are removed. Turning Meetings off pauses cleanup; it does not
 erase your recordings.
 
+Open a finished meeting to save the full transcript as Markdown, SRT or WebVTT, even when
+search shows only matching lines. Subtitles use recognition-window times, not word timings.
+Choose a new filename. Saved copies do not expire with the meeting and may sync with your folder.
+
 The language models of cleanup and translation run in a separate helper process (llama.cpp),
 which stops after 5 minutes without use.
 

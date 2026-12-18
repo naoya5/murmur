@@ -993,6 +993,68 @@ fn meetings_export_never_overwrites_or_resurrects_a_deleted_record() {
 }
 
 #[test]
+fn subtitle_exports_reuse_the_private_save_gate_and_order_the_final_turns() {
+    use murmur_core::meetings::SubtitleFormat;
+    let root = temp_root("subtitles");
+    let (meetings, store) = coordinator(&root, true);
+    let record = manifest("ready", wall_now_ms(), 160_000);
+    let turns = [
+        turn(Source::MacAudio, 32_000, 48_000, "相手側"),
+        turn(Source::Microphone, 0, 16_000, "最初"),
+    ];
+    store
+        .insert_meeting(&finished_row_for(&record), &turns)
+        .unwrap();
+    let expired = manifest("expired", library::cutoff(wall_now_ms()) - 1, 160_000);
+    store
+        .insert_meeting(&finished_row_for(&expired), &turns)
+        .unwrap();
+    for kind in [SubtitleFormat::Srt, SubtitleFormat::WebVtt] {
+        let format = ExportFormat::Subtitles(kind);
+        let path = root.join("meeting").with_extension(format.extension());
+        let save =
+            |id: &str, path: &std::path::Path| meetings.export_transcript(id, true, format, path);
+        meetings.set_enabled(false);
+        assert_eq!(save("ready", &path), Err(ExportError::Unavailable));
+        meetings.set_enabled(true);
+        assert_eq!(save("expired", &path), Err(ExportError::Unavailable));
+        assert_eq!(
+            save("ready", &root.join("wrong.md")),
+            Err(ExportError::InvalidName)
+        );
+        assert!(!path.exists());
+        save("ready", &path).unwrap();
+        assert_eq!(save("ready", &path), Err(ExportError::NameTaken));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.find("最初").unwrap() < text.find("相手側").unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+            let link = root.join("link").with_extension(format.extension());
+            symlink(&path, &link).unwrap();
+            assert_eq!(save("ready", &link), Err(ExportError::NameTaken));
+        }
+    }
+    store.delete_meeting("ready").unwrap();
+    let gone = root.join("gone.vtt");
+    assert_eq!(
+        meetings.export_transcript(
+            "ready",
+            false,
+            ExportFormat::Subtitles(SubtitleFormat::WebVtt),
+            &gone
+        ),
+        Err(ExportError::Unavailable)
+    );
+    assert!(!gone.exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn meetings_expired_since_startup_cannot_be_found_read_or_exported() {
     let root = temp_root("expired");
     let (meetings, store) = coordinator(&root, true);

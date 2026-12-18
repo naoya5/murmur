@@ -664,6 +664,8 @@ fn detail_pane(
     }
     let mut actions = row()
         .key("meetings-detail-actions")
+        .w_full()
+        .flex_wrap()
         .gap(space::S2)
         .items_center();
     if summary.state != RecordState::Interrupted {
@@ -680,7 +682,7 @@ fn detail_pane(
                 )
                 .label(s.meetings.copy),
             )
-            .child(library::export_button(main, t, summary));
+            .children(library::export_buttons(main, t, summary));
         turns = col()
             .gap(space::S2)
             .child(

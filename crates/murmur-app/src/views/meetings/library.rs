@@ -4,9 +4,9 @@
 use std::path::PathBuf;
 
 use chrono::{DateTime, Local};
-use murmur_core::meetings::Summary;
+use murmur_core::meetings::{SubtitleFormat, Summary};
 use murmur_core::settings::valid_meetings_export_folder;
-use murmur_runtime::meetings::{ExportError, SearchHit, Snapshot};
+use murmur_runtime::meetings::{ExportError, ExportFormat, SearchHit, Snapshot};
 use rune::{El, FileDialogOptions, Key, TextEdit, el, row};
 use rune_kit::TextInput;
 
@@ -158,29 +158,53 @@ pub fn local_time(ms: i64, format: &str) -> String {
         .unwrap_or_default()
 }
 
-pub fn export_button(main: &Main, t: Tokens, summary: &Summary) -> El {
+pub fn export_buttons(main: &Main, t: Tokens, summary: &Summary) -> [El; 3] {
+    [
+        ExportFormat::Markdown,
+        ExportFormat::Subtitles(SubtitleFormat::Srt),
+        ExportFormat::Subtitles(SubtitleFormat::WebVtt),
+    ]
+    .map(|format| export_button(main, t, summary, format))
+}
+
+fn export_button(main: &Main, t: Tokens, summary: &Summary, format: ExportFormat) -> El {
     let s = main.t();
+    let (key, label, name) = match format {
+        ExportFormat::Markdown => ("meetings-export", s.meetings.export, "Markdown"),
+        ExportFormat::Subtitles(SubtitleFormat::Srt) => {
+            ("meetings-export-srt", s.meetings.export_srt, "SRT")
+        }
+        ExportFormat::Subtitles(SubtitleFormat::WebVtt) => {
+            ("meetings-export-vtt", s.meetings.export_vtt, "WebVTT")
+        }
+    };
+    let title = s.meetings.export_title.replace("{format}", name);
+    let accessible_label = title.clone();
+    let extension = format.extension();
     let id = summary.id.clone();
     let stamp = local_time(summary.started_at_ms, "%Y-%m-%d-%H%M%S");
     ui::button_tx(
         t,
-        "meetings-export",
-        s.meetings.export,
+        key,
+        label,
         false,
         summary.turns == 0,
         move |main: &mut Main, tx| {
             let options = FileDialogOptions {
-                title: s.meetings.export_title.to_owned(),
-                file_name: Some(format!("Murmur-{stamp}.md")),
-                directory: main
-                    .settings()
-                    .meetings_export_folder
-                    .as_deref()
-                    .filter(|folder| valid_meetings_export_folder(folder))
-                    .map(PathBuf::from),
+                title: title.clone(),
+                file_name: Some(format!("Murmur-{stamp}.{extension}")),
+                directory: match format {
+                    ExportFormat::Markdown => main
+                        .settings()
+                        .meetings_export_folder
+                        .as_deref()
+                        .filter(|folder| valid_meetings_export_folder(folder))
+                        .map(PathBuf::from),
+                    ExportFormat::Subtitles(_) => None,
+                },
                 ..Default::default()
             }
-            .filter("Markdown", &["md"]);
+            .filter(name, &[extension]);
             let id = id.clone();
             tx.save_file(options, move |main: &mut Main, answer, _| {
                 let path = match answer {
@@ -192,7 +216,7 @@ pub fn export_button(main: &Main, t: Tokens, summary: &Summary) -> El {
                     return;
                 };
                 main.run(
-                    move || meetings.export_markdown(&id, s.locale.tight(), &path),
+                    move || meetings.export_transcript(&id, s.locale.tight(), format, &path),
                     move |main, result| {
                         main.toast(match result {
                             Ok(()) => s.common.saved,
@@ -207,6 +231,7 @@ pub fn export_button(main: &Main, t: Tokens, summary: &Summary) -> El {
             });
         },
     )
+    .label(accessible_label)
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@
 
 mod library;
 pub use crate::meeting_scratch::MAX_MARKERS;
-pub use library::{ExportError, SearchHit};
+pub use library::{ExportError, ExportFormat, SearchHit};
 pub mod notes;
 
 use std::ops::Range;
@@ -574,24 +574,7 @@ impl Meetings {
             .map_err(|error| error.to_string())?
             .filter(|row| row.started_at_ms >= library::cutoff(wall_now_ms()))
             .ok_or_else(|| "no such meeting".to_owned())?;
-        let rows = self
-            .store
-            .meeting_turns(id)
-            .map_err(|error| error.to_string())?;
-        let turns: Vec<Turn> = rows
-            .into_iter()
-            .enumerate()
-            .map(|(index, row)| Turn {
-                source: row.source,
-                start_frame: row.start_frame,
-                end_frame: row.end_frame,
-                sequence: u32::try_from(index).unwrap_or(u32::MAX),
-                text: row.text,
-            })
-            .collect();
-        // The stored order is the commit order; the copied transcript follows the clock.
-        let mut turns = turns;
-        meetings::order_turns(&mut turns);
+        let turns = self.ordered_turns(id).map_err(|error| error.to_string())?;
         let labels = if japanese {
             MarkdownLabels::japanese()
         } else {
@@ -610,6 +593,24 @@ impl Meetings {
             &row.warnings,
             &turns,
         ))
+    }
+
+    fn ordered_turns(&self, id: &str) -> Result<Vec<Turn>, StoreError> {
+        let rows = self.store.meeting_turns(id)?;
+        let mut turns: Vec<Turn> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| Turn {
+                source: row.source,
+                start_frame: row.start_frame,
+                end_frame: row.end_frame,
+                sequence: u32::try_from(index).unwrap_or(u32::MAX),
+                text: row.text,
+            })
+            .collect();
+        // The stored order is the commit order; every export follows the clock.
+        meetings::order_turns(&mut turns);
+        Ok(turns)
     }
 
     /// Whether a retry can work now (the shell explains which part fails).

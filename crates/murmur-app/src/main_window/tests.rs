@@ -1428,6 +1428,117 @@ fn meetings_search_uses_the_ime_and_saves_only_after_the_dialog() {
 }
 
 #[test]
+fn meetings_subtitle_buttons_export_the_full_transcript_only_after_confirmation() {
+    for japanese in [false, true] {
+        let mut screen = meetings_screen("subtitle-export", true, japanese, SIZE);
+        let id = seed_meeting(&screen, 5);
+        let store = screen.services.store();
+        let row = store.meeting(&id).unwrap().unwrap();
+        let mut turns = store.meeting_turns(&id).unwrap();
+        turns[1].text = "次の開発の予定".into();
+        store.complete_meeting(&row, &turns).unwrap();
+        screen.press("nav-meetings");
+        screen.press("meetings-search");
+        screen.key(Key::Text("local".into()));
+        screen.press("meetings-find");
+        screen.press("meetings-row-0");
+        assert!(!screen.text().contains("次の開発の予定"));
+        for (key, extension, name) in [
+            ("meetings-export-srt", "srt", "SRT"),
+            ("meetings-export-vtt", "vtt", "WebVTT"),
+        ] {
+            let path = screen._scratch.path().join(format!("saved.{extension}"));
+            screen.press(key);
+            let (kind, options) = screen.rt.file_dialog().expect("save picker");
+            assert_eq!(kind, rune::FileDialogKind::Save);
+            assert!(options.title.contains(name));
+            assert!(
+                options
+                    .file_name
+                    .as_deref()
+                    .is_some_and(|file| file.ends_with(&format!(".{extension}")))
+            );
+            screen.rt.resolve_file_dialog(None).unwrap();
+            screen.settle();
+            assert!(!path.exists());
+            screen.press(key);
+            screen.rt.resolve_file_dialog(Some(path.clone())).unwrap();
+            screen.settle();
+            let exported = std::fs::read_to_string(&path).unwrap();
+            assert!(exported.contains("次の開発の予定") && exported.contains("the local side"));
+            assert!(exported.contains(if japanese {
+                "[自分 / マイク]"
+            } else {
+                "[You / Microphone]"
+            }));
+            assert!(exported.starts_with(if extension == "vtt" {
+                "WEBVTT\n\n00:00:00.000 --> 00:00:01.000"
+            } else {
+                "1\n00:00:00,000 --> 00:00:01,000"
+            }));
+        }
+        screen.press("meetings-delete");
+        assert!(screen.has("confirm-delete-meeting"));
+        screen.press("sheet-cancel");
+    }
+}
+
+#[test]
+fn meeting_export_actions_fit_the_narrow_window() {
+    for japanese in [false, true] {
+        let mut screen = meetings_screen("narrow-export", true, japanese, (720.0, 480.0));
+        let id = seed_meeting(&screen, 5);
+        screen.update(move |main| main.meetings_select(Some(id)));
+        screen.press("nav-meetings");
+        for key in [
+            "meetings-copy",
+            "meetings-export",
+            "meetings-export-srt",
+            "meetings-export-vtt",
+            "meetings-delete",
+        ] {
+            let find = |screen: &Screen| {
+                screen
+                    .rt
+                    .elements()
+                    .into_iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .unwrap()
+            };
+            let control = find(&screen);
+            if control.visible[3] + 0.5 < control.rect[3] {
+                let (x, y) = screen.rt.find("meetings-detail").unwrap();
+                screen.rt.wheel(x, y, -36.0);
+                screen.settle();
+            }
+            let control = find(&screen);
+            let [x, y, width, height] = control.rect;
+            assert!(
+                width > 10.0
+                    && height > 10.0
+                    && x + width <= 720.0
+                    && y + height <= 480.0
+                    && control.visible[2] + 0.5 >= width
+                    && control.visible[3] + 0.5 >= height,
+                "{key} does not fit: {:?} visible {:?}",
+                control.rect,
+                control.visible
+            );
+            if key.starts_with("meetings-export") {
+                screen.press(key);
+                assert!(screen.rt.file_dialog().is_some());
+                screen.rt.resolve_file_dialog(None).unwrap();
+                screen.settle();
+            } else if key == "meetings-delete" {
+                screen.press(key);
+                assert!(screen.has("confirm-delete-meeting"));
+                screen.press("sheet-cancel");
+            }
+        }
+    }
+}
+
+#[test]
 fn meetings_search_hides_nonmatching_selection_and_clears_on_navigation() {
     let mut screen = meetings_screen("library-empty", true, false, SIZE);
     let id = seed_meeting(&screen, 5);
