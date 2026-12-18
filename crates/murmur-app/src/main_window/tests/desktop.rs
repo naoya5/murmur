@@ -114,7 +114,22 @@ fn desktop_navigation_and_history_search_at_minimum_size_in_both_languages() {
             }));
             screen.press(tab.key());
             assert!(screen.has(target), "{target} is visible");
+            let elements = screen.rt.elements();
+            let selected_row = elements
+                .iter()
+                .find(|item| item.key.as_deref() == Some(tab.key()))
+                .unwrap()
+                .visible;
+            let mut markers = elements
+                .iter()
+                .filter(|item| item.key.as_deref() == Some("nav-current-marker"));
+            let [mx, my, mw, mh] = markers.next().unwrap().visible;
+            let [rx, ry, _, rh] = selected_row;
+            assert!(markers.next().is_none());
+            assert!(mw > 0.0 && mh > 0.0 && mx > rx && mx + mw < rx + space::S2);
+            assert!(my > ry && my + mh < ry + rh);
             let tree = screen.rt.accessibility_json();
+            assert!(node(&tree, "nav-current-marker").is_none());
             assert_eq!(node(&tree, "sidebar").unwrap()["role"], "navigation");
             assert_eq!(node(&tree, tab.key()).unwrap()["current"], "page");
             assert_eq!(

@@ -1196,7 +1196,15 @@ fn sidebar(main: &Main, t: Tokens) -> El {
             item = item
                 .current(rune::Current::Page)
                 .fill(t.fill_hover)
-                .border(1.0, t.hairline);
+                .border(1.0, t.hairline)
+                .child(
+                    el().key("nav-current-marker")
+                        .size(2.0, 14.0)
+                        .absolute(3.0, 9.0)
+                        .radius(1.0)
+                        .fill(t.accent)
+                        .a11y_hidden(),
+                );
         }
         column = column.child(
             item.child(ui::icon(
