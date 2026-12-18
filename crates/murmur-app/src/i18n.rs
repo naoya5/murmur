@@ -422,7 +422,49 @@ pub struct NotesText {
     pub storage: &'static str,
 }
 
+pub struct ProfileText {
+    pub title: &'static str,
+    pub enabled: &'static str,
+    pub hint: &'static str,
+    pub bundle: &'static str,
+    pub style: &'static str,
+    pub styles: [&'static str; 3],
+    pub add: &'static str,
+    pub invalid_id: &'static str,
+    pub already_added: &'static str,
+    pub limit: &'static str,
+}
+
 impl Strings {
+    pub fn profiles(&self) -> ProfileText {
+        match self.locale {
+            Locale::En => ProfileText {
+                title: "App dictation profiles",
+                enabled: "Use app profiles",
+                hint: "Matches the app in front when dictation starts, using only its bundle ID. Plain keeps fillers and skips final punctuation; Casual removes fillers; Polished also adds punctuation and follows the Japanese cleanup setting. The dictionary stays shared. If the matched app is not in front at delivery, the result is copied without pasting.",
+                bundle: "App bundle ID",
+                style: "Dictation style",
+                styles: ["Plain", "Casual", "Polished"],
+                add: "Add profile",
+                invalid_id: "Enter an app bundle ID such as com.apple.TextEdit.",
+                already_added: "This app already has a profile. Change its style below.",
+                limit: "Remove a profile before adding another.",
+            },
+            Locale::Ja => ProfileText {
+                title: "アプリ別の音声入力",
+                enabled: "アプリ別プロファイルを使う",
+                hint: "音声入力を始めたときに、前面のアプリのIDだけを照合します。「原文寄り」はつなぎ言葉を残し、文末の句読点を足しません。「会話」はつなぎ言葉を除き、「整形」は句読点を足して日本語の整形設定にも従います。辞書は共通です。貼り付け時に対象アプリが前面にない場合は、貼り付けずにコピーします。",
+                bundle: "アプリのバンドルID",
+                style: "音声入力のスタイル",
+                styles: ["原文寄り", "会話", "整形"],
+                add: "プロファイルを追加",
+                invalid_id: "com.apple.TextEdit のようなアプリのバンドルIDを入力してください。",
+                already_added: "このアプリは登録済みです。下の一覧からスタイルを変更できます。",
+                limit: "追加するには、既存のプロファイルを削除してください。",
+            },
+        }
+    }
+
     pub fn notes(&self) -> NotesText {
         if self.locale.tight() {
             NotesText {

@@ -64,12 +64,21 @@ pub fn copy_text(text: &str) -> Result<(), OutputError> {
 /// thread. If the clipboard itself cannot be written there is no better outcome in the shared
 /// type, so it also reports `Unconfirmed`.
 pub fn deliver(text: &str, opts: DeliverOptions) -> DeliveryOutcome {
+    deliver_with_target(text, opts, None)
+}
+
+/// Profiles never refocus another app. On a focus change, the user may paste manually.
+pub fn deliver_profiled(text: &str, opts: DeliverOptions, pid: i32) -> DeliveryOutcome {
+    deliver_with_target(text, opts, Some(pid))
+}
+
+fn deliver_with_target(text: &str, opts: DeliverOptions, target: Option<i32>) -> DeliveryOutcome {
     let (tx, rx) = mpsc::channel();
     let text = text.to_owned();
     let spawned = std::thread::Builder::new()
         .name("deliver".into())
         .spawn(move || {
-            let _ = tx.send(deliver_blocking(&text, opts));
+            let _ = tx.send(deliver_blocking(&text, opts, target));
         });
     if spawned.is_err() {
         return DeliveryOutcome::Unconfirmed;
@@ -88,7 +97,11 @@ pub fn copy_only(text: &str, reason: CopyReason) -> DeliveryOutcome {
     }
 }
 
-fn deliver_blocking(text: &str, opts: DeliverOptions) -> DeliveryOutcome {
+fn still_targeted(target: Option<i32>, front: impl FnOnce() -> Option<i32>) -> bool {
+    target.is_none_or(|target| front() == Some(target))
+}
+
+fn deliver_blocking(text: &str, opts: DeliverOptions, target: Option<i32>) -> DeliveryOutcome {
     // Decide first, so the previous clipboard is only read when we will paste.
     let skip_reason = if !opts.auto_paste {
         Some(CopyReason::AutoPasteOff)
@@ -96,6 +109,8 @@ fn deliver_blocking(text: &str, opts: DeliverOptions) -> DeliveryOutcome {
         Some(CopyReason::NoAccessibility)
     } else if macos::secure_input_enabled() {
         Some(CopyReason::SecureInput)
+    } else if !still_targeted(target, crate::adapters::frontmost::active_pid) {
+        Some(CopyReason::TargetNotInFront)
     } else {
         None
     };
@@ -111,6 +126,11 @@ fn deliver_blocking(text: &str, opts: DeliverOptions) -> DeliveryOutcome {
     }
     if let Some(reason) = skip_reason {
         return DeliveryOutcome::Copied { reason };
+    }
+    if !still_targeted(target, crate::adapters::frontmost::active_pid) {
+        return DeliveryOutcome::Copied {
+            reason: CopyReason::TargetNotInFront,
+        };
     }
     if post_cmd_v().is_err() {
         return DeliveryOutcome::Copied {
@@ -312,6 +332,16 @@ fn post_cmd_v() -> Result<(), OutputError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_paste_requires_the_original_process_at_delivery() {
+        assert!(still_targeted(None, || panic!(
+            "unprofiled delivery needs no focus lookup"
+        )));
+        assert!(still_targeted(Some(42), || Some(42)));
+        assert!(!still_targeted(Some(42), || Some(43)));
+        assert!(!still_targeted(Some(42), || None));
+    }
 
     #[test]
     fn modifier_predicate_covers_the_hotkey_keys_only() {

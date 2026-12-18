@@ -24,7 +24,7 @@ use murmur_core::session::{
     DeliveryOutcome, Effect, Event, FailureKind, Machine, Notice, Paused, PillView, PlanCounts,
     RefineOutcome, SessionId, SessionKind, State, TranscribeOutcome, TranscriptText,
 };
-use murmur_core::settings::{DictionaryEntry, Settings};
+use murmur_core::settings::{DictationStyle, DictionaryEntry, Settings};
 use murmur_core::text::{self, FormatOptions};
 use tokio::sync::{mpsc, watch};
 
@@ -191,6 +191,7 @@ impl ControllerHandle {
 
 /// Per-session data that the pure machine does not hold.
 struct SessionCtx {
+    profile: Option<ActiveProfile>,
     language: Language,
     spool_path: PathBuf,
     t_hotkey: Instant,
@@ -222,6 +223,36 @@ struct SessionCtx {
     screen_done: Option<(watch::Sender<ScreenDone>, watch::Receiver<ScreenDone>)>,
 }
 
+#[derive(Clone, Copy)]
+struct ActiveProfile {
+    style: DictationStyle,
+    pid: i32,
+}
+
+fn start_profile(
+    settings: &Settings,
+    idle: bool,
+    target: impl FnOnce() -> Option<(i32, String)>,
+) -> Option<ActiveProfile> {
+    if !idle || !settings.dictation_profiles_enabled || settings.dictation_profiles.is_empty() {
+        return None;
+    }
+    let (pid, bundle_id) = target()?;
+    let style = settings.dictation_style(&bundle_id)?;
+    Some(ActiveProfile { style, pid })
+}
+
+fn profile_refine(
+    settings: &Settings,
+    language: Language,
+    profile: Option<ActiveProfile>,
+) -> Option<RefinePlan> {
+    if profile.is_some_and(|p| p.style != DictationStyle::Polished) {
+        return None;
+    }
+    settings.dictation_refine(language)
+}
+
 /// The model step of a dictation (experimental).
 struct RefineCtx {
     kind: RefineKind,
@@ -244,6 +275,7 @@ pub struct Controller {
     origin: Instant,
     sessions: HashMap<SessionId, SessionCtx>,
     language_override: Option<Language>,
+    profile_override: Option<ActiveProfile>,
     last_language: Language,
     tx: mpsc::UnboundedSender<Msg>,
     /// The app in front at the annotations hotkey, until its session starts the screen.
@@ -262,6 +294,7 @@ pub fn spawn(host: Host, services: Arc<App>) -> ControllerHandle {
         origin: Instant::now(),
         sessions: HashMap::new(),
         language_override: None,
+        profile_override: None,
         last_language,
         front_at_hotkey: None,
         tx: tx.clone(),
@@ -290,6 +323,7 @@ impl Controller {
                 }
                 // An alternate-hotkey press the machine ignored must not change a later recording.
                 self.language_override = None;
+                self.profile_override = None;
                 self.publish();
             }
         }
@@ -302,7 +336,12 @@ impl Controller {
                 if let Event::HotkeyDown { refine, .. } = &mut event {
                     let settings = self.services.settings();
                     self.language_override = Some(settings.language);
-                    *refine = settings.dictation_refine(settings.language);
+                    self.profile_override = start_profile(
+                        &settings,
+                        self.machine.active_session().is_none(),
+                        frontmost::dictation_identity,
+                    );
+                    *refine = profile_refine(&settings, settings.language, self.profile_override);
                 }
                 // A click on the "Screen Recording is needed" notice opens the settings pane.
                 // This lives here, not in the core: it is a window action, not a transition.
@@ -319,9 +358,14 @@ impl Controller {
             Msg::HotkeyDownWithLanguage(language) => {
                 self.language_override = Some(language);
                 let settings = self.services.settings();
+                self.profile_override = start_profile(
+                    &settings,
+                    self.machine.active_session().is_none(),
+                    frontmost::dictation_identity,
+                );
                 Some(Event::HotkeyDown {
                     mode: settings.record_mode,
-                    refine: settings.dictation_refine(language),
+                    refine: profile_refine(&settings, language, self.profile_override),
                 })
             }
             Msg::TranslateHotkey => {
@@ -474,9 +518,13 @@ impl Controller {
                     }
                     Some(raw) => {
                         let model_has_vocabulary = output.custom_vocabulary;
+                        let (remove_fillers, add_final_punctuation) = ctx.profile.map_or(
+                            (settings.remove_fillers, settings.add_final_punctuation),
+                            |p| p.style.formatting(),
+                        );
                         let opts = FormatOptions {
-                            remove_fillers: settings.remove_fillers,
-                            add_final_punctuation: settings.add_final_punctuation,
+                            remove_fillers,
+                            add_final_punctuation,
                             apply_dictionary: !model_has_vocabulary,
                         };
                         let formatted =
@@ -744,6 +792,7 @@ impl Controller {
     fn start_capture(&mut self, session: SessionId, kind: SessionKind) {
         let settings = self.services.settings();
         let language = self.language_override.take().unwrap_or(settings.language);
+        let profile = self.profile_override.take();
         self.last_language = language;
         // The microphone is one resource: a meeting holding it refuses this start instead of
         // opening the device beside it. Nothing is warmed or deferred when it is taken.
@@ -805,6 +854,7 @@ impl Controller {
         self.sessions.insert(
             session,
             SessionCtx {
+                profile,
                 language,
                 spool_path: spool_path.clone(),
                 t_hotkey: Instant::now(),
@@ -1023,11 +1073,18 @@ impl Controller {
                 refine.refine_ms = refine.started.map(|t| t.elapsed().as_millis() as u64);
             }
         }
+        let target_pid = self
+            .sessions
+            .get(&session)
+            .and_then(|ctx| ctx.profile.map(|p| p.pid));
         let tx = self.tx.clone();
         task::spawn(async move {
             let job = task::spawn_blocking(move || match copy_only {
                 Some(reason) => output::copy_only(&text.0, reason),
-                None => output::deliver(&text.0, opts),
+                None => match target_pid {
+                    Some(pid) => output::deliver_profiled(&text.0, opts, pid),
+                    None => output::deliver(&text.0, opts),
+                },
             });
             let outcome = match tokio::time::timeout(DELIVER_TIMEOUT, job).await {
                 Ok(Ok(outcome)) => outcome,
@@ -2069,5 +2126,57 @@ async fn open_microphone(
         Ok(Ok(Err(AudioError::NoDevice))) => Err(CaptureError::NoDevice),
         Ok(Ok(Err(AudioError::OpenTimeout))) | Err(_) => Err(CaptureError::OpenTimeout),
         Ok(Ok(Err(_))) | Ok(Err(_)) => Err(CaptureError::DeviceError),
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use murmur_core::settings::AppDictationProfile;
+
+    #[test]
+    fn profile_skips_foreground_query_until_opted_in_and_idle() {
+        let mut settings = Settings::default();
+        let unused = || panic!("no frontmost lookup");
+        assert!(start_profile(&settings, true, unused).is_none());
+        settings.dictation_profiles_enabled = true;
+        assert!(start_profile(&settings, true, unused).is_none());
+        settings.dictation_profiles.push(AppDictationProfile {
+            bundle_id: "com.example.Editor".into(),
+            style: DictationStyle::Plain,
+        });
+        assert!(start_profile(&settings, false, unused).is_none());
+        assert!(start_profile(&settings, true, || None).is_none());
+        assert!(
+            start_profile(&settings, true, || Some((42, "com.example.editor".into()))).is_none()
+        );
+        let selected =
+            start_profile(&settings, true, || Some((42, "com.example.Editor".into()))).unwrap();
+        assert_eq!(selected.pid, 42);
+        assert_eq!(selected.style, DictationStyle::Plain);
+        settings.dictation_profiles[0].style = DictationStyle::Polished;
+        assert_eq!(
+            selected.style.formatting(),
+            (false, false),
+            "session is immutable"
+        );
+    }
+
+    #[test]
+    fn presets_do_not_enable_cleanup_without_global_opt_in_or_for_english() {
+        let mut settings = Settings::default();
+        let polish = Some(ActiveProfile {
+            style: DictationStyle::Polished,
+            pid: 42,
+        });
+        assert!(profile_refine(&settings, Language::Ja, polish).is_none());
+        settings.refine_enabled = true;
+        assert!(profile_refine(&settings, Language::Ja, polish).is_some());
+        assert!(profile_refine(&settings, Language::Ja, None).is_some());
+        assert!(profile_refine(&settings, Language::En, polish).is_none());
+        for style in [DictationStyle::Plain, DictationStyle::Casual] {
+            let preset = Some(ActiveProfile { style, pid: 42 });
+            assert!(profile_refine(&settings, Language::Ja, preset).is_none());
+        }
     }
 }

@@ -115,6 +115,10 @@ fn reset_key(settings: &mut Settings, key: SettingKey) {
             settings.unload_model_after_min = defaults.unload_model_after_min
         }
         SettingKey::Models => settings.models = defaults.models,
+        SettingKey::DictationProfiles => {
+            settings.dictation_profiles.clear();
+            settings.dictation_profiles_enabled = false;
+        }
         // Keep the good entries, drop only the broken ones.
         SettingKey::Dictionary => settings.dictionary.retain(|e| !e.written.trim().is_empty()),
         SettingKey::AnnotationsRetentionDays => {

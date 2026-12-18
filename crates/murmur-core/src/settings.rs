@@ -92,6 +92,48 @@ impl ModelChoice {
     }
 }
 
+/// Formatting presets for an exact macOS app bundle identifier, not a window or website.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationStyle {
+    Plain,
+    #[default]
+    Casual,
+    Polished,
+}
+
+impl DictationStyle {
+    /// Whether the preset strips fillers and supplies final punctuation.
+    pub fn formatting(self) -> (bool, bool) {
+        match self {
+            Self::Plain => (false, false),
+            Self::Casual => (true, false),
+            Self::Polished => (true, true),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppDictationProfile {
+    pub bundle_id: String,
+    pub style: DictationStyle,
+}
+
+pub const MAX_DICTATION_PROFILES: usize = 32;
+
+pub fn valid_profile_bundle_id(value: &str) -> bool {
+    value.len() <= 255
+        && value.contains('.')
+        && value.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && segment.bytes().any(|b| b.is_ascii_alphanumeric())
+        })
+}
+
 /// All user settings. Stored in `settings.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -109,6 +151,8 @@ pub struct Settings {
     pub remove_fillers: bool,
     pub add_final_punctuation: bool,
     pub dictionary: Vec<DictionaryEntry>,
+    pub dictation_profiles_enabled: bool,
+    pub dictation_profiles: Vec<AppDictationProfile>,
     pub typing_wpm_en: u32,
     pub typing_cpm_ja: u32,
     pub history_retention: HistoryRetention,
@@ -173,6 +217,8 @@ impl Default for Settings {
             remove_fillers: true,
             add_final_punctuation: true,
             dictionary: Vec::new(),
+            dictation_profiles_enabled: false,
+            dictation_profiles: Vec::new(),
             typing_wpm_en: 40,
             typing_cpm_ja: 80,
             history_retention: HistoryRetention::Forever,
@@ -211,6 +257,8 @@ pub enum SettingKey {
     RemoveFillers,
     AddFinalPunctuation,
     Dictionary,
+    DictationProfilesEnabled,
+    DictationProfiles,
     TypingWpmEn,
     TypingCpmJa,
     HistoryRetention,
@@ -244,6 +292,17 @@ pub enum SettingsError {
 }
 
 impl Settings {
+    /// Frontmost metadata is queried by the caller only when profiles are on and configured.
+    pub fn dictation_style(&self, bundle_id: &str) -> Option<DictationStyle> {
+        if !self.dictation_profiles_enabled {
+            return None;
+        }
+        self.dictation_profiles
+            .iter()
+            .find(|profile| profile.bundle_id == bundle_id)
+            .map(|profile| profile.style)
+    }
+
     /// The optional cleanup plan for a dictation in its resolved spoken language. Translation
     /// chooses its own plan; English dictation never uses the Japanese-only cleanup rules.
     pub fn dictation_refine(&self, language: Language) -> Option<crate::refine::RefinePlan> {
@@ -277,6 +336,8 @@ impl Settings {
             remove_fillers,
             add_final_punctuation,
             dictionary,
+            dictation_profiles_enabled,
+            dictation_profiles,
             typing_wpm_en,
             typing_cpm_ja,
             history_retention,
@@ -323,6 +384,14 @@ impl Settings {
             SettingKey::AddFinalPunctuation,
         );
         check(*dictionary != new.dictionary, SettingKey::Dictionary);
+        check(
+            *dictation_profiles_enabled != new.dictation_profiles_enabled,
+            SettingKey::DictationProfilesEnabled,
+        );
+        check(
+            *dictation_profiles != new.dictation_profiles,
+            SettingKey::DictationProfiles,
+        );
         check(*typing_wpm_en != new.typing_wpm_en, SettingKey::TypingWpmEn);
         check(*typing_cpm_ja != new.typing_cpm_ja, SettingKey::TypingCpmJa);
         check(
@@ -433,6 +502,20 @@ impl Settings {
         for entry in &self.dictionary {
             if entry.written.trim().is_empty() {
                 return invalid(SettingKey::Dictionary, "written form is empty");
+            }
+        }
+        if self.dictation_profiles.len() > MAX_DICTATION_PROFILES {
+            return invalid(SettingKey::DictationProfiles, "too many profiles");
+        }
+        for (i, profile) in self.dictation_profiles.iter().enumerate() {
+            if !valid_profile_bundle_id(&profile.bundle_id) {
+                return invalid(SettingKey::DictationProfiles, "invalid bundle identifier");
+            }
+            if self.dictation_profiles[..i]
+                .iter()
+                .any(|p| p.bundle_id == profile.bundle_id)
+            {
+                return invalid(SettingKey::DictationProfiles, "duplicate bundle identifier");
             }
         }
         if self.annotations_hotkey.trim().is_empty() {
@@ -832,6 +915,62 @@ mod tests {
     }
 
     // --- diff ---
+
+    #[test]
+    fn app_profiles_use_exact_ids_and_validate_bounds() {
+        let profile = AppDictationProfile {
+            bundle_id: "com.example.My-app".into(),
+            style: DictationStyle::Polished,
+        };
+        let mut s = Settings {
+            dictation_profiles: vec![profile.clone()],
+            ..Settings::default()
+        };
+        assert!(s.dictation_style(&profile.bundle_id).is_none());
+        let base = s.clone();
+        s.dictation_profiles_enabled = true;
+        assert_eq!(base.diff(&s), [SettingKey::DictationProfilesEnabled]);
+        assert_eq!(
+            s.dictation_style(&profile.bundle_id),
+            Some(DictationStyle::Polished)
+        );
+        assert!(s.dictation_style("com.example.My").is_none());
+        assert!(s.dictation_style("com.example.my-app").is_none());
+        assert_eq!(
+            serde_json::from_str::<Settings>(&serde_json::to_string(&s).unwrap()).unwrap(),
+            s
+        );
+        s.dictation_profiles.push(profile.clone());
+        assert!(matches!(
+            s.validate(),
+            Err(SettingsError::Invalid {
+                key: SettingKey::DictationProfiles,
+                ..
+            })
+        ));
+        s.dictation_profiles = (0..MAX_DICTATION_PROFILES)
+            .map(|i| AppDictationProfile {
+                bundle_id: format!("com.example.App{i}"),
+                ..profile.clone()
+            })
+            .collect();
+        assert!(s.validate().is_ok());
+        s.dictation_profiles.push(profile);
+        assert!(s.validate().is_err());
+        for invalid in [
+            "Window title",
+            "https://example.com",
+            ".app",
+            "com..app",
+            "com.-.app",
+            "com.a_",
+        ] {
+            assert!(
+                !valid_profile_bundle_id(invalid),
+                "invalid bundle ID accepted"
+            );
+        }
+    }
 
     #[test]
     fn diff_of_equal_settings_is_empty() {
