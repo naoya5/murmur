@@ -106,6 +106,7 @@ pub struct Snapshot {
     pub dashboard: Option<Dashboard>,
     pub history: Option<HistoryPage>,
     pub models: Vec<ModelInfo>,
+    pub haas_v15: Option<models::HaasCapabilities>,
     pub permissions: Permissions,
     pub refiner: RefinerStatus,
     pub meetings: Option<MeetingView>,
@@ -197,6 +198,8 @@ pub fn load(services: &Arc<App>, page: &PageRequest) -> Snapshot {
             .collect()
     };
     Snapshot {
+        // The Core ML adapter will publish capabilities here only after a successful load.
+        haas_v15: None,
         dashboard,
         history,
         models: catalogue,

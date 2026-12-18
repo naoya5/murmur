@@ -9,6 +9,9 @@ use std::collections::HashMap;
 
 use murmur_core::Language;
 use murmur_core::catalog::{Role, Tier};
+use murmur_core::settings::{
+    HAAS_V15_COREML_ID, HaasCompute, HaasLatency, HaasLive, HaasOutput, HaasV15Settings,
+};
 use murmur_runtime::adapters::models::DownloadProgress;
 use rune::{El, col, el, row, text};
 
@@ -25,6 +28,7 @@ pub struct State {
     pub progress: HashMap<String, DownloadProgress>,
     /// Why a download failed, until the next one starts.
     pub errors: HashMap<String, String>,
+    haas_menu: Option<&'static str>,
 }
 
 impl State {
@@ -115,6 +119,10 @@ pub fn view(main: &Main, t: Tokens) -> El {
         s.models.for_japanese,
         recognition(Language::Ja),
     ));
+    if let Some(capabilities) = selected_haas(main.settings().models.ja.as_str(), snapshot.haas_v15)
+    {
+        sections = sections.child(haas_settings(main, t, capabilities));
+    }
     sections = sections.child(group(
         t,
         main,
@@ -144,6 +152,188 @@ pub fn view(main: &Main, t: Tokens) -> El {
         sections = sections.child(ui::group(t, Some(s.models.helper), rows));
     }
     screen.child(sections)
+}
+
+/// Reported after the exact bundled Core ML backend successfully loads this model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HaasCapabilities {
+    pub intended: bool,
+    pub streaming: bool,
+    pub vocabulary: bool,
+}
+
+fn selected_haas(model: &str, caps: Option<HaasCapabilities>) -> Option<HaasCapabilities> {
+    (model == HAAS_V15_COREML_ID).then_some(caps).flatten()
+}
+
+fn haas_settings(main: &Main, t: Tokens, caps: HaasCapabilities) -> El {
+    let settings = main.settings();
+    let cfg = settings.haas_v15;
+    let ja = main.t().locale.tight();
+    let label = |en, jp| if ja { jp } else { en };
+    let mut rows = vec![ui::note_row(
+        t,
+        "haas-v15-note",
+        label(
+            "These settings apply only to Haas-ja v1.5.",
+            "この設定は Haas-ja v1.5 にだけ適用されます。",
+        ),
+    )];
+    if caps.intended {
+        rows.push(haas_choice(
+            t,
+            main,
+            "haas-output",
+            label("Transcript style", "文字起こしのスタイル"),
+            vec![
+                label("Verbatim", "発話どおり").into(),
+                label("Intended", "言いよどみを除く").into(),
+            ],
+            (cfg.output == HaasOutput::Intended) as usize,
+            |cfg, index| cfg.output = [HaasOutput::Verbatim, HaasOutput::Intended][index],
+        ));
+    }
+    if caps.streaming {
+        let methods = [HaasLive::Off, HaasLive::Stream, HaasLive::Draft];
+        rows.push(haas_choice(
+            t,
+            main,
+            "haas-live",
+            label("Live recognition", "リアルタイム認識"),
+            vec![
+                label("Off", "オフ").into(),
+                label("Stream", "ストリーミング").into(),
+                label("Draft", "速報（暫定）").into(),
+            ],
+            methods.iter().position(|v| *v == cfg.live).unwrap_or(0),
+            move |cfg, index| cfg.live = methods[index],
+        ));
+        if cfg.live == HaasLive::Stream {
+            let latencies = [
+                HaasLatency::Fast,
+                HaasLatency::Balanced,
+                HaasLatency::Stable,
+            ];
+            rows.push(haas_choice(
+                t,
+                main,
+                "haas-latency",
+                label("Stream latency", "ストリーミング遅延"),
+                vec![
+                    label("Fast · 560 ms", "高速 · 560 ms").into(),
+                    label("Balanced · 800 ms", "標準 · 800 ms").into(),
+                    label("Stable · 1120 ms", "安定 · 1120 ms").into(),
+                ],
+                latencies
+                    .iter()
+                    .position(|v| *v == cfg.latency)
+                    .unwrap_or(1),
+                move |cfg, index| cfg.latency = latencies[index],
+            ));
+        }
+    }
+    let devices = [
+        HaasCompute::CpuAndGpu,
+        HaasCompute::CpuAndNeuralEngine,
+        HaasCompute::CpuOnly,
+        HaasCompute::All,
+    ];
+    rows.push(haas_choice(
+        t,
+        main,
+        "haas-compute",
+        label("Compute units", "処理デバイス"),
+        vec![
+            "CPU + GPU".into(),
+            "CPU + Neural Engine".into(),
+            label("CPU only", "CPU のみ").into(),
+            label("Automatic", "自動").into(),
+        ],
+        devices.iter().position(|v| *v == cfg.compute).unwrap_or(0),
+        move |cfg, index| cfg.compute = devices[index],
+    ));
+    if caps.vocabulary
+        && settings
+            .dictionary
+            .iter()
+            .any(|entry| entry.scope.includes(Language::Ja))
+    {
+        let values = std::iter::once(label("Automatic", "自動").into())
+            .chain((1..=20).map(|q| format!("{:.2}", f32::from(q as u8) / 4.0)))
+            .collect();
+        rows.push(haas_choice(
+            t,
+            main,
+            "haas-boost",
+            label("Dictionary boost", "辞書の優先度"),
+            values,
+            usize::from(cfg.vocabulary_boost_quarters.unwrap_or(0)),
+            |cfg, index| cfg.vocabulary_boost_quarters = (index != 0).then_some(index as u8),
+        ));
+    }
+    ui::group(
+        t,
+        Some(label("Haas-ja v1.5 settings", "Haas-ja v1.5 の設定")),
+        rows,
+    )
+}
+
+fn haas_choice(
+    t: Tokens,
+    main: &Main,
+    key: &'static str,
+    label: &str,
+    values: Vec<String>,
+    selected: usize,
+    update: impl Fn(&mut HaasV15Settings, usize) + Clone + Send + Sync + 'static,
+) -> El {
+    let options = values
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (i.to_string(), v))
+        .collect::<Vec<_>>();
+    let open = main.models.haas_menu == Some(key);
+    col()
+        .key(key)
+        .gap(space::S1)
+        .padding(space::S2)
+        .child(text(label.to_owned()).font(type_::SMALL).color(t.ink2))
+        .child(ui::select(
+            t,
+            format!("{key}-select"),
+            label,
+            &options,
+            selected,
+            open,
+            false,
+            move |main: &mut Main| main.models.haas_menu = if open { None } else { Some(key) },
+            move |main: &mut Main, index| {
+                main.models.haas_menu = None;
+                let update = update.clone();
+                main.save(move |settings| {
+                    if settings.models.ja == HAAS_V15_COREML_ID {
+                        update(&mut settings.haas_v15, index);
+                    }
+                });
+            },
+        ))
+}
+
+#[cfg(test)]
+mod haas_gate_tests {
+    use super::*;
+
+    #[test]
+    fn settings_require_the_exact_model_and_loaded_capabilities() {
+        let caps = Some(HaasCapabilities {
+            intended: true,
+            streaming: true,
+            vocabulary: true,
+        });
+        assert_eq!(selected_haas(HAAS_V15_COREML_ID, caps), caps);
+        assert_eq!(selected_haas(HAAS_V15_COREML_ID, None), None);
+        assert_eq!(selected_haas("haas-ja-v1.0", caps), None);
+    }
 }
 
 /// One language's section, or the helper ones.

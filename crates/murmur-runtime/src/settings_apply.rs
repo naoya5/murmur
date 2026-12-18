@@ -327,6 +327,7 @@ fn apply(
                     ApplyError::Hotkey(error.to_string())
                 })
         }
+        SettingKey::HaasV15 => Ok(()),
         SettingKey::Language | SettingKey::Models => {
             // The model is preloaded in `update` once the new settings are in place; the old model
             // serves until then. Language is read at the start of each recording.
