@@ -9,9 +9,14 @@
 //! Layout: the notice and the live card above, then the recordings on the left and the selected
 //! transcript on the right, each in its own scroll area, so 980x660 keeps Stop and Copy reachable.
 
+mod active;
+pub(crate) use active::Active;
 mod library;
 pub use library::Library;
+mod markers;
 mod notes;
+
+mod handoff;
 
 use murmur_core::meetings::Summary;
 use murmur_core::meetings::{self as core_meetings, RecordState, State};
@@ -41,14 +46,20 @@ pub fn view(main: &Main, t: Tokens) -> El {
     };
     let snapshot = &view.snapshot;
     // Read only at draw time: a slow library refresh must not bring old captions back.
-    let preview = main.meetings().and_then(|meetings| meetings.preview());
+    if snapshot.enabled && snapshot.supported && snapshot.state == State::Recording {
+        let preview = snapshot
+            .capture_id
+            .as_deref()
+            .and_then(|id| main.meetings()?.preview(id));
+        return active::canvas(main, t, snapshot, preview.as_ref());
+    }
     let mut screen = col()
         .key("screen-meetings")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(space::S3)
-        .child(header(main, t, snapshot, preview.is_some()));
+        .child(header(main, t, snapshot));
     if !snapshot.enabled {
         return screen.child(
             ui::padded_panel(t)
@@ -82,16 +93,11 @@ pub fn view(main: &Main, t: Tokens) -> El {
     if !snapshot.warnings.is_empty() {
         screen = screen.child(warnings_card(main, t, snapshot));
     }
-    if snapshot.state == State::Recording
-        && let Some(preview) = &preview
-    {
-        return screen.child(captions(main, t, preview));
-    }
     screen.child(records(main, t, snapshot, view))
 }
 
 /// The title, the badge and the one primary action for the current state.
-fn header(main: &Main, t: Tokens, snapshot: &Snapshot, showing: bool) -> El {
+fn header(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
     let s = main.t();
     let state = snapshot.state;
     let mut trailing = row().key("meetings-actions").gap(space::S2).items_center();
@@ -114,34 +120,7 @@ fn header(main: &Main, t: Tokens, snapshot: &Snapshot, showing: bool) -> El {
                 false,
                 |main: &mut Main| main.meetings_stop(),
             )),
-            State::Recording => {
-                let show = !showing;
-                trailing
-                    .child(ui::button(
-                        t,
-                        "meetings-toggle-captions",
-                        if show {
-                            s.meetings.preview_on
-                        } else {
-                            s.meetings.preview_off
-                        },
-                        false,
-                        false,
-                        move |main: &mut Main| {
-                            if let Some(meetings) = main.meetings() {
-                                meetings.set_preview(show);
-                            }
-                        },
-                    ))
-                    .child(ui::button(
-                        t,
-                        "meetings-stop",
-                        s.meetings.stop,
-                        true,
-                        false,
-                        |main: &mut Main| main.meetings_stop(),
-                    ))
-            }
+            State::Recording => trailing,
             State::Stopping => trailing.child(ui::button(
                 t,
                 "meetings-stopping",
@@ -215,7 +194,7 @@ fn live_card(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
         State::Idle => s.meetings.state_idle,
         State::Starting => s.meetings.state_opening,
         State::Recording => s.meetings.state_recording,
-        State::Stopping => s.meetings.state_idle,
+        State::Stopping => s.meetings.state_stopping,
         State::Processing => s.meetings.state_processing,
         State::Interrupted => s.meetings.state_idle,
     };
@@ -375,7 +354,7 @@ fn captions(main: &Main, t: Tokens, preview: &murmur_runtime::meetings::PreviewS
             .wrap(),
         );
     }
-    for caption in &preview.rows {
+    for (index, caption) in preview.rows.iter().enumerate() {
         let source = match caption.source {
             core_meetings::Source::Microphone => labels.level_mic,
             core_meetings::Source::MacAudio => labels.level_mac,
@@ -383,7 +362,7 @@ fn captions(main: &Main, t: Tokens, preview: &murmur_runtime::meetings::PreviewS
         let time = core_meetings::clock(core_meetings::ms_at_frame(caption.start_frame));
         feed = feed.child(
             col()
-                .key("meetings-caption")
+                .key(format!("meetings-caption-{index}"))
                 .w_full()
                 .gap(2.0)
                 .child(
@@ -624,7 +603,7 @@ fn detail_pane(
             |main: &mut Main| main.library.full = !main.library.full,
         ));
     }
-    for turn in &detail.turns {
+    for (index, turn) in detail.turns.iter().enumerate() {
         if !main.library.full
             && query
                 .as_ref()
@@ -634,7 +613,7 @@ fn detail_pane(
         }
         turns = turns.child(
             col()
-                .key("meetings-turn")
+                .key(format!("meetings-turn-{index}"))
                 .w_full()
                 .gap(2.0)
                 .child(
@@ -703,7 +682,7 @@ fn detail_pane(
                 )
                 .label(s.meetings.copy),
             )
-            .child(library::export_button(main, t, summary));
+            .children(library::export_buttons(main, t, summary));
         turns = col()
             .gap(space::S2)
             .child(
@@ -798,7 +777,10 @@ fn detail_pane(
                             },
                         )),
                 )
+                .child(handoff::panel(main, t, summary, snapshot.state))
                 .child(actions)
+                .child(active::review_memo(main, t, &id))
+                .child(markers::review(main, t, detail))
                 .child(if main.library.active() {
                     col()
                         .child(turns)

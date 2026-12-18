@@ -20,7 +20,8 @@
 //! `meeting_scratch.rs`.
 
 mod library;
-pub use library::{ExportError, SearchHit};
+pub use crate::meeting_scratch::MAX_MARKERS;
+pub use library::{ExportError, ExportFormat, SearchHit};
 pub mod notes;
 
 use std::ops::Range;
@@ -41,7 +42,7 @@ use murmur_core::text::FormatOptions;
 use crate::adapters::audio::{MeetingMic, MeetingMicConfig, open_meeting_microphone};
 use crate::adapters::store::{MeetingRow, Store, StoreError, TurnRow};
 use crate::adapters::system_audio::{self, SystemAudio};
-use crate::adapters::track::TrackStats;
+use crate::adapters::track::{TrackStats, host_now_ns};
 use crate::app::App;
 use crate::host::Host;
 use crate::inference::{Inference, InferenceError, MeetingWindowRequest};
@@ -112,16 +113,33 @@ impl Notice {
     }
 }
 
+/// The status of ongoing work, without library rows, transcripts or a meeting title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    Opening,
+    Recording {
+        generation: Generation,
+        elapsed_secs: u64,
+        lost: Option<Source>,
+    },
+    Stopping,
+    Processing,
+}
+
 /// Everything the Meetings screen draws, read in one go from memory.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub supported: bool,
     pub enabled: bool,
     pub state: State,
+    /// Opaque identity of the live capture; used to isolate live UI drafts.
+    pub capture_id: Option<String>,
     /// UTC epoch milliseconds of the live or last capture's start.
     pub started_at_epoch_ms: i64,
     /// Monotonic length of the live capture.
     pub elapsed_ms: u64,
+    /// Number of bookmarks in this recording. An idle snapshot has none.
+    pub marker_count: usize,
     /// One level per [`Source::ALL`] entry.
     pub levels: [f32; 2],
     /// Completed recognition windows and the total for this run.
@@ -140,6 +158,7 @@ pub struct Snapshot {
 pub struct Detail {
     pub summary: Summary,
     pub turns: Vec<TurnRow>,
+    pub markers: Vec<u64>,
     pub notes: notes::Status,
 }
 
@@ -264,6 +283,27 @@ impl Meetings {
     /// Whether a capture is running right now (the tray's Stop item).
     pub fn live(&self) -> bool {
         self.lock().machine.state().is_live()
+    }
+
+    /// A compact clock for the menu bar. Only show a recording after both sources opened.
+    pub fn activity(&self) -> Option<Activity> {
+        let inner = self.lock();
+        if !inner.enabled || !inner.supported {
+            return None;
+        }
+        match inner.machine.state() {
+            State::Starting => Some(Activity::Opening),
+            State::Recording => Some(Activity::Recording {
+                generation: inner.machine.generation(),
+                elapsed_secs: inner.session.as_ref()?.started_at.elapsed().as_secs(),
+                lost: Source::ALL.into_iter().find(|&source| {
+                    inner.machine.source_state(source) == meetings::SourceState::Failed
+                }),
+            }),
+            State::Stopping => Some(Activity::Stopping),
+            State::Processing => Some(Activity::Processing),
+            State::Off | State::Idle | State::Interrupted => None,
+        }
     }
 
     /// No transcript or recording list to clone on a focus check.
@@ -417,6 +457,29 @@ impl Meetings {
             .is_some()
     }
 
+    /// Reads only the identity of the current recording, never library rows or text.
+    pub fn recording_id(&self) -> Option<String> {
+        let inner = self.lock();
+        if inner.enabled && inner.machine.state() == State::Recording {
+            inner.session.as_ref().map(|session| session.id.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Bind a Stop sheet to the exact recording drawn by the window. The generation
+    /// is read under the same lock as the live ID to fence a delayed click.
+    pub fn recording_generation_for(&self, id: &str) -> Option<Generation> {
+        let inner = self.lock();
+        (inner.enabled
+            && inner.machine.state() == State::Recording
+            && inner
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == id))
+        .then(|| inner.machine.generation())
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let inner = self.lock();
         let state = inner.machine.state();
@@ -437,8 +500,14 @@ impl Meetings {
             supported: inner.supported,
             enabled: inner.enabled,
             state,
+            capture_id: inner.session.as_ref().map(|session| session.id.clone()),
             started_at_epoch_ms: inner.started_at_epoch_ms,
             elapsed_ms,
+            marker_count: inner
+                .session
+                .as_ref()
+                .filter(|_| state == State::Recording)
+                .map_or(0, |session| session.manifest.marker_count()),
             levels: inner.levels,
             progress: inner.progress,
             error: inner.machine.error(),
@@ -448,6 +517,15 @@ impl Meetings {
             notice: inner.notice,
             interrupted: inner.interrupted,
         }
+    }
+
+    /// A deliberate share action must still target the selected, finished recording.
+    /// This reads only the live selection and state, never meeting rows or text.
+    pub fn permits_selected_excerpt(&self, id: &str) -> bool {
+        let inner = self.lock();
+        inner.enabled
+            && inner.machine.state().accepts_start()
+            && inner.selected.as_deref() == Some(id)
     }
 
     /// One record's turns. The shell calls this on a blocking thread when the selection changes.
@@ -462,8 +540,30 @@ impl Meetings {
         Ok(Some(Detail {
             summary: summary(&row),
             notes: self.notes_status(id, &turns),
+            markers: self.store.meeting_markers(id)?,
             turns,
         }))
+    }
+
+    /// Bookmark the current moment; a delayed click from another recording is a no-op.
+    pub fn mark_moment(&self, expected_id: &str) -> bool {
+        let mut inner = self.lock();
+        if !inner.enabled || inner.machine.state() != State::Recording {
+            return false;
+        }
+        let Some(session) = inner
+            .session
+            .as_mut()
+            .filter(|session| session.id == expected_id)
+        else {
+            return false;
+        };
+        let marked = session.manifest.mark(host_now_ns());
+        drop(inner);
+        if marked {
+            self.notify();
+        }
+        marked
     }
 
     /// The Markdown the copy button puts on the clipboard.
@@ -474,24 +574,7 @@ impl Meetings {
             .map_err(|error| error.to_string())?
             .filter(|row| row.started_at_ms >= library::cutoff(wall_now_ms()))
             .ok_or_else(|| "no such meeting".to_owned())?;
-        let rows = self
-            .store
-            .meeting_turns(id)
-            .map_err(|error| error.to_string())?;
-        let turns: Vec<Turn> = rows
-            .into_iter()
-            .enumerate()
-            .map(|(index, row)| Turn {
-                source: row.source,
-                start_frame: row.start_frame,
-                end_frame: row.end_frame,
-                sequence: u32::try_from(index).unwrap_or(u32::MAX),
-                text: row.text,
-            })
-            .collect();
-        // The stored order is the commit order; the copied transcript follows the clock.
-        let mut turns = turns;
-        meetings::order_turns(&mut turns);
+        let turns = self.ordered_turns(id).map_err(|error| error.to_string())?;
         let labels = if japanese {
             MarkdownLabels::japanese()
         } else {
@@ -510,6 +593,24 @@ impl Meetings {
             &row.warnings,
             &turns,
         ))
+    }
+
+    fn ordered_turns(&self, id: &str) -> Result<Vec<Turn>, StoreError> {
+        let rows = self.store.meeting_turns(id)?;
+        let mut turns: Vec<Turn> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| Turn {
+                source: row.source,
+                start_frame: row.start_frame,
+                end_frame: row.end_frame,
+                sequence: u32::try_from(index).unwrap_or(u32::MAX),
+                text: row.text,
+            })
+            .collect();
+        // The stored order is the commit order; every export follows the clock.
+        meetings::order_turns(&mut turns);
+        Ok(turns)
     }
 
     /// Whether a retry can work now (the shell explains which part fails).
@@ -813,6 +914,7 @@ impl Meetings {
             .name("murmur-meeting-tick".into())
             .spawn(move || {
                 let mut last_health = Instant::now();
+                let mut markers_written = 0;
                 while !ticking.load(Ordering::Acquire) {
                     std::thread::sleep(TICK);
                     let state = arc.lock().machine.state();
@@ -821,7 +923,7 @@ impl Meetings {
                     }
                     if last_health.elapsed() >= HEALTH_EVERY {
                         last_health = Instant::now();
-                        if arc.check_sources(&id) {
+                        if arc.check_sources(&id, &mut markers_written) {
                             // Neither source is delivering. Keep the usable prefix as a draft.
                             arc.stop_with(Some(ErrorCode::SourceLost), false);
                             break;
@@ -860,7 +962,7 @@ impl Meetings {
     /// Record the common clock as soon as both callbacks have arrived, and persist the
     /// first loss of each source. Silence is not a failure; a stalled callback stream is.
     /// Returns true when both sources have failed.
-    fn check_sources(&self, id: &str) -> bool {
+    fn check_sources(&self, id: &str, markers_written: &mut usize) -> bool {
         let (checkpoint, both_lost) = {
             let mut inner = self.lock();
             if inner.machine.state() != State::Recording {
@@ -879,9 +981,12 @@ impl Meetings {
             ];
             let lost = [
                 mic.is_some_and(|m| m.lost() || m.stalled(elapsed)),
-                mac.is_some_and(|m| !m.alive() || m.stalled(elapsed)),
+                // The aggregate device can report a transient error or a stale alive flag
+                // while its tap still delivers valid buffers. The track is the authority:
+                // a converter error is immediate, while missing buffers have a bounded grace.
+                mac.is_some_and(|m| m.stalled(elapsed)),
             ];
-            let mut changed = false;
+            let mut changed = *markers_written != session.manifest.marker_count();
             for (source, first) in Source::ALL.into_iter().zip(clocks) {
                 let mut track = session.manifest.track(source);
                 if first != 0 && track.first_host_ns == 0 {
@@ -913,6 +1018,8 @@ impl Meetings {
         };
         if let Err(error) = self.scratch.write_manifest(&checkpoint) {
             tracing::warn!(%error, "the capture checkpoint could not be saved");
+        } else {
+            *markers_written = checkpoint.marker_count();
         }
         both_lost
     }
@@ -922,12 +1029,29 @@ impl Meetings {
         self.stop_with(None, false);
     }
 
+    /// A menu may remain open across a stop and restart. Check its generation under
+    /// the same lock that takes the session so a stale command cannot stop the next capture.
+    pub fn stop_recording(&self, generation: Generation) {
+        self.stop_if(None, false, Some(generation));
+    }
+
     /// Stops the capture. `reason` is `Some` when the run ends for a reason other than the
     /// button (a disable, a quit): the audio is still kept, as an interrupted draft. `inline`
     /// seals on this thread (a blocking context that must not return before the audio is safe).
     fn stop_with(&self, reason: Option<ErrorCode>, inline: bool) {
+        self.stop_if(reason, inline, None);
+    }
+
+    fn stop_if(&self, reason: Option<ErrorCode>, inline: bool, expected: Option<Generation>) {
         let (session, generation) = {
             let mut inner = self.lock();
+            if let Some(expected) = expected
+                && (!inner.enabled
+                    || inner.machine.state() != State::Recording
+                    || inner.machine.generation() != expected)
+            {
+                return;
+            }
             if matches!(inner.machine.state(), State::Starting | State::Recording) {
                 let generation = inner.machine.generation();
                 let _ = inner.machine.step(generation, meetings::Event::Stop);
@@ -1021,7 +1145,10 @@ impl Meetings {
                     // Serialize the final write with delete. A failed retry must never recreate
                     // a record the user removed after seeing Interrupted.
                     let row = draft_row(&manifest, Some(code));
-                    if let Err(error) = self.store.complete_meeting(&row, &[]) {
+                    if let Err(error) =
+                        self.store
+                            .write_meeting(&row, &[], &manifest.marker_offsets_ms(), true)
+                    {
                         tracing::warn!(%error, "the interrupted record could not be stored");
                     }
                     inner.notice = Some(Notice::Interrupted);
@@ -1127,11 +1254,8 @@ impl Meetings {
                         let warnings = manifest_warnings(&manifest);
                         let state = record_state(&warnings);
                         let row = finished_row(&manifest, state, &warnings, None);
-                        let commit = if retry {
-                            store.complete_meeting(&row, &turns)
-                        } else {
-                            store.insert_meeting(&row, &turns)
-                        };
+                        let commit =
+                            store.write_meeting(&row, &turns, &manifest.marker_offsets_ms(), retry);
                         match commit {
                             Ok(()) => {
                                 // Only after the commit: the audio is no longer needed.
@@ -1209,7 +1333,10 @@ impl Meetings {
             // a record the user removed after seeing Interrupted.
             // Keep the draft row's reason current so the details pane can explain the retry.
             let row = draft_row(manifest, Some(code));
-            if let Err(error) = self.store.complete_meeting(&row, &[]) {
+            if let Err(error) =
+                self.store
+                    .write_meeting(&row, &[], &manifest.marker_offsets_ms(), true)
+            {
                 tracing::warn!(%error, "the interrupted record could not be updated");
             }
             let _ = inner
@@ -1585,7 +1712,10 @@ fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) {
             continue;
         }
         let row = draft_row(&manifest, Some(ErrorCode::Shutdown));
-        if store.insert_meeting(&row, &[]).is_ok() {
+        if store
+            .write_meeting(&row, &[], &manifest.marker_offsets_ms(), false)
+            .is_ok()
+        {
             tracing::info!(meeting = %manifest.id, "a draft was kept as interrupted");
         }
     }

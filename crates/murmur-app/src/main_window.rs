@@ -112,6 +112,8 @@ pub enum ConfirmAction {
     SetOnboarding(bool),
     /// The user confirmed the two-source scope and participants' consent.
     StartMeeting,
+    /// End only the recording for which the sheet was opened.
+    StopMeeting(murmur_core::meetings::Generation),
     /// Delete one recording and the audio kept for it.
     DeleteMeeting(String),
     /// Turn the Meetings experiment off after the sheet named the outcome.
@@ -134,7 +136,10 @@ pub struct Main {
     snapshot: Option<Snapshot>,
     /// The history screen's own state: its search field, its page and its expanded rows.
     pub history: history::State,
+    pub(crate) quick_history: views::quick_history::Picker,
+    main_window_focused: bool,
     pub library: meetings::Library,
+    pub(crate) active_meeting: meetings::Active,
     /// The dictionary screen's draft entry.
     pub dictionary: dictionary::State,
     /// The models screen's per-model download errors.
@@ -156,6 +161,7 @@ pub struct Main {
     /// A suggestion can be opened during screen sharing. Do not render the library until
     /// the user explicitly shows it or navigates away.
     pub(crate) meeting_records_hidden: bool,
+    meeting_edge: crate::meeting_edge::Edge,
     /// The id of the next toast.
     next_toast: u64,
 }
@@ -206,7 +212,10 @@ impl Main {
             settings,
             snapshot: None,
             history: history::State::default(),
+            quick_history: Default::default(),
+            main_window_focused: false,
             library: meetings::Library::default(),
+            active_meeting: Default::default(),
             dictionary: dictionary::State::default(),
             models: models::State::default(),
             settings_ui: settings::State::default(),
@@ -218,6 +227,7 @@ impl Main {
             confirm: None,
             next_toast: 0,
             meeting_records_hidden: false,
+            meeting_edge: Default::default(),
         }
     }
 
@@ -307,6 +317,7 @@ impl Main {
         }
         self.meeting_records_hidden = false;
         self.tab = tab;
+        self.sync_meeting_edge();
         // A screen that reads the runtime shows what it reads now, not what it read at launch.
         self.refresh();
     }
@@ -394,9 +405,16 @@ impl Main {
     pub fn settings_changed(&mut self, settings: &Settings) {
         if !settings.meetings_enabled {
             self.library.clear();
+            self.active_meeting = Default::default();
+        }
+        if !settings.quick_history_enabled
+            || self.settings.history_retention != settings.history_retention
+        {
+            self.close_quick_history();
         }
         self.settings = settings.clone();
         self.strings = crate::i18n::for_ui_language(settings.ui_language);
+        self.sync_meeting_edge();
         // Turning the experiment off hides its row: a window showing it returns to a screen that
         // exists rather than an empty one.
         self.keep_tab_reachable();
@@ -458,6 +476,105 @@ impl Main {
         apply(self, value);
     }
 
+    pub(crate) fn close_quick_history(&mut self) {
+        if !self.quick_history.open {
+            return;
+        }
+        let hide = self.quick_history.return_to_other_app;
+        self.quick_history.close();
+        if hide && let Some(handle) = self.handle() {
+            self.meeting_edge.set_focused(false);
+            handle.hide();
+        }
+        self.sync_meeting_edge();
+    }
+
+    pub(crate) fn quick_history_focus(&mut self, focused: bool, _: &mut rune::Tx) {
+        self.main_window_focused = focused;
+        if !focused {
+            self.close_quick_history();
+        }
+    }
+
+    pub(crate) fn open_quick_history(&mut self) {
+        if self.quick_history.open || murmur_runtime::platform::macos::secure_input_enabled() {
+            return;
+        }
+        self.load_quick_history();
+    }
+
+    fn load_quick_history(&mut self) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let settings = services.settings();
+        use murmur_core::session::PillView;
+        if !settings.quick_history_enabled
+            || !settings.onboarding_completed
+            || !matches!(
+                services.pill_state().view,
+                PillView::Hidden | PillView::Notice { .. }
+            )
+        {
+            return;
+        }
+        self.confirm = None;
+        self.toasts.clear();
+        let ticket = self.quick_history.begin();
+        self.quick_history.return_to_other_app = !self.main_window_focused;
+        self.sync_meeting_edge();
+        if let Some(handle) = self.handle() {
+            handle.open();
+        }
+        self.run(
+            move || {
+                services
+                    .store()
+                    .recent_successes(views::quick_history::cutoff(settings.history_retention), 8)
+                    .map_err(|_| ())
+            },
+            move |main, result| main.quick_history.complete(ticket, result),
+        );
+    }
+
+    pub(crate) fn copy_from_quick_history(
+        &mut self,
+        id: String,
+        version: views::quick_history::Version,
+    ) {
+        if !self.quick_history.open || self.quick_history.pending {
+            return;
+        }
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let ticket = self.quick_history.ticket;
+        self.quick_history.pending = true;
+        self.run(
+            move || {
+                copy_saved_quick_history(
+                    &services,
+                    &id,
+                    version,
+                    murmur_runtime::platform::macos::secure_input_enabled,
+                    |body| murmur_runtime::adapters::output::copy_text(body).map_err(|_| ()),
+                )
+            },
+            move |main, result| {
+                if !main.quick_history.open || main.quick_history.ticket != ticket {
+                    return;
+                }
+                main.quick_history.pending = false;
+                if result.is_ok() {
+                    main.close_quick_history();
+                    main.toast(main.t().common.copied);
+                } else {
+                    main.quick_history.copy_failed = true;
+                }
+            },
+        );
+    }
+
     /// Copies `body` to the clipboard, on a blocking thread, and says so.
     pub fn copy(&mut self, body: &str) {
         let body = body.to_owned();
@@ -486,6 +603,10 @@ impl Main {
     /// Re-reads only the Meetings screen: the snapshot is memory, the turns are one short query.
     /// Called at most a few times a second by `RuneHost::meetings_changed`.
     pub fn meetings_changed(&mut self) {
+        if let Some(id) = self.meetings().and_then(|meetings| meetings.recording_id()) {
+            self.active_meeting.begin(id);
+        }
+        self.sync_meeting_edge();
         let Some(services) = self.services.clone() else {
             return;
         };
@@ -547,13 +668,54 @@ impl Main {
     /// Open the existing notice, not Start. Apply the shield before requesting window
     /// activation; a later snapshot with a selected record must not reveal it.
     pub(crate) fn open_meeting_suggestion(&mut self) {
-        if !self.settings.meetings_enabled || !self.settings.meeting_app_suggestions {
+        if self.settings.meeting_app_suggestions {
+            self.open_private_meetings();
+        }
+    }
+
+    pub(crate) fn meeting_window_focus(&mut self, focused: bool, _: &mut rune::Tx) {
+        self.meeting_edge.set_focused(focused);
+        self.sync_meeting_edge();
+    }
+
+    fn showing_meetings(&self) -> bool {
+        self.tab() == Tab::Meetings && !self.quick_history.open
+    }
+
+    fn sync_meeting_edge(&mut self) {
+        let activity = self
+            .settings
+            .meetings_enabled
+            .then(|| self.meetings().and_then(|m| m.activity()))
+            .flatten();
+        let handle = self.handle();
+        let meetings_tab = self.showing_meetings();
+        self.meeting_edge
+            .sync(handle, activity, meetings_tab, self.strings);
+    }
+
+    pub(crate) fn open_live_meeting(&mut self, expected: murmur_core::meetings::Generation) {
+        use murmur_runtime::meetings::Activity;
+        if matches!(self.meetings().and_then(|m| m.activity()),
+            Some(Activity::Recording { generation, .. }) if expected == generation)
+        {
+            self.open_private_meetings();
+        }
+    }
+
+    /// A tray action can run during screen sharing, even with suggestions switched off.
+    pub(crate) fn open_private_meetings(&mut self) {
+        if !self.settings.meetings_enabled {
             return;
         }
+        // A deliberate live-meeting return takes precedence over this transient picker.
+        // Unlike Escape, this replaces the contents without hiding the window.
+        self.quick_history.close();
         self.dismiss();
         self.toasts.clear();
         self.set_tab(Tab::Meetings);
         self.meeting_records_hidden = true;
+        self.library.clear_handoff();
         self.meetings_changed();
         if let Some(handle) = self.handle() {
             handle.open();
@@ -562,6 +724,7 @@ impl Main {
 
     /// Opening the screen or dismissing this sheet never opens a device.
     pub fn meetings_start(&mut self) {
+        self.library.clear_handoff();
         let strings = self.t();
         let overlay = Confirm {
             key: "confirm-start-meeting",
@@ -572,6 +735,36 @@ impl Main {
             destructive: false,
         };
         self.ask(overlay, ConfirmAction::StartMeeting);
+    }
+
+    /// Hiding is a window action only; keep the current capture and memo intact.
+    pub(crate) fn hide_meeting_window(&mut self) {
+        if let Some(handle) = self.handle() {
+            self.meeting_edge.set_focused(false);
+            self.sync_meeting_edge();
+            handle.hide();
+        }
+    }
+
+    pub(crate) fn confirm_meeting_stop(&mut self, id: &str) {
+        let Some(generation) = self
+            .meetings()
+            .and_then(|meetings| meetings.recording_generation_for(id))
+        else {
+            return;
+        };
+        let s = self.t();
+        self.ask(
+            Confirm {
+                key: "confirm-stop-meeting",
+                title: s.meetings.active_end_title.to_owned(),
+                body: s.meetings.active_end_body.to_owned(),
+                confirm_label: s.meetings.stop.to_owned(),
+                cancel_label: s.common.cancel.to_owned(),
+                destructive: false,
+            },
+            ConfirmAction::StopMeeting(generation),
+        );
     }
 
     /// Stops the live capture (or cancels a start that is still opening).
@@ -590,6 +783,7 @@ impl Main {
 
     /// Asks the runtime which record to show. Details are read on the next refresh.
     pub fn meetings_select(&mut self, id: Option<String>) {
+        self.library.clear_handoff();
         if let Some(meetings) = self.meetings() {
             meetings.select(id);
             self.meetings_changed();
@@ -606,8 +800,12 @@ impl Main {
 
     /// Deletes a record and its audio, after the sheet asked.
     pub fn meetings_delete(&mut self, id: String) {
+        self.library.clear_handoff();
         if let Some(meetings) = self.meetings() {
             meetings.delete(&id);
+            if self.active_meeting.belongs_to(&id) {
+                self.active_meeting = Default::default();
+            }
             // Results can include a recording older than the recent snapshot.
             if self.library.active() {
                 self.search_meetings();
@@ -1069,6 +1267,9 @@ pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
                 .color(t.ink2),
         );
     }
+    if main.quick_history.open && main.settings().quick_history_enabled {
+        return root.child(views::quick_history::view(main, t));
+    }
     if !main.settings().onboarding_completed {
         root = root.child(onboarding::view(main, t));
     } else {
@@ -1090,6 +1291,33 @@ pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
     root
 }
 
+/// Copy exactly the requested version of a still-retained dictation, never the preview text.
+fn copy_saved_quick_history(
+    services: &App,
+    id: &str,
+    version: views::quick_history::Version,
+    secure_input: impl Fn() -> bool,
+    copy: impl FnOnce(&str) -> Result<(), ()>,
+) -> Result<(), ()> {
+    use views::quick_history::{cutoff, version_text};
+    if secure_input() {
+        return Err(());
+    }
+    let item = services.store().get(id).map_err(|_| ())?.ok_or(())?;
+    let settings = services.settings();
+    if !settings.quick_history_enabled
+        || item.created_at_ms < cutoff(settings.history_retention)
+        || item.status != murmur_runtime::adapters::store::TranscriptStatus::Ok
+    {
+        return Err(());
+    }
+    let body = version_text(&item, version).ok_or(())?;
+    if secure_input() {
+        return Err(());
+    }
+    copy(body)
+}
+
 /// Runs a confirmed action.
 fn confirm_action(main: &mut Main, action: ConfirmAction) {
     main.dismiss();
@@ -1105,6 +1333,11 @@ fn confirm_action(main: &mut Main, action: ConfirmAction) {
         ConfirmAction::StartMeeting => {
             if let Some(meetings) = main.meetings() {
                 meetings.start();
+            }
+        }
+        ConfirmAction::StopMeeting(generation) => {
+            if let Some(meetings) = main.meetings() {
+                meetings.stop_recording(generation);
             }
         }
         ConfirmAction::DeleteMeeting(id) => main.meetings_delete(id),

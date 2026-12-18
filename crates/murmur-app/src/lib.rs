@@ -24,6 +24,7 @@ pub mod host;
 pub mod hotkey;
 pub mod i18n;
 pub mod main_window;
+mod meeting_edge;
 mod meeting_prompt;
 pub mod overlay;
 pub mod pill;
@@ -143,6 +144,10 @@ pub fn run() {
         let window_host = window_host.clone();
         let mut app = RuneApp::new(main_window::spec())
             .init(move || Main::attached(Arc::clone(&window_services), window_host))
+            .on_focus(|main, focused, tx| {
+                main.meeting_window_focus(focused, tx);
+                main.quick_history_focus(focused, tx);
+            })
             .args(Vec::new())
             .titlebar(rune::Titlebar::new(30.0))
             // Murmur lives in the menu bar: closing the main window leaves the app (the hotkey,
@@ -267,18 +272,11 @@ fn on_tray_action(action: TrayAction, host: &Arc<RuneHost>, services: &Arc<App>)
                 });
             }
         }
-        TrayAction::OpenMeetings => {
-            host.show_main();
-            host.open_meetings();
-        }
-        TrayAction::StopMeeting => {
-            // The menu's Stop: the same call the screen's button makes, then the window shows the
-            // transcription it started.
+        TrayAction::OpenMeetings => host.open_meetings(),
+        TrayAction::StopMeeting(generation) => {
+            // Keep the current app frontmost: Stop must not expose a transcript mid-call.
             if let Some(meetings) = services.meetings() {
-                if meetings.live() {
-                    meetings.stop();
-                }
-                host.open_meetings();
+                meetings.stop_recording(generation);
             }
         }
         TrayAction::SetLanguage(language) => {
@@ -352,6 +350,7 @@ fn hotkey_callback(
             controller.send(Msg::HotkeyDownWithLanguage(other));
         }
         HotkeyEvent::Annotations => controller.send(Msg::AnnotationsHotkey),
+        HotkeyEvent::QuickHistory => controller.send(Msg::QuickHistoryHotkey),
         HotkeyEvent::Esc => controller.event(Event::Esc),
     })
 }

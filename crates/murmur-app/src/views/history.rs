@@ -16,7 +16,7 @@ use rune::{El, TextEdit, col, el, row, text};
 use rune_kit::TextInput;
 
 use crate::format::format_when;
-use crate::main_window::{ConfirmAction, Main};
+use crate::main_window::{ConfirmAction, Main, Tab};
 use crate::theme::{Tokens, Tone, radius, space, text as type_};
 use crate::ui::{self, Confirm};
 
@@ -359,9 +359,12 @@ fn row_view(t: Tokens, main: &Main, entry: &TranscriptRow, index: usize) -> El {
         .gap(space::S1)
         .child(meta)
         .child(body);
-    if !failed && (long || before.is_some()) {
+    let correction_language = entry.language.filter(|_| {
+        !failed && !text_body.trim().is_empty() && refine != Some(RefineKind::Translate)
+    });
+    if !failed && (long || before.is_some() || correction_language.is_some()) {
         let id = entry.id.clone();
-        let mut links = row().key("hist-links").gap(space::S3);
+        let mut links = row().key("hist-links").gap(space::S3).flex_wrap();
         if long {
             links = links.child(
                 el().key("hist-expand")
@@ -421,6 +424,22 @@ fn row_view(t: Tokens, main: &Main, entry: &TranscriptRow, index: usize) -> El {
                         .a11y_hidden(),
                     ),
             );
+        }
+        if let Some(language) = correction_language {
+            links = links.child(ui::button(
+                t,
+                "hist-dictionary-correction",
+                s.history.dictionary_correction,
+                false,
+                main.dictionary.open,
+                move |main: &mut Main| {
+                    if main.dictionary.open {
+                        return;
+                    }
+                    main.dictionary.start_correction(language);
+                    main.set_tab(Tab::Dictionary);
+                },
+            ));
         }
         middle = middle.child(links);
     }

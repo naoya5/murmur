@@ -1,9 +1,11 @@
-//! Read-only library queries and an explicit, user-directed Markdown export.
+//! Read-only library queries and an explicit, user-directed transcript export.
 //! No audio, remote service, transcript index or automatic export folder.
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+
+use murmur_core::meetings::{MarkdownLabels, SubtitleFormat};
 
 use super::{Meetings, RecordState, StoreError, Summary, summary, wall_now_ms};
 
@@ -15,6 +17,22 @@ pub(super) fn cutoff(now: i64) -> i64 {
 pub struct SearchHit {
     pub record: Summary,
     pub first_frame: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Markdown,
+    Subtitles(SubtitleFormat),
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Markdown => "md",
+            Self::Subtitles(SubtitleFormat::Srt) => "srt",
+            Self::Subtitles(SubtitleFormat::WebVtt) => "vtt",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,18 +58,29 @@ impl Meetings {
             .collect())
     }
 
-    /// Only called after the Save dialog returns a destination. Re-read after the dialog:
-    /// a recording deleted in the meantime must not be exported from a stale UI snapshot.
+    /// Existing Markdown-only callers use the same protected write path.
     pub fn export_markdown(
         &self,
         id: &str,
         japanese: bool,
         path: &Path,
     ) -> Result<(), ExportError> {
+        self.export_transcript(id, japanese, ExportFormat::Markdown, path)
+    }
+
+    /// Only called after the Save dialog returns a destination. Re-read after the dialog:
+    /// a recording deleted in the meantime must not be exported from a stale UI snapshot.
+    pub fn export_transcript(
+        &self,
+        id: &str,
+        japanese: bool,
+        format: ExportFormat,
+        path: &Path,
+    ) -> Result<(), ExportError> {
         if !path.is_absolute()
             || !path
                 .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(format.extension()))
         {
             return Err(ExportError::InvalidName);
         }
@@ -69,9 +98,24 @@ impl Meetings {
         {
             return Err(ExportError::Unavailable);
         }
-        let body = self
-            .markdown(id, japanese)
-            .map_err(|_| ExportError::Unavailable)?;
+        let body = match format {
+            ExportFormat::Markdown => self
+                .markdown(id, japanese)
+                .map_err(|_| ExportError::Unavailable)?,
+            ExportFormat::Subtitles(format) => {
+                let labels = if japanese {
+                    MarkdownLabels::japanese()
+                } else {
+                    MarkdownLabels::english()
+                };
+                let turns = self
+                    .ordered_turns(id)
+                    .map_err(|_| ExportError::Unavailable)?;
+                format
+                    .render(labels, &turns)
+                    .ok_or(ExportError::Unavailable)?
+            }
+        };
         if !self.lock().enabled
             || row.started_at_ms < cutoff(wall_now_ms())
             || self

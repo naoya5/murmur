@@ -12,10 +12,11 @@
 use std::sync::Arc;
 
 use murmur_core::Language;
-use murmur_core::meetings::State;
+use murmur_core::meetings::Generation;
 use murmur_core::refine::{RefineKind, RefineStatus};
 use murmur_runtime::adapters::store;
 use murmur_runtime::app::App;
+use murmur_runtime::meetings::{Activity, Notice};
 use rune::{Tray, TrayError, TrayIcon, TrayItem, TraySpec};
 
 /// The monochrome waveform glyph, 44 px (22 points at 2x). macOS masks its alpha channel and
@@ -32,24 +33,13 @@ pub struct TrayModel {
     /// A session is running: the toggle reads "Stop recording".
     pub recording: bool,
     /// A meeting is being captured or transcribed: the menu shows it with a Stop command.
-    pub meeting: Option<MeetingItem>,
+    pub meeting: Option<Activity>,
     /// The dictation language the checkmarks follow.
     pub language: Language,
     /// The newest rows, already cut to their previews.
     pub recent: Vec<RecentItem>,
     /// The menu's language, from the UI language setting.
     pub ui_ja: bool,
-}
-
-/// The Meetings line the tray shows while the experiment is working.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MeetingItem {
-    /// Both sources are opening.
-    Opening,
-    /// The microphone and this Mac's audio are being captured: Stop is offered.
-    Recording,
-    /// The sealed audio is being transcribed.
-    Processing,
 }
 
 /// One recent history row: its id, its text and, when it differs, the text before the model step.
@@ -68,7 +58,7 @@ pub enum TrayAction {
     /// Open the Meetings screen beside the menu.
     OpenMeetings,
     /// Stop the live meeting capture and transcribe it.
-    StopMeeting,
+    StopMeeting(Generation),
     SetLanguage(Language),
     CopyLast,
     CopyRecent(String),
@@ -82,7 +72,7 @@ pub enum TrayAction {
 const ID_OPEN: &str = "open";
 const ID_TOGGLE: &str = "toggle";
 const ID_MEETING_STATE: &str = "meeting-state";
-const ID_MEETING_STOP: &str = "meeting-stop";
+const ID_MEETING_STOP: &str = "meeting-stop:";
 const ID_MEETING_OPEN: &str = "meeting-open";
 const ID_LANG: &str = "language";
 const ID_LANG_JA: &str = "lang-ja";
@@ -100,7 +90,11 @@ pub fn action_from_id(id: &str) -> Option<TrayAction> {
     match id {
         ID_OPEN => Some(TrayAction::OpenMain),
         ID_TOGGLE => Some(TrayAction::ToggleRecording),
-        ID_MEETING_STOP => Some(TrayAction::StopMeeting),
+        id if id.starts_with(ID_MEETING_STOP) => id
+            .strip_prefix(ID_MEETING_STOP)?
+            .parse()
+            .ok()
+            .map(|n| TrayAction::StopMeeting(Generation(n))),
         ID_MEETING_OPEN => Some(TrayAction::OpenMeetings),
         ID_LANG_JA => Some(TrayAction::SetLanguage(Language::Ja)),
         ID_LANG_EN => Some(TrayAction::SetLanguage(Language::En)),
@@ -223,26 +217,57 @@ pub fn before_text(
 /// swaps it in place.
 pub fn menu(model: &TrayModel) -> Vec<TrayItem> {
     let t = labels(model.ui_ja);
-    let mut items = vec![
-        TrayItem::action(ID_OPEN, t.open),
-        TrayItem::action(ID_TOGGLE, if model.recording { t.stop } else { t.start }),
-        TrayItem::Separator,
-    ];
-    // The meeting, while there is one: its state as a disabled line, then what can be done about
-    // it. No hotkey, as the contract says.
+    // Meeting controls come first. The menu may be visible on a screen share: do not
+    // populate it with previous dictations, or offer dictation while the mic is leased.
+    let mut items = Vec::new();
     if let Some(meeting) = model.meeting {
+        let strings = if model.ui_ja {
+            &crate::i18n::JA
+        } else {
+            &crate::i18n::EN
+        };
         let state = match meeting {
-            MeetingItem::Opening => t.meeting_opening,
-            MeetingItem::Recording => t.meeting_recording,
-            MeetingItem::Processing => t.meeting_processing,
+            Activity::Opening => t.meeting_opening,
+            Activity::Recording { .. } => t.meeting_recording,
+            Activity::Stopping => strings.meetings.state_stopping,
+            Activity::Processing => t.meeting_processing,
         };
         items.push(TrayItem::action(ID_MEETING_STATE, state).enabled(false));
-        if meeting == MeetingItem::Recording {
-            items.push(TrayItem::action(ID_MEETING_STOP, t.meeting_stop));
+        if let Activity::Recording {
+            generation, lost, ..
+        } = meeting
+        {
+            if let Some(source) = lost {
+                items.push(
+                    TrayItem::action(
+                        "meeting-warning",
+                        strings.meeting_notice(Notice::SourceLost(source)),
+                    )
+                    .enabled(false),
+                );
+            }
+            items.push(TrayItem::action(
+                format!("{ID_MEETING_STOP}{}", generation.0),
+                t.meeting_stop,
+            ));
         }
         items.push(TrayItem::action(ID_MEETING_OPEN, t.meeting_open));
         items.push(TrayItem::Separator);
+        if meeting == Activity::Processing {
+            items.push(TrayItem::action(
+                ID_TOGGLE,
+                if model.recording { t.stop } else { t.start },
+            ));
+        }
+        items.push(TrayItem::action(ID_QUIT, t.quit));
+        return items;
     }
+    items.push(TrayItem::action(ID_OPEN, t.open));
+    items.push(TrayItem::action(
+        ID_TOGGLE,
+        if model.recording { t.stop } else { t.start },
+    ));
+    items.push(TrayItem::Separator);
     let mut items = {
         let mut full = items;
         full.push(TrayItem::action(ID_LANG, t.language).enabled(false));
@@ -288,43 +313,44 @@ pub fn menu(model: &TrayModel) -> Vec<TrayItem> {
 /// The menu model for the app as it is now: settings, the running session and the newest rows.
 /// The history read is a database query, so `refresh` runs it on a blocking thread.
 pub fn model(services: &App, ui_ja: bool) -> TrayModel {
+    let meeting = services.meetings().and_then(|m| m.activity());
+    model_for(services, ui_ja, meeting)
+}
+
+fn model_for(services: &App, ui_ja: bool, meeting: Option<Activity>) -> TrayModel {
     let settings = services.settings();
-    let recent = services
-        .store()
-        .list("", 5, 0)
-        .map(|rows| {
-            rows.into_iter()
-                .filter_map(|row: store::TranscriptRow| {
-                    let text = row.text?;
-                    let before = before_text(
-                        row.refine_kind,
-                        row.refine_status,
-                        row.pre_refine_text,
-                        &text,
-                    );
-                    Some(RecentItem {
-                        id: row.id,
-                        text,
-                        before,
+    let recent = if meeting.is_some() {
+        Vec::new()
+    } else {
+        services
+            .store()
+            .list("", 5, 0)
+            .map(|rows| {
+                rows.into_iter()
+                    .filter_map(|row: store::TranscriptRow| {
+                        let text = row.text?;
+                        let before = before_text(
+                            row.refine_kind,
+                            row.refine_status,
+                            row.pre_refine_text,
+                            &text,
+                        );
+                        Some(RecentItem {
+                            id: row.id,
+                            text,
+                            before,
+                        })
                     })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     TrayModel {
         recording: !matches!(
             services.pill_state().view,
             murmur_core::session::PillView::Hidden | murmur_core::session::PillView::Notice { .. }
         ),
-        meeting: services.meetings().and_then(|meetings| {
-            let snapshot = meetings.snapshot();
-            match snapshot.state {
-                State::Starting | State::Stopping => Some(MeetingItem::Opening),
-                State::Recording => Some(MeetingItem::Recording),
-                State::Processing => Some(MeetingItem::Processing),
-                _ => None,
-            }
-        }),
+        meeting,
         language: settings.language,
         recent,
         ui_ja,
@@ -340,7 +366,7 @@ pub fn install(
     let spec = TraySpec::new(TRAY_ID, TOOLTIP, icon())
         .tooltip(TOOLTIP)
         .menu(menu(model));
-    Tray::new(spec, move |event| {
+    let tray = Tray::new(spec, move |event| {
         // `TrayEvent` is `#[non_exhaustive]`: a click on the icon itself only focuses the menu, so
         // the primary click is left alone and menu picks carry the actions.
         if let rune::TrayEvent::Menu(id) = event
@@ -348,12 +374,88 @@ pub fn install(
         {
             on_action(action);
         }
-    })
+    })?;
+    tray.set_title(title(model.meeting));
+    Ok(tray)
 }
 
-/// Replaces the menu. `rune::Tray::set_menu` may be called from any thread.
-pub fn refresh(tray: &Tray, model: &TrayModel) {
-    tray.set_menu(menu(model));
+fn title(activity: Option<Activity>) -> String {
+    match activity {
+        Some(Activity::Recording {
+            elapsed_secs, lost, ..
+        }) => {
+            let mark = if lost.is_some() { "⚠︎" } else { "●" };
+            format!("{mark} {:02}:{:02}", elapsed_secs / 60, elapsed_secs % 60)
+        }
+        _ => String::new(),
+    }
+}
+
+/// Meter ticks come at 8 Hz. Do not rebuild the native menu, query history or mutate
+/// the title on every pulse. A session or source change still updates both immediately.
+#[derive(Default)]
+pub(crate) struct TrayUpdates {
+    last: Option<Activity>,
+    revision: u64,
+}
+
+#[derive(PartialEq, Debug)]
+enum Update {
+    Menu,
+    Clock,
+    None,
+}
+
+impl TrayUpdates {
+    fn change(&mut self, next: Option<Activity>, force_menu: bool) -> Update {
+        let last = std::mem::replace(&mut self.last, next);
+        if !force_menu && next == last {
+            return Update::None;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        if force_menu {
+            return Update::Menu;
+        }
+        match (last, next) {
+            (
+                Some(Activity::Recording {
+                    generation: a,
+                    lost: left,
+                    ..
+                }),
+                Some(Activity::Recording {
+                    generation: b,
+                    lost: right,
+                    ..
+                }),
+            ) if a == b && left == right => Update::Clock,
+            _ => Update::Menu,
+        }
+    }
+
+    /// Only an idle menu ever needs to restore recent dictations. Fence its
+    /// asynchronous read so an old query can never replace live meeting controls.
+    pub(crate) fn can_restore_history(&self, revision: u64) -> bool {
+        self.last.is_none() && revision == self.revision
+    }
+
+    pub(crate) fn refresh(&mut self, tray: &Tray, services: &App, force_menu: bool) -> Option<u64> {
+        let next = services.meetings().and_then(|m| m.activity());
+        match self.change(next, force_menu) {
+            Update::None => return None,
+            Update::Clock => {}
+            Update::Menu if next.is_none() => {
+                tray.set_title("");
+                return Some(self.revision);
+            }
+            Update::Menu => {
+                let ja = crate::pill::wants_japanese(services.settings().ui_language);
+                tray.set_menu(menu(&model_for(services, ja, next)));
+            }
+        }
+        tray.set_title(title(next));
+        None
+    }
 }
 
 /// The template image: straight (not premultiplied) RGBA, masked by macOS.
@@ -513,6 +615,94 @@ mod tests {
             } if item_id == id => Some(*enabled),
             _ => None,
         })
+    }
+
+    fn recording(elapsed_secs: u64) -> Activity {
+        Activity::Recording {
+            generation: Generation(7),
+            elapsed_secs,
+            lost: None,
+        }
+    }
+
+    #[test]
+    fn meeting_title_follows_only_a_live_capture_and_reuses_the_native_menu() {
+        let mut updates = TrayUpdates::default();
+        assert_eq!(updates.change(None, true), Update::Menu);
+        let history = updates.revision;
+        assert!(updates.can_restore_history(history));
+        assert_eq!(updates.change(Some(Activity::Opening), false), Update::Menu);
+        assert!(!updates.can_restore_history(history));
+        assert_eq!(title(Some(Activity::Opening)), "");
+        assert_eq!(updates.change(Some(recording(0)), false), Update::Menu);
+        assert_eq!(title(Some(recording(0))), "● 00:00");
+        for _ in 0..7 {
+            assert_eq!(updates.change(Some(recording(0)), false), Update::None);
+        }
+        assert_eq!(updates.change(Some(recording(1)), false), Update::Clock);
+        assert_eq!(title(Some(recording(65))), "● 01:05");
+        assert_eq!(title(Some(recording(3599))), "● 59:59");
+        let lost = Some(Activity::Recording {
+            generation: Generation(7),
+            elapsed_secs: 65,
+            lost: Some(murmur_core::meetings::Source::MacAudio),
+        });
+        assert_eq!(updates.change(lost, false), Update::Menu);
+        assert_eq!(title(lost), "⚠︎ 01:05");
+        for next in [Some(Activity::Stopping), Some(Activity::Processing), None] {
+            assert_eq!(updates.change(next, false), Update::Menu);
+            assert_eq!(title(next), "");
+            assert!(!updates.can_restore_history(history));
+        }
+        assert!(updates.can_restore_history(updates.revision));
+        assert_eq!(updates.change(Some(recording(3)), false), Update::Menu);
+        assert_eq!(updates.change(None, false), Update::Menu);
+    }
+
+    #[test]
+    fn meeting_controls_are_private_and_stop_is_session_specific() {
+        let mut model = sample(vec![item("private")]);
+        for ja in [true, false] {
+            model.ui_ja = ja;
+            for state in [
+                Activity::Opening,
+                Activity::Stopping,
+                Activity::Processing,
+                recording(5),
+            ] {
+                model.meeting = Some(state);
+                let items = menu(&model);
+                let recording = matches!(state, Activity::Recording { .. });
+                assert_eq!(enabled(&items, "meeting-stop:7"), recording.then_some(true));
+                assert_eq!(enabled(&items, ID_MEETING_OPEN), Some(true));
+                assert_eq!(enabled(&items, ID_MEETING_STATE), Some(false));
+                assert_eq!(
+                    enabled(&items, ID_TOGGLE),
+                    (state == Activity::Processing).then_some(true)
+                );
+                assert_eq!(label(&items, "recent:private"), None);
+                assert_eq!(label(&items, ID_COPY_LAST), None);
+            }
+            model.meeting = Some(Activity::Recording {
+                generation: Generation(9),
+                elapsed_secs: 5,
+                lost: Some(murmur_core::meetings::Source::Microphone),
+            });
+            let items = menu(&model);
+            assert_eq!(enabled(&items, "meeting-warning"), Some(false));
+            assert_eq!(enabled(&items, "meeting-stop:9"), Some(true));
+            assert_eq!(enabled(&items, "meeting-stop:7"), None);
+        }
+        assert_eq!(
+            action_from_id("meeting-stop:7"),
+            Some(TrayAction::StopMeeting(Generation(7)))
+        );
+        assert_eq!(action_from_id("meeting-stop:"), None);
+        assert_eq!(action_from_id("meeting-stop"), None);
+        assert_eq!(
+            action_from_id(ID_MEETING_OPEN),
+            Some(TrayAction::OpenMeetings)
+        );
     }
 
     #[test]

@@ -49,6 +49,7 @@ pub struct RuneHost {
     overlay_phase: Mutex<OverlayPhase>,
     /// The menu bar tray, made on the main thread before the event loop runs.
     tray: Mutex<Option<Arc<Tray>>>,
+    tray_updates: Arc<Mutex<tray::TrayUpdates>>,
     /// The pill's UI language, which the tray labels follow. Read from the settings on every push.
     ui_ja: Mutex<bool>,
     suggestions: Suggestions,
@@ -65,6 +66,7 @@ impl RuneHost {
             overlay_wanted: AtomicBool::new(false),
             overlay_phase: Mutex::new(OverlayPhase::Hidden),
             tray: Mutex::new(None),
+            tray_updates: Arc::default(),
             ui_ja: Mutex::new(ui_ja),
             suggestions: Suggestions::default(),
         }
@@ -108,15 +110,11 @@ impl RuneHost {
         }
     }
 
-    /// Brings the window forward on the Meetings screen, for the tray's Stop and its Open item.
+    /// Apply the privacy shield before activating the window from the tray.
     pub fn open_meetings(&self) {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
-            main.update(|main: &mut Main, _tx| {
-                main.set_tab(crate::main_window::Tab::Meetings);
-                main.meetings_changed();
-            });
-            main.open();
+            main.update(|main: &mut Main, _tx| main.open_private_meetings());
         }
     }
 
@@ -167,6 +165,33 @@ impl RuneHost {
     /// The tray's model as it is now.
     pub fn tray_model(&self) -> TrayModel {
         tray::model(&self.services, self.ui_ja())
+    }
+
+    /// Only an idle menu needs a database query. A meter tick must not spawn
+    /// a thread or fetch a history; active menu state fits entirely in memory.
+    fn update_tray(&self, force_menu: bool) {
+        let tray = self.tray.lock().ok().and_then(|slot| slot.clone());
+        let Some(tray) = tray else {
+            return;
+        };
+        let Ok(mut updates) = self.tray_updates.lock() else {
+            return;
+        };
+        let Some(revision) = updates.refresh(&tray, &self.services, force_menu) else {
+            return;
+        };
+        drop(updates);
+        let services = Arc::clone(&self.services);
+        let updates = Arc::clone(&self.tray_updates);
+        task::spawn_blocking(move || {
+            let model = tray::model(&services, wants_japanese(services.settings().ui_language));
+            if let Ok(updates) = updates.lock()
+                && updates.can_restore_history(revision)
+                && model.meeting.is_none()
+            {
+                tray.set_menu(tray::menu(&model));
+            }
+        });
     }
 
     fn pill_handle(&self) -> Option<OverlayHandle<Pill>> {
@@ -265,7 +290,7 @@ impl RuntimeHost for RuneHost {
         if let Some(main) = main {
             main.update(|main: &mut Main, _tx| main.meetings_changed());
         }
-        self.refresh_tray();
+        self.update_tray(false);
     }
 
     fn settings_changed(&self, settings: &Settings) {
@@ -324,6 +349,13 @@ impl RuntimeHost for RuneHost {
         }
     }
 
+    fn show_quick_history(&self) {
+        let main = self.main.lock().ok().and_then(|slot| slot.clone());
+        if let Some(main) = main {
+            main.update(|state, _tx| state.open_quick_history());
+        }
+    }
+
     fn create_overlay(&self) -> Result<(), String> {
         self.overlay_wanted.store(true, Ordering::SeqCst);
         self.build_overlay()
@@ -368,18 +400,7 @@ impl RuntimeHost for RuneHost {
 
     /// Replaces the menu. `rune::Tray::set_menu` may be called from any thread.
     fn refresh_tray(&self) {
-        let tray = self.tray.lock().ok().and_then(|slot| slot.clone());
-        let Some(tray) = tray else {
-            return;
-        };
-        let services = Arc::clone(&self.services);
-        let ui_ja = self.ui_ja();
-        // The history read is a database query: it runs on a blocking thread, never on the thread
-        // that asked (G9 keeps the delivery path clear, and a menu rebuild is never urgent).
-        task::spawn_blocking(move || {
-            let model = tray::model(&services, ui_ja);
-            tray::refresh(&tray, &model);
-        });
+        self.update_tray(true);
     }
 
     /// Makes the login item match `enabled` through a LaunchAgent, which is the one mechanism that

@@ -429,6 +429,80 @@ fn a_seal_without_sound_keeps_no_record() {
 }
 
 #[test]
+fn live_status_is_private_and_a_stale_menu_cannot_stop_a_new_recording() {
+    let root = temp_root("tray-clock");
+    let (owner, _) = coordinator(&root, true);
+    assert_eq!(owner.activity(), None);
+    owner.set_enabled(true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let manifest = draft(&owner.scratch, &id, 1_000, 0);
+    let old = owner.lock().machine.generation();
+    owner
+        .lock()
+        .machine
+        .step(
+            old,
+            meetings::Event::Start {
+                id: MeetingId(1),
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    let current = owner.lock().machine.generation();
+    assert_eq!(owner.activity(), Some(Activity::Opening));
+    owner.stop_recording(current);
+    assert_eq!(owner.activity(), Some(Activity::Opening));
+    {
+        let mut inner = owner.lock();
+        for source in Source::ALL {
+            inner
+                .machine
+                .step(current, meetings::Event::SourceReady { source })
+                .unwrap();
+        }
+        inner.session = Some(Session {
+            id,
+            mic: None,
+            mac: None,
+            manifest,
+            lease: None,
+            started_at: Instant::now() - Duration::from_secs(12),
+            ticking: Arc::default(),
+            ticker: None,
+            preview: None,
+        });
+    }
+    owner.stop_recording(old);
+    assert!(matches!(owner.activity(), Some(Activity::Recording {
+        generation, elapsed_secs: 12.., lost: None
+    }) if generation == current));
+    owner
+        .lock()
+        .machine
+        .step(
+            current,
+            meetings::Event::SourceLost {
+                source: Source::MacAudio,
+                at_ms: 12_000,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        owner.activity(),
+        Some(Activity::Recording {
+            lost: Some(Source::MacAudio),
+            ..
+        })
+    ));
+    // Seal inline for a deterministic test: no device, no model and no work left running.
+    owner.stop_if(None, true, Some(current));
+    assert_eq!(owner.activity(), None);
+    owner.set_enabled(false);
+    assert_eq!(owner.activity(), None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn stopping_when_nothing_runs_changes_nothing() {
     let root = temp_root("stop-idle");
     let (meetings, _store) = coordinator(&root, true);
@@ -552,6 +626,7 @@ fn a_synthetic_two_source_meeting_becomes_a_labeled_transcript() {
     // were sealed. The recovered draft, not handcrafted metadata, must reach the engine.
     manifest.tracks[0].first_host_ns = 5_000_001_000;
     manifest.tracks[1].first_host_ns = 1_000;
+    assert!(manifest.mark(11_500_001_000));
     scratch
         .create(&manifest)
         .expect("the draft folder is created");
@@ -563,6 +638,7 @@ fn a_synthetic_two_source_meeting_becomes_a_labeled_transcript() {
         .read(&id)
         .expect("the interrupted draft is recovered");
     assert_eq!(manifest.state, DraftState::Interrupted);
+    assert_eq!(store.meeting_markers(&id).unwrap(), [6_500]);
     assert_eq!(
         manifest.track(Source::MacAudio).trim_frames,
         trim_frames as u64
@@ -637,6 +713,19 @@ fn a_synthetic_two_source_meeting_becomes_a_labeled_transcript() {
         (5 * 16_000..=6 * 16_000).contains(&mac_start),
         "the Mac's turn starts where its speech does ({mac_start})"
     );
+    let at = meetings::frame_at(store.meeting_markers(&id).unwrap()[0]);
+    assert!(
+        rows.iter()
+            .any(|row| row.source == Source::MacAudio
+                && (row.start_frame..row.end_frame).contains(&at)),
+        "the recovered bookmark shares the Mac turn's actual alignment"
+    );
+    let warnings = manifest_warnings(&manifest);
+    let finished = finished_row(&manifest, record_state(&warnings), &warnings, None);
+    store
+        .write_meeting(&finished, &rows, &manifest.marker_offsets_ms(), true)
+        .unwrap();
+    assert_eq!(store.meeting_markers(&id).unwrap(), [6_500]);
     assert!(
         rows.iter().all(|row| row.end_frame > row.start_frame),
         "no turn covers an empty interval"
@@ -904,6 +993,68 @@ fn meetings_export_never_overwrites_or_resurrects_a_deleted_record() {
 }
 
 #[test]
+fn subtitle_exports_reuse_the_private_save_gate_and_order_the_final_turns() {
+    use murmur_core::meetings::SubtitleFormat;
+    let root = temp_root("subtitles");
+    let (meetings, store) = coordinator(&root, true);
+    let record = manifest("ready", wall_now_ms(), 160_000);
+    let turns = [
+        turn(Source::MacAudio, 32_000, 48_000, "相手側"),
+        turn(Source::Microphone, 0, 16_000, "最初"),
+    ];
+    store
+        .insert_meeting(&finished_row_for(&record), &turns)
+        .unwrap();
+    let expired = manifest("expired", library::cutoff(wall_now_ms()) - 1, 160_000);
+    store
+        .insert_meeting(&finished_row_for(&expired), &turns)
+        .unwrap();
+    for kind in [SubtitleFormat::Srt, SubtitleFormat::WebVtt] {
+        let format = ExportFormat::Subtitles(kind);
+        let path = root.join("meeting").with_extension(format.extension());
+        let save =
+            |id: &str, path: &std::path::Path| meetings.export_transcript(id, true, format, path);
+        meetings.set_enabled(false);
+        assert_eq!(save("ready", &path), Err(ExportError::Unavailable));
+        meetings.set_enabled(true);
+        assert_eq!(save("expired", &path), Err(ExportError::Unavailable));
+        assert_eq!(
+            save("ready", &root.join("wrong.md")),
+            Err(ExportError::InvalidName)
+        );
+        assert!(!path.exists());
+        save("ready", &path).unwrap();
+        assert_eq!(save("ready", &path), Err(ExportError::NameTaken));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.find("最初").unwrap() < text.find("相手側").unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+            let link = root.join("link").with_extension(format.extension());
+            symlink(&path, &link).unwrap();
+            assert_eq!(save("ready", &link), Err(ExportError::NameTaken));
+        }
+    }
+    store.delete_meeting("ready").unwrap();
+    let gone = root.join("gone.vtt");
+    assert_eq!(
+        meetings.export_transcript(
+            "ready",
+            false,
+            ExportFormat::Subtitles(SubtitleFormat::WebVtt),
+            &gone
+        ),
+        Err(ExportError::Unavailable)
+    );
+    assert!(!gone.exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn meetings_expired_since_startup_cannot_be_found_read_or_exported() {
     let root = temp_root("expired");
     let (meetings, store) = coordinator(&root, true);
@@ -1008,4 +1159,118 @@ fn meeting_notes_are_explicit_cancellable_and_retryable() {
     job.run();
     assert_eq!(meetings.notes_status(&row.id, &turns), notes::Status::Idle);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn markers_only_accept_the_active_capture_and_never_start_a_device() {
+    let root = temp_root("marker-capture");
+    let (meetings, store) = coordinator(&root, true);
+    assert!(!meetings.mark_moment("here"));
+    meetings.set_enabled(true);
+    assert!(!meetings.mark_moment("here"));
+    {
+        let mut inner = meetings.lock();
+        let generation = inner.machine.generation();
+        inner
+            .machine
+            .step(
+                generation,
+                meetings::Event::Start {
+                    id: MeetingId(1),
+                    now_ms: 1_000,
+                },
+            )
+            .unwrap();
+        let generation = inner.machine.generation();
+        for source in Source::ALL {
+            inner
+                .machine
+                .step(generation, meetings::Event::SourceReady { source })
+                .unwrap();
+        }
+        inner.session = Some(Session {
+            id: "here".to_owned(),
+            mic: None,
+            mac: None,
+            manifest: manifest("here", wall_now_ms(), 0),
+            lease: None,
+            started_at: Instant::now(),
+            ticking: Arc::new(AtomicBool::new(false)),
+            ticker: None,
+            preview: None,
+        });
+    }
+    assert_eq!(meetings.snapshot().capture_id.as_deref(), Some("here"));
+    assert_eq!(meetings.snapshot().marker_count, 0);
+    assert!(!meetings.mark_moment("previous-capture"));
+    assert!(meetings.mark_moment("here"));
+    assert_eq!(meetings.snapshot().marker_count, 1);
+    {
+        let mut inner = meetings.lock();
+        let generation = inner.machine.generation();
+        inner
+            .machine
+            .step(generation, meetings::Event::Stop)
+            .unwrap();
+    }
+    assert!(!meetings.mark_moment("here"));
+    assert_eq!(meetings.snapshot().marker_count, 0);
+    assert!(store.list_meetings(10).unwrap().is_empty());
+    assert!(!root.join("meetings").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn markers_use_shared_audio_clock_survive_retry_and_follow_meeting_retention() {
+    let root = temp_root("marker-retention");
+    let (_, store) = coordinator(&root, true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = wall_now_ms();
+    let scratch = Scratch::new(root.join("meetings"));
+    let mut manifest = manifest(&id, now, 80_000);
+    manifest.tracks[0].first_host_ns = 60_000_000;
+    manifest.tracks[1].first_host_ns = 200_000_000;
+    manifest.align();
+    assert!(manifest.mark(210_000_000));
+    assert!(!manifest.mark(220_000_000));
+    assert!(manifest.mark(1_440_000_000));
+    scratch.create(&manifest).unwrap();
+    let after_restart = scratch.read(&id).unwrap();
+    let markers = after_restart.marker_offsets_ms();
+    assert_eq!(markers, [10, 1240]);
+    let interrupted = draft_row(&manifest, Some(ErrorCode::Shutdown));
+    store
+        .write_meeting(&interrupted, &[], &markers, false)
+        .unwrap();
+    assert_eq!(store.meeting_markers(&id).unwrap(), markers);
+    let final_row = finished_row_for(&manifest);
+    let final_turns = [turn(
+        Source::MacAudio,
+        0,
+        80_000,
+        "Synthetic final utterance",
+    )];
+    store
+        .write_meeting(&final_row, &final_turns, &markers, true)
+        .unwrap();
+    assert_eq!(store.meeting_turns(&id).unwrap(), final_turns);
+    assert_eq!(store.meeting_markers(&id).unwrap(), markers);
+    assert!(store.delete_meeting(&id).unwrap());
+    assert!(store.meeting_markers(&id).unwrap().is_empty());
+    store
+        .write_meeting(&final_row, &final_turns, &markers, false)
+        .unwrap();
+    store.purge_meetings_before(now + 1).unwrap();
+    assert!(store.meeting_markers(&id).unwrap().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn marker_metadata_is_bounded() {
+    let mut manifest = manifest("bounded", wall_now_ms(), 80_000);
+    for n in 1..=MAX_MARKERS {
+        assert!(manifest.mark(n as u64 * 1_100_000_000));
+    }
+    assert!(!manifest.mark((MAX_MARKERS as u64 + 1) * 1_100_000_000));
+    assert_eq!(manifest.marker_count(), MAX_MARKERS);
 }
