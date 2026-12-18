@@ -42,6 +42,20 @@ ask for an enrollment clip and say how to delete its voiceprint before storing i
 Noise robustness is a characteristic of the model, not a toggle; voice focus
 is not diarization and should not be default-on for Meetings.
 
+## Opt-in bundle packaging
+
+After building the normal Murmur app and sidecar, stage the reviewed helper and
+its upstream license together, then opt in to embedding it:
+
+```sh
+bash tools/haas-coreml/build.sh target/sidecar/murmur-haas-coreml
+bash scripts/bundle-macos.sh --skip-build --with-haas-coreml
+```
+
+Packaging signs the helper without the main app's entitlements and seals the
+outer bundle afterwards. Normal bundles still omit the helper. Embedding
+the helper alone does not enable the model or install any weights.
+
 ## Remaining app integration
 
 This branch does not make v1.5 selectable in the application. Wire a verified
@@ -70,9 +84,8 @@ an encoder weight, and install atomically into a dedicated app-owned directory.
 
 ### Production handoff
 
-1. **Bundle and install:** extend `scripts/bundle-macos.sh` to embed and sign an
-   optional helper beside the existing sidecars. Never search `PATH` in a
-   release; accept only the expected bundled location. Extend
+1. **Discover and install:** optional signed helper packaging is in place.
+   Never search `PATH` in a release; accept only the expected bundled location. Extend
    `murmur-runtime::adapters::models` for this directory-shaped artifact: check
    space for source + compile + first-use storage, verify every manifest file by
    size and SHA-256, write into mode-0700 staging, then atomically publish
