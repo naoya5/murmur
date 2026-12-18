@@ -24,6 +24,7 @@ pub(crate) struct Reply {
     pub streaming: Option<bool>,
     pub vocabulary: Option<bool>,
     pub enrollment: Option<bool>,
+    pub voiceprint: Option<Vec<f32>>,
 }
 
 pub(crate) struct Bridge {
@@ -187,6 +188,24 @@ impl Bridge {
             return Err(unavailable());
         }
         reply.text.ok_or_else(unavailable)
+    }
+
+    pub fn enroll(&mut self, pcm: &[f32], cancel: &CancelToken) -> Result<Vec<f32>, EngineError> {
+        if !(32_000..=320_000).contains(&pcm.len())
+            || pcm.iter().any(|x| !x.is_finite() || x.abs() > 1.0)
+        {
+            return Err(EngineError::Unsupported(
+                "invalid Haas enrollment clip".into(),
+            ));
+        }
+        self.request(
+            json!({"op":"enroll", "pcm":encode_pcm(pcm)}),
+            cancel,
+            Duration::from_secs(60),
+        )
+        .and_then(valid_reply)?
+        .voiceprint
+        .ok_or_else(unavailable)
     }
 
     pub fn live_start(&mut self, body: Value, cancel: &CancelToken) -> Result<(), EngineError> {

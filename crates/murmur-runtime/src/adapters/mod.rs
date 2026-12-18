@@ -11,6 +11,8 @@ pub mod frontmost;
 pub mod haas_engine;
 #[cfg(target_os = "macos")]
 pub mod haas_model;
+#[cfg(target_os = "macos")]
+pub mod haas_profile;
 pub mod hotkeys;
 pub mod image;
 pub mod models;

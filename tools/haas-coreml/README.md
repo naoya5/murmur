@@ -156,6 +156,16 @@ comparative speed claims. Disk free remained above 3.98 GiB; all scratch
 weights and generated audio were cleaned. No microphone or live Rune window
 was used for this acceptance.
 
+### Speaker-focus privacy groundwork
+
+The runtime can validate a local, user-picked enrollment WAV (2–20 seconds,
+16 kHz mono PCM16) without copying it, and the IPC bridge has an explicit
+`enroll` operation that validates a 192-value finite normalized result.
+The app-private profile store uses a 0700 folder, a 0600 file, and atomic
+no-replace publication. Forget removes that file and private crash-staging
+residue, not the source clip. The profile type is intentionally not logged.
+No clip chooser, focus activation or profile application is enabled yet.
+
 ### Production handoff
 
 1. **Discover and install:** optional signed helper packaging is in place.

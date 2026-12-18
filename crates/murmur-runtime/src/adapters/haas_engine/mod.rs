@@ -98,6 +98,32 @@ impl HaasCoreMlEngine {
         self
     }
 
+    /// Explicit clip enrollment only. No microphone capture or persistence here.
+    pub fn enroll(
+        &mut self,
+        pcm: &[f32],
+        cancel: &CancelToken,
+    ) -> Result<crate::adapters::haas_profile::Voiceprint, EngineError> {
+        if !self.enrollment || self.live_active {
+            return Err(EngineError::Unsupported(
+                "Haas enrollment unavailable".into(),
+            ));
+        }
+        let values = self
+            .child
+            .as_mut()
+            .ok_or(EngineError::NotLoaded)?
+            .enroll(pcm, cancel);
+        let result = values.and_then(|values| {
+            crate::adapters::haas_profile::Voiceprint::from_values(values)
+                .map_err(|_| EngineError::Other("invalid Haas enrollment result".into()))
+        });
+        if result.is_err() {
+            self.unload();
+        }
+        result
+    }
+
     /// Opens the actual upstream stateful recognizer. No VAD or offline chunking.
     pub fn begin_live(
         &mut self,
@@ -355,6 +381,9 @@ while IFS= read -r line; do
     *'"op":"push"'*) printf '%s\n' '{"ok":true,"text":"確定途中","preview":"暫定"}' ;;
     *'"op":"finish"'*) printf '%s\n' '{"ok":true,"text":"最終"}' ;;
     *'"op":"cancel"'*) printf '%s\n' '{"ok":true}' ;;
+    *'"op":"enroll"'*) printf '%s' '{"ok":true,"voiceprint":[1'
+      i=1; while [ "$i" -lt 192 ]; do printf ',0'; i=$((i+1)); done
+      printf '%s\n' ']}' ;;
     *) printf '%s\n' '{"ok":false,"error":"invalid"}' ;;
   esac
 done
@@ -518,5 +547,21 @@ done
             Err(EngineError::Cancelled)
         ));
         assert_eq!(engine.loaded(), None);
+    }
+    #[test]
+    fn enrollment_uses_explicit_bounded_pcm_and_validates_the_result() {
+        let fixture = Fixture::new();
+        let mut engine = HaasCoreMlEngine::new(fixture.0.join("helper"), "intended");
+        let cancel = CancelToken::new();
+        assert!(engine.enroll(&[0.5; 32_000], &cancel).is_err());
+        engine
+            .load(&ModelSpec {
+                entry: &EXPERIMENTAL_MODEL,
+                path: fixture.0.clone(),
+            })
+            .unwrap();
+        let embedding = engine.enroll(&[0.5; 32_000], &cancel).unwrap();
+        assert_eq!(embedding.values().len(), 192);
+        assert!(engine.enroll(&[0.5; 1599], &cancel).is_err());
     }
 }
