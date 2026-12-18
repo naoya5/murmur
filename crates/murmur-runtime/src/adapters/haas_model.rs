@@ -1,0 +1,278 @@
+//! Verify and atomically publish a local Core ML artifact. No network or app startup effects.
+use std::ffi::{CStr, CString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+#[derive(Deserialize)]
+struct Manifest {
+    folder: String,
+    files: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    path: String,
+    bytes: u64,
+    sha256: String,
+}
+
+fn rejected() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid pinned Core ML model")
+}
+
+fn verify_one(root: &Path, asset: &Asset) -> io::Result<()> {
+    let mut path = root.to_path_buf();
+    let mut components = Path::new(&asset.path).components().peekable();
+    while let Some(Component::Normal(part)) = components.next() {
+        path.push(part);
+        let metadata = fs::symlink_metadata(&path)?;
+        if components.peek().is_some() {
+            if !metadata.is_dir() {
+                return Err(rejected());
+            }
+            continue;
+        }
+        if !metadata.is_file() || metadata.len() != asset.bytes {
+            return Err(rejected());
+        }
+        let mut hash = Sha256::new();
+        let read = io::copy(&mut File::open(&path)?.take(asset.bytes + 1), &mut hash)?;
+        if read == asset.bytes && format!("{:x}", hash.finalize()) == asset.sha256 {
+            return Ok(());
+        }
+        return Err(rejected());
+    }
+    Err(rejected())
+}
+
+pub fn verify(root: &Path) -> io::Result<()> {
+    if !root.is_absolute() || !fs::symlink_metadata(root)?.is_dir() {
+        return Err(rejected());
+    }
+    let manifest = pinned()?;
+    for asset in &manifest.files {
+        verify_one(root, asset)?;
+    }
+    Ok(())
+}
+
+fn pinned() -> io::Result<Manifest> {
+    serde_json::from_str(include_str!("../../../../tools/haas-coreml/manifest.json"))
+        .map_err(io::Error::other)
+}
+
+fn c_path(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)
+}
+
+const MIN_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+fn require_space(root: &File) -> io::Result<()> {
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: stat points to writable storage; successful fstatvfs initializes it.
+    if unsafe { libc::fstatvfs(root.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: success was checked above.
+    let stat = unsafe { stat.assume_init() };
+    if u64::from(stat.f_bavail).saturating_mul(stat.f_frsize) < MIN_FREE_BYTES {
+        return Err(io::Error::other("Haas Core ML needs at least 5 GiB free"));
+    }
+    Ok(())
+}
+
+struct Stage(PathBuf);
+
+impl Stage {
+    fn new(root: &Path) -> io::Result<Self> {
+        let template = c_path(&root.join(".haas-stage.XXXXXX"))?;
+        let mut bytes = template.into_bytes_with_nul();
+        // SAFETY: bytes is a mutable NUL-terminated name ending in six Xs.
+        let path = unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) };
+        if path.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: mkdtemp returned the same live buffer containing the resolved name.
+        let name = unsafe { CStr::from_ptr(path) }.to_bytes();
+        Ok(Self(
+            Path::new(std::ffi::OsStr::from_bytes(name)).to_path_buf(),
+        ))
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn publish(
+    source: &Path,
+    root: &Path,
+    manifest: &Manifest,
+    check_space: bool,
+) -> io::Result<PathBuf> {
+    if !source.is_absolute() || !fs::symlink_metadata(source)?.is_dir() || !root.is_absolute() {
+        return Err(rejected());
+    }
+    if !matches!(
+        Path::new(&manifest.folder)
+            .components()
+            .collect::<Vec<_>>()
+            .as_slice(),
+        [Component::Normal(_)]
+    ) {
+        return Err(rejected());
+    }
+    let root_handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(root)?;
+    let meta = root_handle.metadata()?;
+    // SAFETY: geteuid is a pure process identity query.
+    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Haas model root must be private",
+        ));
+    }
+    if check_space {
+        require_space(&root_handle)?;
+    }
+    let destination = root.join(&manifest.folder);
+    match fs::symlink_metadata(&destination) {
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut stage = Stage::new(root)?;
+    for asset in &manifest.files {
+        let relative = Path::new(&asset.path);
+        if !relative
+            .components()
+            .all(|p| matches!(p, Component::Normal(_)))
+        {
+            return Err(rejected());
+        }
+        let original = source.join(relative);
+        let input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(original)?;
+        let meta = input.metadata()?;
+        if !meta.is_file() || meta.len() != asset.bytes {
+            return Err(rejected());
+        }
+        let output_path = stage.0.join(relative);
+        fs::create_dir_all(output_path.parent().ok_or_else(rejected)?)?;
+        let mut output = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(output_path)?;
+        if io::copy(&mut input.take(asset.bytes + 1), &mut output)? != asset.bytes {
+            return Err(rejected());
+        }
+        output.sync_all()?;
+        verify_one(&stage.0, asset)?;
+    }
+    let from = c_path(&stage.0)?;
+    let to = c_path(&destination)?;
+    // SAFETY: valid live C strings on the same volume. RENAME_EXCL never overwrites.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    stage.0.clear();
+    Ok(destination)
+}
+
+/// Atomically publish the exact pinned bundle into an existing app-owned 0700
+/// directory. Both paths must have stable, app-controlled ancestors. Downloads
+/// and Core ML compilation are deliberately outside this operation.
+pub fn install_verified(source: &Path, root: &Path) -> io::Result<PathBuf> {
+    publish(source, root, &pinned()?, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_manifest_is_nonempty_and_rejects_missing_files() {
+        let manifest: Manifest =
+            serde_json::from_str(include_str!("../../../../tools/haas-coreml/manifest.json"))
+                .unwrap();
+        assert_eq!(manifest.files.len(), 12);
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0.join("test.bin"));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let path =
+            std::env::temp_dir().join(format!("murmur-haas-manifest-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let temp = Temp(path);
+        assert!(verify(&temp.0).is_err());
+        let payload = b"test";
+        let asset = Asset {
+            path: "test.bin".into(),
+            bytes: payload.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(payload)),
+        };
+        let file = temp.0.join(&asset.path);
+        fs::write(&file, payload).unwrap();
+        assert!(verify_one(&temp.0, &asset).is_ok());
+        fs::write(&file, b"abcd").unwrap();
+        assert!(verify_one(&temp.0, &asset).is_err());
+    }
+    #[test]
+    fn publishes_only_verified_bytes_without_replacing_existing_model() {
+        let temp = Stage::new(&std::env::temp_dir()).unwrap();
+        let source = Stage::new(&temp.0).unwrap();
+        let installed = Stage::new(&temp.0).unwrap();
+        let asset = Asset {
+            path: "config.json".into(),
+            bytes: 4,
+            sha256: format!("{:x}", Sha256::digest(b"good")),
+        };
+        let manifest = Manifest {
+            folder: "only-version".into(),
+            files: vec![asset],
+        };
+        let original = source.0.join("config.json");
+        fs::write(&original, b"bad!").unwrap();
+        assert!(publish(&source.0, &installed.0, &manifest, false).is_err());
+        assert_eq!(fs::read_dir(&installed.0).unwrap().count(), 0);
+        fs::remove_file(&original).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &original).unwrap();
+        assert!(publish(&source.0, &installed.0, &manifest, false).is_err());
+        assert_eq!(fs::read_dir(&installed.0).unwrap().count(), 0);
+        fs::remove_file(&original).unwrap();
+        fs::write(&original, b"good").unwrap();
+        let path = publish(&source.0, &installed.0, &manifest, false).unwrap();
+        assert_eq!(fs::read(path.join("config.json")).unwrap(), b"good");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(path.join("config.json")).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            publish(&source.0, &installed.0, &manifest, false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_dir(&installed.0).unwrap().count(), 1);
+    }
+}

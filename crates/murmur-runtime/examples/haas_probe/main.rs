@@ -1,7 +1,6 @@
 //! Explicit developer probe of the real Core ML adapter; not available in the normal app.
 mod bridge;
 mod engine;
-mod manifest;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -15,7 +14,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let [helper, model, fixture] = args.as_slice() else {
         return Err("Usage: haas_probe /absolute/helper /absolute/model synthetic.f32le".into());
     };
-    manifest::verify(Path::new(model))?;
+    murmur_runtime::adapters::haas_model::verify(Path::new(model))?;
     let file = std::fs::File::open(fixture)?;
     let mut bytes = Vec::new();
     use std::io::Read;

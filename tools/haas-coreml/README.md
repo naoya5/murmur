@@ -85,12 +85,12 @@ an encoder weight, and install atomically into a dedicated app-owned directory.
 ### Production handoff
 
 1. **Discover and install:** optional signed helper packaging is in place.
-   Never search `PATH` in a release; accept only the expected bundled location. Extend
-   `murmur-runtime::adapters::models` for this directory-shaped artifact: check
-   space for source + compile + first-use storage, verify every manifest file by
-   size and SHA-256, write into mode-0700 staging, then atomically publish
-   without replacing an in-use directory. A staging failure must not affect the
-   installed v1.0 files. Keep only app-owned compiled Core ML caches; the
+   Never search `PATH` in a release; accept only the expected bundled location.
+   `murmur-runtime::adapters::haas_model::install_verified` can now publish a
+   local source into an existing app-owned 0700 directory. It checks free
+   space, verifies all staged sizes and SHA-256 hashes, and atomically
+   publishes without replacing an in-use directory. It is not hooked up to
+   the model picker or download flow. Keep only app-owned compiled Core ML caches; the
    upstream shared cache scavenger is not appropriate inside a production
    Murmur helper.
 2. **Select and route:** define a separate Japanese-only
