@@ -111,6 +111,27 @@ Face and is verified with SHA-256 before use.
 
 ## Experimental features
 
+### App dictation profiles
+
+In **Settings → Output → App dictation profiles**, enable profiles and enter an app's exact
+macOS bundle ID (for example, `com.apple.TextEdit`). For other apps, replace the path in
+`mdls -raw -name kMDItemCFBundleIdentifier "/Applications/YourApp.app"` with the installed app's
+path. Add a profile and select a style:
+
+- **Plain:** keeps fillers and does not add final punctuation.
+- **Casual:** removes fillers without adding final punctuation.
+- **Polished:** removes fillers, adds final punctuation and honors the global Japanese cleanup
+  switch. Plain and Casual do not use that cleanup model.
+
+The dictionary and base formatting rules still apply. Unmatched apps use global settings.
+Profiles apply to regular and alternate-language dictation, not translation, annotations or
+Meetings. The profile is selected at the start, not when you stop. If the matched process is not
+in front at delivery, Murmur copies the result without refocusing that app or pasting. This is
+off by default, and Murmur only checks a foreground bundle ID when enabled and configured. It
+does not read the screen, window title, website, or focused field for matching. Turning off
+profiles keeps your saved choices but stops looking up matches.
+
+
 These features are off by default. While a feature is off, nothing of it runs: no hotkey, no
 process, no model. Turn them on in **Settings > Recording > Experimental**.
 

@@ -557,6 +557,65 @@ fn settings_renders_in_both_languages_and_a_toggle_saves() {
 }
 
 #[test]
+fn app_profile_settings_add_validate_toggle_and_remove_through_rune() {
+    use murmur_core::settings::DictationStyle;
+    for language in [UiLanguage::En, UiLanguage::Ja] {
+        let settings = Settings {
+            onboarding_completed: true,
+            ui_language: language,
+            ..Settings::default()
+        };
+        let mut screen = Screen::sized("app-profile", settings, &[], (980.0, 1200.0));
+        screen.press("nav-settings");
+        screen.press(&format!("tab-{}", screen.rt.state.t().settings.output));
+        assert!(!screen.has("settings-profile-bundle"));
+        screen.press("settings-profiles");
+        assert!(screen.has("settings-profile-bundle"));
+        screen.press("settings-profile-bundle");
+        screen.rt.ime(Ime::Commit("https://example.com".to_owned()));
+        screen.press("settings-profile-add");
+        assert!(screen.rt.state.settings().dictation_profiles.is_empty());
+        screen.press("settings-profile-bundle");
+        // The incorrect ID remains editable. Replace it with a valid exact ID.
+        screen.key(Key::End);
+        for _ in 0.."https://example.com".len() {
+            screen.key(Key::Backspace);
+        }
+        screen.rt.ime(Ime::Commit("com.apple.TextEdit".to_owned()));
+        screen.press("settings-profile-add");
+        let live = screen.services.settings();
+        assert_eq!(
+            live.dictation_style("com.apple.TextEdit"),
+            Some(DictationStyle::Casual)
+        );
+        assert!(screen.has("settings-profile-row-0"));
+        screen.press(&format!(
+            "settings-profile-style-0/segments/segment-{}",
+            screen.rt.state.t().profiles().styles[2]
+        ));
+        let saved =
+            murmur_runtime::adapters::settings_file::load(&screen.services.paths().settings);
+        assert_eq!(
+            saved.settings.dictation_style("com.apple.TextEdit"),
+            Some(DictationStyle::Polished)
+        );
+        screen.press("settings-profiles");
+        assert!(!screen.has("settings-profile-row-0"));
+        assert_eq!(
+            screen
+                .services
+                .settings()
+                .dictation_style("com.apple.TextEdit"),
+            None
+        );
+        screen.press("settings-profiles");
+        assert!(screen.has("settings-profile-row-0"));
+        screen.press("settings-profile-remove-0");
+        assert!(screen.services.settings().dictation_profiles.is_empty());
+    }
+}
+
+#[test]
 fn the_privacy_tab_shows_the_retention_and_the_permissions() {
     let settings = Settings {
         onboarding_completed: true,

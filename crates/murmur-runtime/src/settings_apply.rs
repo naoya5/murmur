@@ -416,6 +416,7 @@ fn apply(
         SettingKey::RefineEnabled => Ok(()),
         // Carried by the core RefinePlan from the next hotkey press, including warm-up.
         SettingKey::RefineLists => Ok(()),
+        SettingKey::DictationProfilesEnabled | SettingKey::DictationProfiles => Ok(()),
         // The shell starts or drops its focus sampler after the settings are durable.
         SettingKey::MeetingAppSuggestions => Ok(()),
         // Only the next manually opened Save panel uses this preference.

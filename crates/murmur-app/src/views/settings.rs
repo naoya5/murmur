@@ -31,6 +31,8 @@ use crate::theme::{Tokens, space, text as type_};
 use crate::ui::{self, Confirm, Recorded};
 use crate::updater;
 
+mod profiles;
+
 /// The value the microphone dropdown uses for "follow the system".
 const SYSTEM_DEFAULT: &str = "__system_default__";
 
@@ -98,6 +100,8 @@ pub struct State {
     pub listening: Option<Recorder>,
     /// The days the retention field shows before the setting is switched to "days".
     pub retention_days: u32,
+    profile_bundle: rune::TextEdit,
+    profile_style: murmur_core::settings::DictationStyle,
     /// The input devices, read on the first look at the Recording tab.
     devices: OnceLock<Vec<InputDevice>>,
 }
@@ -109,6 +113,8 @@ impl Default for State {
             open: None,
             listening: None,
             retention_days: 30,
+            profile_bundle: rune::TextEdit::default(),
+            profile_style: Default::default(),
             devices: OnceLock::new(),
         }
     }
@@ -1075,6 +1081,7 @@ fn output(main: &Main, t: Tokens) -> El {
         .gap(space::S4)
         .scroll(rune::ScrollSpec::default())
         .child(ui::group(t, Some(s.settings.text), rows))
+        .child(profiles::panel(main, t))
 }
 
 /// The Privacy tab: how long the history is kept, the permissions, the data folder.
