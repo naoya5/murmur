@@ -15,6 +15,8 @@ pub mod app;
 pub mod bundles;
 pub mod controller;
 pub mod debug;
+#[cfg(target_os = "macos")]
+mod haas_focus;
 pub mod history;
 pub mod host;
 pub mod inference;

@@ -149,6 +149,7 @@ pub enum HaasCompute {
 pub struct HaasV15Settings {
     /// Uses the private local Core ML bundle only for Japanese dictation.
     pub dictation_enabled: bool,
+    pub focus_enabled: bool,
     pub output: HaasOutput,
     pub live: HaasLive,
     pub latency: HaasLatency,

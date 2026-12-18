@@ -113,6 +113,9 @@ pub enum EngineError {
 /// A speech recognition engine. One instance lives on the inference thread.
 pub trait SpeechEngine: Send {
     fn capabilities(&self) -> EngineCapabilities;
+    fn supports_speaker_focus(&self) -> bool {
+        false
+    }
     /// The catalog id of the loaded model, if any.
     fn loaded(&self) -> Option<&'static str>;
     fn load(&mut self, model: &ModelSpec) -> Result<(), EngineError>;

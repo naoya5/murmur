@@ -108,6 +108,9 @@ pub struct Snapshot {
     pub models: Vec<ModelInfo>,
     pub haas_v15: Option<models::HaasCapabilities>,
     pub haas_ready: bool,
+    pub haas_voice_ready: bool,
+    pub haas_profile_exists: bool,
+    pub haas_profile_usable: bool,
     pub haas_helper: bool,
     pub haas_installed: bool,
     pub haas_progress: Option<murmur_runtime::adapters::models::DownloadProgress>,
@@ -206,6 +209,9 @@ pub fn load(services: &Arc<App>, page: &PageRequest) -> Snapshot {
         services.inference().loaded_model() == Some(murmur_core::settings::HAAS_V15_COREML_ID);
     Snapshot {
         haas_ready,
+        haas_voice_ready: haas_ready && services.inference().loaded_haas_speaker_focus(),
+        haas_profile_exists: services.has_haas_focus_profile(),
+        haas_profile_usable: services.has_usable_haas_focus_profile(),
         haas_helper: services.haas_helper_available(),
         haas_installed: services.check_haas_bundle(),
         haas_progress: services.models().haas_progress(),

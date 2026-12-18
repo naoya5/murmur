@@ -23,6 +23,8 @@ pub enum Holder {
     Translation,
     Annotation,
     Meeting,
+    /// Excludes capture during explicit offline clip enrollment; never opens the device.
+    HaasEnrollment,
 }
 
 /// The shared microphone. One holder at a time.

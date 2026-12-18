@@ -204,6 +204,19 @@ enum Job {
         req: RangesRequest,
         reply: RangesReply,
     },
+    #[cfg(target_os = "macos")]
+    EnrollHaas {
+        model: ModelSpec,
+        pcm: Vec<f32>,
+        cancel: CancelToken,
+        reply: oneshot::Sender<Result<crate::adapters::haas_profile::Voiceprint, EngineError>>,
+    },
+    #[cfg(target_os = "macos")]
+    TranscribeHaasFocused {
+        req: TranscribeRequest,
+        voice: Arc<crate::adapters::haas_profile::Voiceprint>,
+        reply: Reply,
+    },
     StreamStart {
         id: StreamId,
         req: StreamRequest,
@@ -238,6 +251,7 @@ enum Job {
 
 #[derive(Clone, Copy)]
 struct LoadedStatus {
+    speaker_focus: bool,
     streaming: bool,
     id: &'static str,
     custom_vocabulary: bool,
@@ -404,6 +418,40 @@ impl Inference {
         rx.await.map_err(|_| InferenceError::Shutdown)?
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn enroll_haas(
+        &self,
+        model: ModelSpec,
+        pcm: Vec<f32>,
+        cancel: CancelToken,
+    ) -> Result<crate::adapters::haas_profile::Voiceprint, EngineError> {
+        let (reply, result) = oneshot::channel();
+        self.tx
+            .send(Job::EnrollHaas {
+                model,
+                pcm,
+                cancel,
+                reply,
+            })
+            .map_err(|_| EngineError::Other("enrollment worker stopped".into()))?;
+        result
+            .await
+            .map_err(|_| EngineError::Other("enrollment worker stopped".into()))?
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn transcribe_haas_focused(
+        &self,
+        req: TranscribeRequest,
+        voice: Arc<crate::adapters::haas_profile::Voiceprint>,
+    ) -> Result<InferenceOutput, InferenceError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Job::TranscribeHaasFocused { req, voice, reply })
+            .map_err(|_| InferenceError::Shutdown)?;
+        rx.await.map_err(|_| InferenceError::Shutdown)?
+    }
+
     /// Starts a stream for a recording that is about to begin. Replaces an active stream.
     pub fn stream_start(&self, id: StreamId, req: StreamRequest) {
         let buffer = Arc::new(Mutex::new(StreamBuffer::default()));
@@ -543,6 +591,15 @@ impl Inference {
             .unwrap_or_default()
     }
 
+    /// True only when the exact loaded v1.5 helper has a speaker network.
+    pub fn loaded_haas_speaker_focus(&self) -> bool {
+        self.loaded.lock().ok().is_some_and(|guard| {
+            guard.is_some_and(|status| {
+                status.id == murmur_core::settings::HAAS_V15_COREML_ID && status.speaker_focus
+            })
+        })
+    }
+
     /// True only for the exact loaded native v1.5 bridge.
     pub fn loaded_haas_live(&self) -> bool {
         self.loaded.lock().ok().is_some_and(|guard| {
@@ -664,6 +721,36 @@ impl Worker {
             Job::TranscribeRanges { req, reply } => {
                 let result = self.transcribe_ranges(req);
                 let _ = reply.send(result);
+            }
+            #[cfg(target_os = "macos")]
+            Job::EnrollHaas {
+                model,
+                pcm,
+                cancel,
+                reply,
+            } => {
+                let operation = (|| {
+                    if cancel.is_cancelled()
+                        || self.has_live_haas()
+                        || model.entry.id != murmur_core::settings::HAAS_V15_COREML_ID
+                    {
+                        return Err(EngineError::Cancelled);
+                    }
+                    self.unload_all();
+                    let mut engine = crate::adapters::haas_engine::HaasCoreMlEngine::bundled(
+                        Default::default(),
+                        cancel.clone(),
+                    )?;
+                    engine.load(&model)?;
+                    engine.enroll(&pcm, &cancel)
+                })();
+                // No clip, file path, or embedding gets logged.
+                let _ = reply.send(operation);
+            }
+            #[cfg(target_os = "macos")]
+            Job::TranscribeHaasFocused { req, voice, reply } => {
+                let operation = self.transcribe_haas_focused(req, voice);
+                let _ = reply.send(operation);
             }
             Job::StreamStart { id, req, buffer } => self.stream_start(id, req, buffer),
             Job::StreamFinish { id, req, reply } => {
@@ -877,6 +964,7 @@ impl Worker {
         let mut engine = (self.engines)(spec.entry.family);
         engine.load(spec)?;
         let capabilities = engine.capabilities();
+        let speaker_focus = engine.supports_speaker_focus();
         let custom_vocabulary = capabilities.custom_vocabulary;
         tracing::info!(
             model = spec.entry.id,
@@ -891,6 +979,7 @@ impl Worker {
             warmed: false,
         });
         self.set_loaded(Some(LoadedStatus {
+            speaker_focus,
             streaming: capabilities.streaming,
             id: spec.entry.id,
             custom_vocabulary,
@@ -1052,6 +1141,51 @@ impl Worker {
         ))
     }
 
+    #[cfg(target_os = "macos")]
+    fn transcribe_haas_focused(
+        &mut self,
+        req: TranscribeRequest,
+        voice: Arc<crate::adapters::haas_profile::Voiceprint>,
+    ) -> Result<InferenceOutput, InferenceError> {
+        if req.cancel.is_cancelled() {
+            return Err(InferenceError::Cancelled);
+        }
+        if req.model.entry.id != murmur_core::settings::HAAS_V15_COREML_ID
+            || req.language != Language::Ja
+            || self.has_live_haas()
+        {
+            return Err(InferenceError::ModelLoad(EngineError::Unsupported(
+                "Haas speaker focus is only for Japanese v1.5 offline dictation".into(),
+            )));
+        }
+        self.unload_all();
+        let mut engine = crate::adapters::haas_engine::HaasCoreMlEngine::bundled(
+            req.haas_offline,
+            req.cancel.clone(),
+        )
+        .map_err(InferenceError::ModelLoad)?;
+        engine.load(&req.model).map_err(InferenceError::ModelLoad)?;
+        engine
+            .use_voice_focus(voice)
+            .map_err(InferenceError::ModelLoad)?;
+        self.engine = Some(LoadedEngine {
+            haas_offline: req.haas_offline,
+            id: req.model.entry.id,
+            custom_vocabulary: engine.capabilities().custom_vocabulary,
+            engine: Box::new(engine),
+            warmed: false,
+        });
+        let cancel = req.cancel.clone();
+        let result = self.transcribe(req);
+        // Never retain or reuse a focused helper for another request or Meetings.
+        self.unload_all();
+        if cancel.is_cancelled() {
+            Err(InferenceError::Cancelled)
+        } else {
+            result
+        }
+    }
+
     // --- annotations ---
 
     fn detect_regions(&mut self, req: RegionsRequest) -> Result<Vec<SpeechRegion>, InferenceError> {
@@ -1174,6 +1308,7 @@ impl Worker {
             },
         )?;
         self.set_loaded(Some(LoadedStatus {
+            speaker_focus: engine.supports_speaker_focus(),
             streaming: engine.capabilities().streaming,
             id: req.model.entry.id,
             custom_vocabulary: engine.capabilities().custom_vocabulary,
@@ -1275,12 +1410,14 @@ impl Worker {
             (!raw.text.trim().is_empty() && !text::is_hallucination(&raw.text)).then_some(raw);
         let model_id = stream.model.entry.id;
         let streaming = stream.engine.capabilities().streaming;
+        let speaker_focus = stream.engine.supports_speaker_focus();
         self.haas_idle = Some(HaasIdle {
             offline: stream.offline,
             model: stream.model,
             engine: stream.engine,
         });
         self.set_loaded(Some(LoadedStatus {
+            speaker_focus,
             streaming,
             id: model_id,
             custom_vocabulary,

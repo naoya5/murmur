@@ -170,6 +170,7 @@ impl Bridge {
         mode: &str,
         words: Option<Value>,
         alpha: Option<f32>,
+        voiceprint: Option<&[f32]>,
         cancel: &CancelToken,
     ) -> Result<String, EngineError> {
         if pcm.is_empty() {
@@ -180,7 +181,7 @@ impl Bridge {
         }
         let pcm = encode_pcm(pcm);
         let reply = self.request(
-            json!({"op":"transcribe","mode":mode,"words":words,"alpha":alpha,"pcm":pcm}),
+            json!({"op":"transcribe","mode":mode,"words":words,"alpha":alpha,"voiceprint":voiceprint,"pcm":pcm}),
             cancel,
             Duration::from_secs(60),
         )?;

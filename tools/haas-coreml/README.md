@@ -75,7 +75,7 @@ Japanese-dictionary strength (automatic or 0.25–5.00) appears when the loaded
 helper reports vocabulary capability and the app has Japanese dictionary
 entries. It changes bias, not a forced substitution. Native Stream and Draft are also exposed only after the loaded helper reports
 support. They process during recording but deliver text only on Stop; they do
-not show a preview. Compute-device and enrollment controls remain hidden. Test official weights, both output modes on the
+not show a preview. Compute-device controls remain hidden. Test official weights, both output modes on the
 same fixture, exact mode/latency propagation, stream cancellation, voiceprint
 deletion, dictionary boost, and regression coverage for the legacy model.
 
@@ -156,15 +156,32 @@ comparative speed claims. Disk free remained above 3.98 GiB; all scratch
 weights and generated audio were cleaned. No microphone or live Rune window
 was used for this acceptance.
 
-### Speaker-focus privacy groundwork
+### Local speaker focus
 
-The runtime can validate a local, user-picked enrollment WAV (2–20 seconds,
-16 kHz mono PCM16) without copying it, and the IPC bridge has an explicit
-`enroll` operation that validates a 192-value finite normalized result.
-The app-private profile store uses a 0700 folder, a 0600 file, and atomic
-no-replace publication. Forget removes that file and private crash-staging
-residue, not the source clip. The profile type is intentionally not logged.
-No clip chooser, focus activation or profile application is enabled yet.
+When the exact loaded helper reports a speaker network, the Models screen
+can choose an existing WAV for enrollment. The chooser does not read the
+clip. A separate confirmation asks for one consenting speaker before the
+user-approved file is read: 2–20 seconds, 16 kHz mono PCM16 WAV. Enrollment
+does not open the microphone or copy the source audio. The only saved
+enrollment data is a validated 192-value voiceprint (0700 directory, 0600
+file, atomic no-replace publication). Creation never enables focus. Cancel
+or deletion invalidates an in-flight enrollment generation; deletion
+also revokes active use and removes the profile plus private staging
+residue, not the source. Copies made by an external backup are not erased.
+
+The opt-in profile conditions offline processing after Stop for normal
+Japanese v1.5 dictation only, never Meetings, translation, annotation, or
+legacy recognition. Focused helpers are not reused after the request.
+This is one-person bias, not speaker separation. No enrollment audio,
+profile values or source path are logged or exported.
+
+In an official model smoke on Apple Silicon with two overlapping synthetic
+Japanese voices, unconditioned recognition returned the dinner sentence
+from one voice; conditioning on the other voice returned that speaker's
+meeting-time sentence on the identical mixed PCM. This is a one-fixture
+demonstration, not a general source-separation or accuracy benchmark. The
+real-model smoke kept the enrollment vector in memory only and used no
+microphone or personal voice.
 
 ### Production handoff
 

@@ -340,6 +340,18 @@ fn apply(
                     "Haas Core ML is not ready for Japanese dictation".into(),
                 ));
             }
+            if next.haas_v15.focus_enabled
+                && (!next.haas_v15.dictation_enabled
+                    || (!old.haas_v15.focus_enabled && !services.has_usable_haas_focus_profile()))
+            {
+                next.haas_v15.focus_enabled = false;
+            }
+            if old.haas_v15.dictation_enabled && !next.haas_v15.dictation_enabled {
+                services.interrupt_haas_enrollment();
+            }
+            if old.haas_v15.focus_enabled && !next.haas_v15.focus_enabled {
+                services.revoke_haas_focus_use();
+            }
             Ok(())
         }
         SettingKey::Language | SettingKey::Models => {

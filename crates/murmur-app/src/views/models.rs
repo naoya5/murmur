@@ -217,6 +217,87 @@ pub fn view(main: &Main, t: Tokens) -> El {
     if let Some(capabilities) = selected_haas(selected, snapshot.haas_v15) {
         sections = sections.child(haas_settings(main, t, capabilities));
     }
+    if (enabled && snapshot.haas_voice_ready) || snapshot.haas_profile_exists {
+        let ja = main.t().locale.tight();
+        let label = |en, jp| if ja { jp } else { en };
+        let focus = main.settings().haas_v15.focus_enabled;
+        let mut rows = vec![ui::note_row(
+            t, "haas-voice-scope",
+            label(
+                "Speaker focus uses offline processing after Stop, even if a live mode is selected. It applies only to Japanese dictation, not Meetings or speaker separation.",
+                "ライブモードを選んでいても、停止後にこのMacで処理します。日本語の音声入力専用で、会議や話者分離には使いません。",
+            ).to_owned(),
+        )];
+        if snapshot.haas_profile_exists {
+            if !snapshot.haas_profile_usable {
+                rows.push(ui::note_row(
+                    t,
+                    "haas-voice-invalid",
+                    label(
+                        "This profile cannot be read. Delete it before creating another.",
+                        "このプロファイルを読み込めません。削除してから作り直してください。",
+                    )
+                    .to_owned(),
+                ));
+            }
+            if enabled && (focus || snapshot.haas_profile_usable) {
+                rows.push(ui::button(
+                    t,
+                    "haas-voice-toggle",
+                    if focus {
+                        label("Turn off speaker focus", "話者フォーカスをオフ")
+                    } else {
+                        label("Use speaker focus", "話者フォーカスを使う")
+                    },
+                    false,
+                    false,
+                    move |main: &mut Main| {
+                        main.save(move |settings| settings.haas_v15.focus_enabled = !focus)
+                    },
+                ));
+            }
+            rows.push(ui::button(
+                t,
+                "haas-voice-forget",
+                label("Delete voice profile", "声のプロファイルを削除"),
+                false,
+                false,
+                Main::ask_forget_haas_voice,
+            ));
+        } else if main.haas_enrollment_busy {
+            rows.push(ui::note_row(
+                t,
+                "haas-voice-progress",
+                label(
+                    "Creating voice profile on this Mac…",
+                    "このMacで声のプロファイルを作成中…",
+                )
+                .to_owned(),
+            ));
+            rows.push(ui::button(
+                t,
+                "haas-voice-cancel",
+                s.common.cancel,
+                false,
+                false,
+                Main::cancel_haas_voice_enrollment,
+            ));
+        } else {
+            rows.push(ui::button(
+                t,
+                "haas-voice-choose",
+                label("Choose a WAV clip", "WAVファイルを選ぶ"),
+                false,
+                false,
+                Main::choose_haas_voice,
+            ));
+        }
+        sections = sections.child(ui::group(
+            t,
+            Some(label("Speaker focus", "話者フォーカス")),
+            rows,
+        ));
+    }
     sections = sections.child(group(
         t,
         main,

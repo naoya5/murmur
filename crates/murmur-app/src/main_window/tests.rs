@@ -670,6 +670,63 @@ fn haas_download_row_requires_opt_in_bundle_and_shows_progress_separately_from_s
 }
 
 #[test]
+fn haas_profile_import_prompts_separately_and_only_retains_choice_until_dismissal() {
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    settings.haas_v15.dictation_enabled = true;
+    let mut screen = Screen::sized("haas-voice-consent", settings, &[], (1100.0, 1450.0));
+    screen.press("nav-models");
+    assert!(!screen.has("haas-voice-choose"));
+    screen.update(|main| {
+        let snapshot = main.snapshot.as_mut().expect("models snapshot");
+        snapshot.haas_ready = true;
+        snapshot.haas_voice_ready = true;
+        main.review_haas_clip(std::path::PathBuf::from("/no-access/synthetic.wav"));
+        assert!(matches!(
+            main.confirm().map(|r| &r.action),
+            Some(ConfirmAction::EnrollHaasVoice)
+        ));
+    });
+    assert!(screen.has("haas-voice-choose"));
+    assert!(!screen.services.has_haas_focus_profile());
+    screen.update(|main| {
+        main.dismiss();
+        assert!(main.pending_haas_clip.is_none());
+        assert!(main.confirm().is_none());
+    });
+    assert!(!screen.services.has_haas_focus_profile());
+}
+
+#[test]
+fn haas_profile_delete_is_explicit_and_removes_only_its_local_profile() {
+    let settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    let mut screen = Screen::sized("haas-delete-profile", settings, &[], (1100.0, 1400.0));
+    let source = screen.services.paths().data.join("synthetic-source.wav");
+    std::fs::write(&source, b"source sentinel").expect("synthetic source");
+    let mut values = vec![0.0; 192];
+    values[0] = 1.0;
+    let voice = murmur_runtime::adapters::haas_profile::Voiceprint::from_values(values)
+        .expect("synthetic embedding");
+    murmur_runtime::adapters::haas_profile::ProfileStore::new(&screen.services.paths().data)
+        .save_new(&voice)
+        .expect("local synthetic profile");
+    screen.press("nav-models");
+    screen.press("haas-voice-forget");
+    assert!(screen.services.has_haas_focus_profile());
+    screen.update(|main| confirm_action(main, ConfirmAction::ForgetHaasVoice));
+    assert!(!screen.services.has_haas_focus_profile());
+    assert_eq!(
+        std::fs::read(source).expect("source remains"),
+        b"source sentinel"
+    );
+}
+
+#[test]
 fn settings_renders_in_both_languages_and_a_toggle_saves() {
     let settings = Settings {
         onboarding_completed: true,

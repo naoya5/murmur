@@ -194,6 +194,8 @@ struct SessionCtx {
     language: Language,
     haas_offline: murmur_core::settings::HaasOffline,
     haas_selected: bool,
+    haas_focus_requested: bool,
+    haas_focus: Option<Arc<crate::adapters::haas_profile::Voiceprint>>,
     haas_vocabulary: Option<Arc<[murmur_core::settings::DictionaryEntry]>>,
     spool_path: PathBuf,
     t_hotkey: Instant,
@@ -465,6 +467,14 @@ impl Controller {
     ) -> Option<Event> {
         let settings = self.services.settings();
         let ctx = self.sessions.get_mut(&session)?;
+        if ctx.haas_focus_requested && ctx.cancel.is_cancelled() {
+            // Revocation can arrive just as the worker posts a successful
+            // result. Do not keep or deliver that result.
+            return Some(Event::Transcribed {
+                session,
+                outcome: TranscribeOutcome::NoSpeech,
+            });
+        }
         let outcome = match result {
             Ok(output) => {
                 ctx.asr_ms = Some(output.asr_ms);
@@ -791,8 +801,14 @@ impl Controller {
             self.services.inference().warm(model, vad);
         }
         let live_options = settings.haas_v15;
-        let native_live =
-            haas_selected && live_options.live != murmur_core::settings::HaasLive::Off;
+        let haas_focus_requested = haas_selected && !busy && live_options.focus_enabled;
+        let focus = haas_focus_requested
+            .then(|| self.services.begin_haas_focus_use())
+            .flatten();
+        let cancel = focus.as_ref().map_or(cancel, |focus| focus.cancel.clone());
+        let native_live = haas_selected
+            && !haas_focus_requested
+            && live_options.live != murmur_core::settings::HaasLive::Off;
         let specs = (!annotation && !busy && (!haas_selected || native_live))
             .then(|| self.services.dictation_model_specs(language, haas_selected))
             .flatten();
@@ -827,6 +843,8 @@ impl Controller {
                 language,
                 haas_offline: settings.haas_v15.offline(),
                 haas_selected,
+                haas_focus_requested,
+                haas_focus: focus.map(|focus| focus.voiceprint),
                 haas_vocabulary: haas_selected.then(|| scoped_vocabulary(&settings, language)),
                 spool_path: spool_path.clone(),
                 t_hotkey: Instant::now(),
@@ -958,6 +976,8 @@ impl Controller {
         let language = ctx.language;
         let haas_offline = ctx.haas_offline;
         let haas_selected = ctx.haas_selected;
+        let haas_focus_requested = ctx.haas_focus_requested;
+        let haas_focus = ctx.haas_focus.clone();
         let haas_vocabulary = ctx.haas_vocabulary.clone();
         let cancel = ctx.cancel.clone();
         let stream = ctx.stream;
@@ -1014,6 +1034,14 @@ impl Controller {
                             };
                             let inference = services.inference().clone();
                             let job = async move {
+                                if haas_focus_requested {
+                                    return match haas_focus {
+                                        Some(voice) => {
+                                            inference.transcribe_haas_focused(request, voice).await
+                                        }
+                                        None => Err(InferenceError::ModelMissing),
+                                    };
+                                }
                                 match stream {
                                     // Only the tail is left to transcribe.
                                     Some(id) => inference.stream_finish(id, request).await,

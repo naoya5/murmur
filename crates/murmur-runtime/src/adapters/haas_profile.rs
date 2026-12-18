@@ -78,6 +78,10 @@ impl ProfileStore {
         Ok(file)
     }
 
+    pub fn has_entry(&self) -> bool {
+        self.private_root().is_ok() && fs::symlink_metadata(self.0.join(PROFILE)).is_ok()
+    }
+
     pub fn load(&self) -> io::Result<Voiceprint> {
         let mut bytes = [0; PROFILE_BYTES];
         let mut file = self.profile_file()?;

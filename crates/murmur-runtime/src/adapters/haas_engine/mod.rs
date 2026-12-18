@@ -55,6 +55,7 @@ pub struct HaasCoreMlEngine {
     bundled: bool,
     load_cancel: CancelToken,
     live_active: bool,
+    focus: Option<std::sync::Arc<crate::adapters::haas_profile::Voiceprint>>,
 }
 
 impl HaasCoreMlEngine {
@@ -71,6 +72,7 @@ impl HaasCoreMlEngine {
             bundled: false,
             load_cancel: CancelToken::new(),
             live_active: false,
+            focus: None,
         }
     }
 
@@ -96,6 +98,19 @@ impl HaasCoreMlEngine {
         self.compute_units = compute_name(options.compute);
         self.boost = options.boost();
         self
+    }
+
+    pub(crate) fn use_voice_focus(
+        &mut self,
+        profile: std::sync::Arc<crate::adapters::haas_profile::Voiceprint>,
+    ) -> Result<(), EngineError> {
+        if !self.enrollment || self.live_active {
+            return Err(EngineError::Unsupported(
+                "Haas speaker focus unavailable".into(),
+            ));
+        }
+        self.focus = Some(profile);
+        Ok(())
     }
 
     /// Explicit clip enrollment only. No microphone capture or persistence here.
@@ -277,6 +292,10 @@ impl SpeechEngine for HaasCoreMlEngine {
         }
     }
 
+    fn supports_speaker_focus(&self) -> bool {
+        self.enrollment && self.child.is_some()
+    }
+
     fn loaded(&self) -> Option<&'static str> {
         self.child.as_ref().map(|_| ID)
     }
@@ -310,6 +329,7 @@ impl SpeechEngine for HaasCoreMlEngine {
 
     fn unload(&mut self) {
         self.child = None;
+        self.focus = None;
         self.live_active = false;
         self.vocabulary = false;
         self.streaming = false;
@@ -336,6 +356,9 @@ impl SpeechEngine for HaasCoreMlEngine {
             self.mode,
             words,
             boost,
+            self.focus
+                .as_deref()
+                .map(crate::adapters::haas_profile::Voiceprint::values),
             &opts.cancel,
         );
         if result.is_err() {
@@ -375,6 +398,7 @@ while IFS= read -r line; do
     *'"computeUnits":"cpuOnly"'*'"op":"load"'*) printf '%s\n' '{"ok":true,"modes":["verbatim","intended"],"streaming":true,"enrollment":true,"vocabulary":true}' ;;
     *'"computeUnits":"cpuAndGPU"'*'"op":"load"'*) printf '%s\n' '{"ok":true,"modes":["verbatim","intended"],"streaming":true,"enrollment":true,"vocabulary":true}' ;;
     *'"alpha":1.25'*'"mode":"intended"'*'"op":"transcribe"'*'"written":"朝霧時報"'*) printf '%s\n' '{"ok":true,"text":"辞書を受け取った"}' ;;
+    *'"alpha":null'*'"mode":"intended"'*'"op":"transcribe"'*'"voiceprint":[1.0,'*'"words":null'*) printf '%s\n' '{"ok":true,"text":"話者指定"}' ;;
     *'"alpha":null'*'"mode":"intended"'*'"op":"transcribe"'*'"words":null'*) printf '%s\n' '{"ok":true,"text":"整文"}' ;;
     *'"chunk":1'*'"method":"stream"'*'"op":"start"'*'"right":6'*) printf '%s\n' '{"ok":true}' ;;
     *'"chunk":null'*'"method":"draft"'*'"op":"start"'*'"right":null'*) printf '%s\n' '{"ok":true}' ;;
@@ -563,5 +587,32 @@ done
         let embedding = engine.enroll(&[0.5; 32_000], &cancel).unwrap();
         assert_eq!(embedding.values().len(), 192);
         assert!(engine.enroll(&[0.5; 1599], &cancel).is_err());
+    }
+    #[test]
+    fn private_profile_is_sent_only_for_explicitly_focused_transcription() {
+        let fixture = Fixture::new();
+        let model = ModelSpec {
+            entry: &EXPERIMENTAL_MODEL,
+            path: fixture.0.clone(),
+        };
+        let mut engine = HaasCoreMlEngine::new(fixture.0.join("helper"), "intended");
+        engine.load(&model).unwrap();
+        let cancel = CancelToken::new();
+        let voice = engine.enroll(&[0.5; 32_000], &cancel).unwrap();
+        engine.use_voice_focus(std::sync::Arc::new(voice)).unwrap();
+        let options = TranscribeOptions {
+            language: Language::Ja,
+            vocabulary: Default::default(),
+            cancel,
+        };
+        assert_eq!(
+            engine.transcribe(&[0.5; 1600], &options).unwrap().text,
+            "話者指定"
+        );
+        engine.load(&model).unwrap();
+        assert_eq!(
+            engine.transcribe(&[0.5; 1600], &options).unwrap().text,
+            "整文"
+        );
     }
 }

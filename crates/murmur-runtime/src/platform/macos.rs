@@ -15,6 +15,38 @@ use serde::{Deserialize, Serialize};
 
 use crate::task;
 
+/// Presents a single-file picker asynchronously on the AppKit thread.
+/// It chooses a path only: the app must ask before reading it.
+pub fn choose_haas_enrollment_clip(
+    message: &str,
+    on_choice: impl Fn(Option<std::path::PathBuf>) + 'static,
+) -> bool {
+    let Some(main) = objc2::MainThreadMarker::new() else {
+        return false;
+    };
+    let panel = objc2_app_kit::NSOpenPanel::openPanel(main);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(false);
+    panel.setResolvesAliases(false);
+    panel.setMessage(Some(&NSString::from_str(message)));
+    let chosen_panel = panel.clone();
+    let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
+        let path = if response == objc2_app_kit::NSModalResponseOK {
+            chosen_panel
+                .URL()
+                .filter(|url| url.isFileURL())
+                .and_then(|url| url.path())
+                .map(|path| std::path::PathBuf::from(path.to_string()))
+        } else {
+            None
+        };
+        on_choice(path);
+    });
+    panel.beginWithCompletionHandler(&handler);
+    true
+}
+
 /// How long `request_microphone` waits for the user to answer the system prompt (G5).
 const MICROPHONE_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 

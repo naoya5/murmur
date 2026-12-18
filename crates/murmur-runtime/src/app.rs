@@ -86,6 +86,8 @@ fn support_dir(folder: &str) -> Result<PathBuf, String> {
 }
 
 pub struct App {
+    #[cfg(target_os = "macos")]
+    haas_focus: crate::haas_focus::FocusManager,
     haas_dictation: OnceLock<Option<PathBuf>>,
     haas_helper: OnceLock<bool>,
     haas_just_installed: OnceLock<PathBuf>,
@@ -130,6 +132,8 @@ impl App {
             annotation: None,
         };
         App {
+            #[cfg(target_os = "macos")]
+            haas_focus: crate::haas_focus::FocusManager::new(&paths.data),
             haas_dictation: OnceLock::new(),
             haas_helper: OnceLock::new(),
             haas_just_installed: OnceLock::new(),
@@ -257,6 +261,88 @@ impl App {
         let path = self.models.download_haas(progress).await?;
         let _ = self.haas_just_installed.set(path.clone());
         Ok(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn has_haas_focus_profile(&self) -> bool {
+        self.haas_focus.has_entry()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn has_usable_haas_focus_profile(&self) -> bool {
+        self.haas_focus.has_profile()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn interrupt_haas_enrollment(&self) {
+        self.haas_focus.interrupt_enrollment();
+    }
+
+    /// Call only after the user explicitly confirms importing the selected clip.
+    #[cfg(target_os = "macos")]
+    pub async fn enroll_haas_clip(
+        &self,
+        clip: PathBuf,
+        cancel: murmur_core::ports::CancelToken,
+    ) -> Result<(), String> {
+        if !self.settings().haas_v15.dictation_enabled {
+            return Err("Haas v1.5 is not selected for dictation".into());
+        }
+        let (model, _) = self
+            .dictation_model_specs(Language::Ja, true)
+            .ok_or_else(|| "Verified Haas model unavailable".to_owned())?;
+        // Reserve against dictation and Meetings, but never start a microphone.
+        let _lease = self
+            .mic_lease
+            .try_acquire(crate::mic_lease::Holder::HaasEnrollment)
+            .ok_or_else(|| {
+                "Stop the active recording before creating a voice profile".to_owned()
+            })?;
+        let ticket = self
+            .haas_focus
+            .begin_enrollment(cancel)
+            .map_err(|error| error.to_string())?;
+        let cancel = ticket.cancel.clone();
+        let audio = tokio::task::spawn_blocking(move || {
+            crate::adapters::haas_profile::read_enrollment_clip(&clip)
+        })
+        .await;
+        let result = match audio {
+            Ok(Ok(pcm)) => self
+                .inference
+                .enroll_haas(model, pcm, cancel)
+                .await
+                .map_err(|error| error.to_string()),
+            _ => Err(
+                "Choose a 2–20 second, 16 kHz mono PCM16 WAV with one consenting speaker".into(),
+            ),
+        };
+        self.haas_focus
+            .complete_enrollment(ticket, result.as_ref().ok())
+            .map_err(|error| error.to_string())?;
+        result.map(|_| ())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn forget_haas_focus(&self) -> Result<(), String> {
+        self.haas_focus.forget().map_err(|error| error.to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn begin_haas_focus_use(&self) -> Option<crate::haas_focus::FocusUse> {
+        // Serialize against settings revocation. A capture that started just
+        // before disable cannot register a fresh use after the revocation.
+        let _settings = self.settings_update.lock().ok()?;
+        let options = self.settings().haas_v15;
+        if !options.dictation_enabled || !options.focus_enabled {
+            return None;
+        }
+        self.haas_focus.begin_use().ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn revoke_haas_focus_use(&self) {
+        self.haas_focus.revoke_use();
     }
 
     /// Dictation does not change the saved legacy model used by other workflows.
