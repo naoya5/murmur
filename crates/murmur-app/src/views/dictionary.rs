@@ -8,6 +8,7 @@
 //! One addition over the React screen: a filter field over the list, which the phase brief asked
 //! for.
 
+use murmur_core::Language;
 use murmur_core::settings::{DictionaryEntry, DictionaryScope};
 use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
 use rune_kit::TextInput;
@@ -58,6 +59,8 @@ pub struct State {
     pub draft: Draft,
     /// Whether the form is on screen.
     pub open: bool,
+    /// A user started explicit correction from a dictation row. No row text is copied.
+    correction: bool,
     /// Why the form refused to save.
     pub error: Option<String>,
     /// The list's filter.
@@ -69,13 +72,28 @@ pub struct State {
 impl State {
     /// Opens the form for a new entry.
     pub fn start_new(&mut self) {
+        self.correction = false;
         self.draft = Draft::default();
         self.open = true;
         self.error = None;
     }
 
+    /// Opens an empty draft for a manual correction. Never replaces an unsaved form.
+    pub fn start_correction(&mut self, language: Language) {
+        if self.open {
+            return;
+        }
+        self.start_new();
+        self.correction = true;
+        self.draft.scope = match language {
+            Language::Ja => DictionaryScope::Ja,
+            Language::En => DictionaryScope::En,
+        };
+    }
+
     /// Opens the form on an existing entry.
     pub fn start_edit(&mut self, entry: &DictionaryEntry) {
+        self.correction = false;
         self.draft = Draft::of(entry);
         self.open = true;
         self.error = None;
@@ -83,6 +101,7 @@ impl State {
 
     /// Closes the form, and empties it: a save or a cancel both leave nothing typed behind.
     pub fn cancel(&mut self) {
+        self.correction = false;
         self.open = false;
         self.error = None;
         self.draft = Draft::default();
@@ -310,23 +329,41 @@ fn entry_row(t: Tokens, main: &Main, entry: &DictionaryEntry, index: usize) -> E
 fn form(t: Tokens, main: &Main) -> El {
     let s = main.t();
     let kit = main.kit();
+    let words = s.dictionary;
+    let correcting = main.dictionary.correction;
+    let written_label = if correcting {
+        words.correction_written
+    } else {
+        words.written
+    };
+    let reading_label = if correcting {
+        words.correction_reading
+    } else {
+        words.readings
+    };
     let written = TextInput::new(&main.dictionary.draft.written)
-        .label(s.dictionary.written)
+        .label(written_label)
         .placeholder(s.dictionary.written_placeholder)
         .width(None)
         .invalid(main.dictionary.error.is_some())
         .on_edit(|main: &mut Main| &mut main.dictionary.draft.written)
+        .on_change(|main: &mut Main, _| main.dictionary.error = None)
         .build(&kit);
     let reading = TextInput::new(&main.dictionary.draft.reading)
-        .label(s.dictionary.readings)
+        .label(reading_label)
         .placeholder(s.dictionary.readings_placeholder)
         .width(None)
         .on_edit(|main: &mut Main| &mut main.dictionary.draft.reading)
+        .on_change(|main: &mut Main, _| main.dictionary.error = None)
         .on_submit(|main: &mut Main, _tx| main.dictionary.add_reading())
         .build(&kit);
-    let mut card = ui::padded_panel(t)
+    let mut card = ui::padded_panel(t);
+    if correcting {
+        card = card.child(ui::hint(t, words.correction_hint.to_owned()));
+    }
+    card = card
         .child(
-            text(s.dictionary.written.to_owned())
+            text(written_label.to_owned())
                 .key("form-written-label")
                 .font(type_::SMALL)
                 .color(t.ink2),
@@ -365,7 +402,7 @@ fn form(t: Tokens, main: &Main) -> El {
     }
     card = card
         .child(
-            text(s.dictionary.readings.to_owned())
+            text(reading_label.to_owned())
                 .key("form-readings-label")
                 .font(type_::SMALL)
                 .color(t.ink2),
@@ -392,6 +429,7 @@ fn form(t: Tokens, main: &Main) -> El {
                     false,
                     |main: &mut Main, index| {
                         main.dictionary.draft.scope = scope_of(index);
+                        main.dictionary.error = None;
                     },
                 )),
         );
@@ -431,6 +469,30 @@ fn save_entry(main: &mut Main) {
         main.dictionary.error = Some(sentence.to_owned());
         return;
     }
+    let correcting = main.dictionary.correction;
+    if correcting {
+        let draft = &main.dictionary.draft;
+        let words = main.t().dictionary;
+        let mut readings = draft.readings.clone();
+        let pending = draft.reading.text.trim();
+        if !pending.is_empty() && !readings.iter().any(|r| r.eq_ignore_ascii_case(pending)) {
+            readings.push(pending.to_owned());
+        }
+        if readings.is_empty() || readings.contains(&written) {
+            main.dictionary.error = Some(words.correction_required.to_owned());
+            return;
+        }
+        if correction_conflicts(
+            &main.settings().dictionary,
+            draft.scope,
+            &written,
+            &readings,
+        ) {
+            main.dictionary.error = Some(words.correction_conflict.to_owned());
+            return;
+        }
+        main.dictionary.draft.readings = readings;
+    }
     let id = match &main.dictionary.draft.id {
         Some(id) => id.clone(),
         None => main.dictionary.next_id(),
@@ -451,8 +513,36 @@ fn save_entry(main: &mut Main) {
     next.push(entry);
     main.dictionary.cancel();
     main.save(move |settings| settings.dictionary = next);
-    let sentence = main.t().common.saved;
-    main.toast(sentence);
+    if !correcting {
+        let sentence = main.t().common.saved;
+        main.toast(sentence);
+    }
+}
+
+/// Match the formatter's ASCII folding and implicit written-form pattern. Do not append a
+/// silent losing replacement or expand an existing bilingual entry to an unintended language.
+fn correction_conflicts(
+    entries: &[DictionaryEntry],
+    scope: DictionaryScope,
+    written: &str,
+    readings: &[String],
+) -> bool {
+    entries.iter().any(|entry| {
+        [Language::Ja, Language::En]
+            .into_iter()
+            .any(|language| scope.includes(language) && entry.scope.includes(language))
+            && entry
+                .readings
+                .iter()
+                .chain(std::iter::once(&entry.written))
+                .any(|existing| {
+                    let existing = existing.trim();
+                    existing.eq_ignore_ascii_case(written)
+                        || readings
+                            .iter()
+                            .any(|candidate| candidate.eq_ignore_ascii_case(existing))
+                })
+    })
 }
 
 fn scope_index(scope: DictionaryScope) -> usize {
@@ -487,6 +577,41 @@ mod tests {
         state.draft.reading = TextEdit::new("クロードコード");
         state.add_reading();
         assert_eq!(state.draft.readings.len(), 1);
+    }
+
+    #[test]
+    fn correction_checks_implicit_forms_and_ascii_aliases_only_in_overlapping_scopes() {
+        let entries = [DictionaryEntry {
+            id: "existing".to_owned(),
+            written: "Claude Code".to_owned(),
+            readings: vec!["Cloud Code".to_owned()],
+            scope: DictionaryScope::En,
+        }];
+        let explicit = ["cloud code".to_owned()];
+        assert!(correction_conflicts(
+            &entries,
+            DictionaryScope::En,
+            "Different",
+            &explicit
+        ));
+        assert!(correction_conflicts(
+            &entries,
+            DictionaryScope::Both,
+            "cloud code",
+            &[]
+        ));
+        assert!(correction_conflicts(
+            &entries,
+            DictionaryScope::En,
+            "Different",
+            &["claude code".to_owned()]
+        ));
+        assert!(!correction_conflicts(
+            &entries,
+            DictionaryScope::Ja,
+            "Different",
+            &explicit
+        ));
     }
 
     #[test]

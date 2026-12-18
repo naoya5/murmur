@@ -16,7 +16,7 @@ use rune::{El, TextEdit, col, el, row, text};
 use rune_kit::TextInput;
 
 use crate::format::format_when;
-use crate::main_window::{ConfirmAction, Main};
+use crate::main_window::{ConfirmAction, Main, Tab};
 use crate::theme::{Tokens, Tone, radius, space, text as type_};
 use crate::ui::{self, Confirm};
 
@@ -65,21 +65,24 @@ impl State {
     }
 }
 
+fn submit_search(main: &mut Main) {
+    main.history.apply_search();
+    main.refresh();
+}
+
 /// The History screen.
 pub fn view(main: &Main, t: Tokens) -> El {
     let s = main.t();
-    let kit = main.kit();
+    let mut kit = main.kit();
+    kit.c.bg_base = t.well;
     let state = &main.history;
     let search = TextInput::new(&state.query)
-        .label(s.history.search)
-        .placeholder(s.history.search)
-        .width(Some(200.0))
+        .label(s.desktop().search_prompt)
+        .placeholder(s.desktop().search_prompt)
+        .width(None)
         .clear_button()
         .on_edit(|main: &mut Main| &mut main.history.query)
-        .on_submit(|main: &mut Main, _tx| {
-            main.history.apply_search();
-            main.refresh();
-        })
+        .on_submit(|main: &mut Main, _tx| submit_search(main))
         .build(&kit);
     let total = main
         .snapshot()
@@ -87,42 +90,56 @@ pub fn view(main: &Main, t: Tokens) -> El {
         .map(|page| page.total)
         .unwrap_or(0);
     let searching = !state.applied.trim().is_empty();
-    let actions = row()
-        .key("history-actions")
-        .gap(space::S2)
-        .items_center()
-        .child(el().key("history-search").w(200.0).child(search))
-        .child(ui::button(
-            t,
-            "history-clear",
-            s.history.clear_all,
-            false,
-            total == 0 && !searching,
-            |main: &mut Main| {
-                main.ask(
-                    Confirm {
-                        key: "confirm-clear-history",
-                        title: main.t().history.clear_title.to_owned(),
-                        body: main.t().history.clear_body.to_owned(),
-                        confirm_label: main.t().history.clear_confirm.to_owned(),
-                        cancel_label: main.t().common.cancel.to_owned(),
-                        destructive: true,
-                    },
-                    ConfirmAction::ClearHistory,
-                );
-            },
-        ));
+    let clear = ui::button(
+        t,
+        "history-clear",
+        s.history.clear_all,
+        false,
+        total == 0 && !searching,
+        |main: &mut Main| {
+            main.ask(
+                Confirm {
+                    key: "confirm-clear-history",
+                    title: main.t().history.clear_title.to_owned(),
+                    body: main.t().history.clear_body.to_owned(),
+                    confirm_label: main.t().history.clear_confirm.to_owned(),
+                    cancel_label: main.t().common.cancel.to_owned(),
+                    destructive: true,
+                },
+                ConfirmAction::ClearHistory,
+            );
+        },
+    );
     let mut screen = col()
         .key("screen-history")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(space::S3)
-        .child(ui::view_header(
-            t,
-            s.history.title.to_owned(),
-            Some(actions),
-        ));
+        .child(ui::view_header(t, s.history.title.to_owned(), Some(clear)))
+        .child(
+            row()
+                .key("history-actions")
+                .w_full()
+                .gap(space::S2)
+                .items_center()
+                .child(
+                    el().key("history-search")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .radius(radius::SM)
+                        .border(1.0, t.hairline)
+                        .child(search),
+                )
+                .child(ui::button(
+                    t,
+                    "history-search-submit",
+                    s.desktop().search_action,
+                    false,
+                    state.query.text.trim() == state.applied.trim(),
+                    submit_search,
+                )),
+        );
     let Some(snapshot) = main.snapshot() else {
         return screen.child(loading(t, s.common.loading));
     };
@@ -342,9 +359,12 @@ fn row_view(t: Tokens, main: &Main, entry: &TranscriptRow, index: usize) -> El {
         .gap(space::S1)
         .child(meta)
         .child(body);
-    if !failed && (long || before.is_some()) {
+    let correction_language = entry.language.filter(|_| {
+        !failed && !text_body.trim().is_empty() && refine != Some(RefineKind::Translate)
+    });
+    if !failed && (long || before.is_some() || correction_language.is_some()) {
         let id = entry.id.clone();
-        let mut links = row().key("hist-links").gap(space::S3);
+        let mut links = row().key("hist-links").gap(space::S3).flex_wrap();
         if long {
             links = links.child(
                 el().key("hist-expand")
@@ -404,6 +424,22 @@ fn row_view(t: Tokens, main: &Main, entry: &TranscriptRow, index: usize) -> El {
                         .a11y_hidden(),
                     ),
             );
+        }
+        if let Some(language) = correction_language {
+            links = links.child(ui::button(
+                t,
+                "hist-dictionary-correction",
+                s.history.dictionary_correction,
+                false,
+                main.dictionary.open,
+                move |main: &mut Main| {
+                    if main.dictionary.open {
+                        return;
+                    }
+                    main.dictionary.start_correction(language);
+                    main.set_tab(Tab::Dictionary);
+                },
+            ));
         }
         middle = middle.child(links);
     }

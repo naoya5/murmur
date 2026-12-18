@@ -23,6 +23,8 @@ use super::*;
 use crate::i18n;
 use crate::tests::{Scratch, app_on_scratch};
 
+mod desktop;
+
 /// The runtime port, with no shell behind it: every notification and window operation is a no-op.
 struct SilentHost;
 
@@ -407,6 +409,84 @@ fn a_cleaned_row_offers_what_the_rules_wrote() {
         "and it is what the rules wrote"
     );
     assert!(screen.has("hist-copy-before"), "with a copy of its own");
+}
+
+#[test]
+fn a_history_correction_requires_an_explicit_dictionary_save() {
+    let settings = Settings {
+        onboarding_completed: true,
+        ui_language: UiLanguage::Ja,
+        ..Settings::default()
+    };
+    let entry = row("misheard", 1, "今週は赤根さんが担当です。");
+    let translation = translated("translated", 2, "An English result", "赤根さんです");
+    let mut screen = Screen::new("dictionary-correction", settings, &[entry, translation]);
+    screen.press("nav-history");
+    assert_eq!(
+        screen
+            .rt
+            .elements()
+            .iter()
+            .filter(|el| el.key.as_deref() == Some("hist-dictionary-correction"))
+            .count(),
+        1,
+        "translated output is not offered as a dictation replacement",
+    );
+    screen.press("hist-dictionary-correction");
+    assert!(screen.has("screen-dictionary"));
+    assert!(screen.rt.state.dictionary.draft.written.text.is_empty());
+    assert!(screen.rt.state.dictionary.draft.reading.text.is_empty());
+    assert_eq!(screen.rt.state.dictionary.draft.scope, DictionaryScope::Ja);
+    screen.press("form-cancel");
+    assert!(screen.services.settings().dictionary.is_empty());
+    screen.press("nav-history");
+    screen.press("hist-dictionary-correction");
+    screen.press("dictionary-written");
+    screen.rt.ime(Ime::Commit("茜さん".into()));
+    screen.settle();
+    screen.press("form-save");
+    assert!(screen.services.settings().dictionary.is_empty());
+    assert!(
+        screen
+            .text()
+            .contains(i18n::JA.dictionary.correction_required)
+    );
+    screen.press("dictionary-reading");
+    screen.rt.ime(Ime::Commit("赤根さん".into()));
+    screen.settle();
+    assert!(screen.services.settings().dictionary.is_empty());
+    screen.press("form-save");
+    let saved = screen.services.settings();
+    let [correction] = saved.dictionary.as_slice() else {
+        panic!("one explicit dictionary entry must be saved");
+    };
+    assert_eq!(correction.written, "茜さん");
+    assert_eq!(correction.readings, ["赤根さん"]);
+    assert_eq!(correction.scope, DictionaryScope::Ja);
+    assert_eq!(
+        murmur_core::text::replace_dictionary("赤根さんです", Language::Ja, &saved.dictionary),
+        "茜さんです",
+    );
+    assert_eq!(
+        murmur_core::text::replace_dictionary("赤根さんです", Language::En, &saved.dictionary),
+        "赤根さんです",
+    );
+    screen.press("nav-history");
+    assert!(screen.text().contains("今週は赤根さんが担当です。"));
+    screen.press("hist-dictionary-correction");
+    screen.press("dictionary-written");
+    screen.rt.ime(Ime::Commit("別の名前".into()));
+    screen.settle();
+    screen.press("dictionary-reading");
+    screen.rt.ime(Ime::Commit("赤根さん".into()));
+    screen.settle();
+    screen.press("form-save");
+    assert_eq!(screen.services.settings().dictionary.len(), 1);
+    assert!(
+        screen
+            .text()
+            .contains(i18n::JA.dictionary.correction_conflict)
+    );
 }
 
 #[test]
@@ -815,6 +895,65 @@ fn settings_renders_in_both_languages_and_a_toggle_saves() {
 }
 
 #[test]
+fn app_profile_settings_add_validate_toggle_and_remove_through_rune() {
+    use murmur_core::settings::DictationStyle;
+    for language in [UiLanguage::En, UiLanguage::Ja] {
+        let settings = Settings {
+            onboarding_completed: true,
+            ui_language: language,
+            ..Settings::default()
+        };
+        let mut screen = Screen::sized("app-profile", settings, &[], (980.0, 1200.0));
+        screen.press("nav-settings");
+        screen.press(&format!("tab-{}", screen.rt.state.t().settings.output));
+        assert!(!screen.has("settings-profile-bundle"));
+        screen.press("settings-profiles");
+        assert!(screen.has("settings-profile-bundle"));
+        screen.press("settings-profile-bundle");
+        screen.rt.ime(Ime::Commit("https://example.com".to_owned()));
+        screen.press("settings-profile-add");
+        assert!(screen.rt.state.settings().dictation_profiles.is_empty());
+        screen.press("settings-profile-bundle");
+        // The incorrect ID remains editable. Replace it with a valid exact ID.
+        screen.key(Key::End);
+        for _ in 0.."https://example.com".len() {
+            screen.key(Key::Backspace);
+        }
+        screen.rt.ime(Ime::Commit("com.apple.TextEdit".to_owned()));
+        screen.press("settings-profile-add");
+        let live = screen.services.settings();
+        assert_eq!(
+            live.dictation_style("com.apple.TextEdit"),
+            Some(DictationStyle::Casual)
+        );
+        assert!(screen.has("settings-profile-row-0"));
+        screen.press(&format!(
+            "settings-profile-style-0/segments/segment-{}",
+            screen.rt.state.t().profiles().styles[2]
+        ));
+        let saved =
+            murmur_runtime::adapters::settings_file::load(&screen.services.paths().settings);
+        assert_eq!(
+            saved.settings.dictation_style("com.apple.TextEdit"),
+            Some(DictationStyle::Polished)
+        );
+        screen.press("settings-profiles");
+        assert!(!screen.has("settings-profile-row-0"));
+        assert_eq!(
+            screen
+                .services
+                .settings()
+                .dictation_style("com.apple.TextEdit"),
+            None
+        );
+        screen.press("settings-profiles");
+        assert!(screen.has("settings-profile-row-0"));
+        screen.press("settings-profile-remove-0");
+        assert!(screen.services.settings().dictation_profiles.is_empty());
+    }
+}
+
+#[test]
 fn the_privacy_tab_shows_the_retention_and_the_permissions() {
     let settings = Settings {
         onboarding_completed: true,
@@ -1041,6 +1180,84 @@ fn seed_meeting(screen: &Screen, minutes: i64) -> String {
 }
 
 #[test]
+fn meeting_handoff_reviews_one_time_slice_and_never_copies_a_changed_excerpt() {
+    for japanese in [false, true] {
+        let mut screen = meetings_screen("handoff", true, japanese, (980.0, 900.0));
+        let first = seed_meeting(&screen, 6);
+        let second = seed_meeting(&screen, 3);
+        let store = Arc::clone(screen.services.store());
+        let record = store.meeting(&first).unwrap().unwrap();
+        let mut turns = store.meeting_turns(&first).unwrap();
+        turns[1].text = "確認用の発言".into();
+        store.complete_meeting(&record, &turns).unwrap();
+        screen.press("nav-meetings");
+        screen.press("meetings-row-1");
+        screen.press("meetings-handoff-open");
+        assert!(!screen.has("meetings-handoff-copy"));
+        for (key, value) in [
+            ("meetings-handoff-from", "0:02"),
+            ("meetings-handoff-to", "0:03"),
+        ] {
+            screen.press(key);
+            screen.rt.key(KeyEvent {
+                key: Key::Command('a'),
+                mods: rune::Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            });
+            screen.rt.ime(Ime::Commit(value.into()));
+            screen.settle();
+        }
+        screen.press("meetings-handoff-preview");
+        assert!(
+            screen.has("meetings-handoff-copy"),
+            "fixture preview absent: {}",
+            screen.text()
+        );
+        let excerpt = screen
+            .rt
+            .elements()
+            .into_iter()
+            .filter(|element| element.key.as_deref() == Some("meetings-handoff-quote"))
+            .find_map(|element| element.text)
+            .unwrap();
+        assert!(excerpt.contains("確認用の発言"));
+        assert!(!excerpt.contains("the local side"));
+        assert!(!excerpt.contains("the remote side"));
+        turns[1].text = "更新後の発言".into();
+        store.complete_meeting(&record, &turns).unwrap();
+        screen.press("meetings-handoff-copy");
+        assert!(!screen.has("meetings-handoff-copy"));
+        assert!(
+            screen
+                .text()
+                .contains(screen.rt.state.t().meeting_handoff().changed)
+        );
+
+        screen.press("meetings-handoff-preview");
+        assert!(screen.has("meetings-handoff-copy"));
+        screen.update(move |main| main.meetings_select(Some(second)));
+        assert!(!screen.has("meetings-handoff-excerpt"));
+        assert!(!screen.has("meetings-handoff-copy"));
+
+        screen.press("meetings-handoff-open");
+        screen.press("meetings-handoff-preview");
+        assert!(screen.has("meetings-handoff-copy"));
+        screen.update(|main| {
+            let mut settings = main.settings().clone();
+            settings.meeting_app_suggestions = true;
+            main.settings_changed(&settings);
+            main.open_meeting_suggestion();
+        });
+        assert!(!screen.has("meetings-handoff-open"));
+        assert!(!screen.has("meetings-handoff-copy"));
+        screen.press("meeting-show-recordings");
+        assert!(!screen.has("meetings-handoff-excerpt"));
+    }
+}
+
+#[test]
 fn the_sidebar_hides_meetings_while_the_experiment_is_off() {
     let mut screen = Screen::sized(
         "meetings-off",
@@ -1113,6 +1330,35 @@ fn suggestion_shows_only_the_notice_until_the_user_reveals_recordings() {
     screen.press("nav-settings");
     screen.press("settings-meetings");
     assert!(!screen.services.settings().meeting_app_suggestions);
+}
+
+#[test]
+fn opening_from_the_tray_shields_recordings_without_enabling_suggestions() {
+    let mut screen = meetings_screen("tray-shield", true, false, (980.0, 900.0));
+    let id = seed_meeting(&screen, 5);
+    screen.update(move |main| main.meetings_select(Some(id)));
+    screen.press("nav-meetings");
+    assert!(screen.text().contains("the local side"));
+    screen.press("nav-settings");
+    assert!(!screen.services.settings().meeting_app_suggestions);
+    screen.update(Main::open_private_meetings);
+    screen.update(Main::reload);
+    screen.settle();
+    assert!(screen.has("screen-meetings"));
+    assert!(!screen.text().contains("the local side"));
+    assert!(!screen.has("meetings-copy"));
+    assert!(screen.services.meetings().unwrap().can_suggest());
+    screen.press("meeting-show-recordings");
+    assert!(screen.text().contains("the local side"));
+}
+
+#[test]
+fn a_stale_live_indicator_cannot_open_the_meeting_history() {
+    let mut screen = meetings_screen("stale-live-indicator", true, false, SIZE);
+    screen.update(|main| main.open_live_meeting(murmur_core::meetings::Generation(42)));
+    assert_eq!(screen.rt.state.tab(), Tab::Home);
+    assert!(!screen.rt.state.meeting_records_hidden);
+    assert!(!screen.services.paths().meetings.exists());
 }
 
 #[test]
@@ -1305,6 +1551,79 @@ fn meetings_require_confirmation_and_a_busy_microphone_never_opens_a_second_stre
 }
 
 #[test]
+fn meetings_save_folder_is_only_a_hint_and_can_be_forgotten() {
+    let mut screen = meetings_screen("meetings-export-folder", true, false, (980.0, 1_300.0));
+    let id = seed_meeting(&screen, 5);
+    let favorite = screen._scratch.path().join("議事録");
+    let elsewhere = screen._scratch.path().join("elsewhere.md");
+    std::fs::create_dir(&favorite).unwrap();
+
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("settings-meetings-export-choose");
+    let (kind, options) = screen.rt.file_dialog().expect("folder chooser");
+    assert_eq!(kind, rune::FileDialogKind::Folder);
+    assert!(options.directory.is_none());
+    screen.rt.resolve_file_dialog(None).unwrap();
+    screen.settle();
+    assert!(screen.services.settings().meetings_export_folder.is_none());
+
+    screen.press("settings-meetings-export-choose");
+    screen
+        .rt
+        .resolve_file_dialog(Some(favorite.clone()))
+        .unwrap();
+    screen.settle();
+    assert_eq!(
+        screen.services.settings().meetings_export_folder.as_deref(),
+        favorite.to_str()
+    );
+    let json = std::fs::read_to_string(&screen.services.paths().settings).unwrap();
+    assert_eq!(
+        Settings::migrate(&json)
+            .unwrap()
+            .meetings_export_folder
+            .as_deref(),
+        favorite.to_str()
+    );
+    assert_eq!(std::fs::read_dir(&favorite).unwrap().count(), 0);
+
+    screen.press("nav-meetings");
+    screen.update(move |main| main.meetings_select(Some(id.clone())));
+    screen.press("meetings-export");
+    let (kind, options) = screen.rt.file_dialog().expect("manual Save dialog");
+    assert_eq!(kind, rune::FileDialogKind::Save);
+    assert_eq!(options.directory.as_ref(), Some(&favorite));
+    screen.rt.resolve_file_dialog(None).unwrap();
+    screen.settle();
+    assert_eq!(std::fs::read_dir(&favorite).unwrap().count(), 0);
+    screen.press("meetings-export");
+    screen
+        .rt
+        .resolve_file_dialog(Some(elsewhere.clone()))
+        .unwrap();
+    screen.settle();
+    assert!(
+        elsewhere.is_file(),
+        "save goes only to the destination confirmed"
+    );
+    assert_eq!(std::fs::read_dir(&favorite).unwrap().count(), 0);
+
+    screen.press("nav-settings");
+    screen.press("settings-meetings-export-forget");
+    assert!(screen.services.settings().meetings_export_folder.is_none());
+    screen.press("settings-meetings-export-choose");
+    screen.rt.resolve_file_dialog(Some(favorite)).unwrap();
+    screen.settle();
+    screen.press("settings-meetings");
+    assert!(screen.services.settings().meetings_export_folder.is_none());
+    assert!(
+        elsewhere.exists(),
+        "forgetting never deletes exported copies"
+    );
+}
+
+#[test]
 fn meetings_search_uses_the_ime_and_saves_only_after_the_dialog() {
     let mut screen = meetings_screen("library", true, true, SIZE);
     let id = seed_meeting(&screen, 5);
@@ -1366,6 +1685,133 @@ fn meetings_search_uses_the_ime_and_saves_only_after_the_dialog() {
         screen.has("meetings-row-0"),
         "Escape restores recent meetings"
     );
+}
+
+#[test]
+fn meetings_subtitle_buttons_export_the_full_transcript_only_after_confirmation() {
+    for japanese in [false, true] {
+        let mut screen = meetings_screen("subtitle-export", true, japanese, SIZE);
+        let id = seed_meeting(&screen, 5);
+        let store = screen.services.store();
+        let row = store.meeting(&id).unwrap().unwrap();
+        let mut turns = store.meeting_turns(&id).unwrap();
+        turns[1].text = "次の開発の予定".into();
+        store.complete_meeting(&row, &turns).unwrap();
+        screen.press("nav-meetings");
+        screen.press("meetings-search");
+        screen.key(Key::Text("local".into()));
+        screen.press("meetings-find");
+        screen.press("meetings-row-0");
+        assert!(!screen.text().contains("次の開発の予定"));
+        let preferred = screen._scratch.path().join("preferred");
+        std::fs::create_dir(&preferred).unwrap();
+        let folder = preferred.to_string_lossy().into_owned();
+        screen.update(move |main| {
+            main.save(move |settings| settings.meetings_export_folder = Some(folder));
+        });
+        screen.settle();
+        screen.press("meetings-export");
+        let (_, options) = screen.rt.file_dialog().expect("Markdown picker");
+        assert_eq!(options.directory.as_ref(), Some(&preferred));
+        screen.rt.resolve_file_dialog(None).unwrap();
+        screen.settle();
+        for (key, extension, name) in [
+            ("meetings-export-srt", "srt", "SRT"),
+            ("meetings-export-vtt", "vtt", "WebVTT"),
+        ] {
+            let path = screen._scratch.path().join(format!("saved.{extension}"));
+            screen.press(key);
+            let (kind, options) = screen.rt.file_dialog().expect("save picker");
+            assert_eq!(kind, rune::FileDialogKind::Save);
+            assert!(
+                options.directory.is_none(),
+                "subtitle picker uses the default directory"
+            );
+            assert!(options.title.contains(name));
+            assert!(
+                options
+                    .file_name
+                    .as_deref()
+                    .is_some_and(|file| file.ends_with(&format!(".{extension}")))
+            );
+            screen.rt.resolve_file_dialog(None).unwrap();
+            screen.settle();
+            assert!(!path.exists());
+            screen.press(key);
+            screen.rt.resolve_file_dialog(Some(path.clone())).unwrap();
+            screen.settle();
+            let exported = std::fs::read_to_string(&path).unwrap();
+            assert!(exported.contains("次の開発の予定") && exported.contains("the local side"));
+            assert!(exported.contains(if japanese {
+                "[自分 / マイク]"
+            } else {
+                "[You / Microphone]"
+            }));
+            assert!(exported.starts_with(if extension == "vtt" {
+                "WEBVTT\n\n00:00:00.000 --> 00:00:01.000"
+            } else {
+                "1\n00:00:00,000 --> 00:00:01,000"
+            }));
+        }
+        screen.press("meetings-delete");
+        assert!(screen.has("confirm-delete-meeting"));
+        screen.press("sheet-cancel");
+    }
+}
+
+#[test]
+fn meeting_export_actions_fit_the_narrow_window() {
+    for japanese in [false, true] {
+        let mut screen = meetings_screen("narrow-export", true, japanese, (720.0, 480.0));
+        let id = seed_meeting(&screen, 5);
+        screen.update(move |main| main.meetings_select(Some(id)));
+        screen.press("nav-meetings");
+        for key in [
+            "meetings-copy",
+            "meetings-export",
+            "meetings-export-srt",
+            "meetings-export-vtt",
+            "meetings-delete",
+        ] {
+            let find = |screen: &Screen| {
+                screen
+                    .rt
+                    .elements()
+                    .into_iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .unwrap()
+            };
+            let control = find(&screen);
+            if control.visible[3] + 0.5 < control.rect[3] {
+                let (x, y) = screen.rt.find("meetings-detail").unwrap();
+                screen.rt.wheel(x, y, -36.0);
+                screen.settle();
+            }
+            let control = find(&screen);
+            let [x, y, width, height] = control.rect;
+            assert!(
+                width > 10.0
+                    && height > 10.0
+                    && x + width <= 720.0
+                    && y + height <= 480.0
+                    && control.visible[2] + 0.5 >= width
+                    && control.visible[3] + 0.5 >= height,
+                "{key} does not fit: {:?} visible {:?}",
+                control.rect,
+                control.visible
+            );
+            if key.starts_with("meetings-export") {
+                screen.press(key);
+                assert!(screen.rt.file_dialog().is_some());
+                screen.rt.resolve_file_dialog(None).unwrap();
+                screen.settle();
+            } else if key == "meetings-delete" {
+                screen.press(key);
+                assert!(screen.has("confirm-delete-meeting"));
+                screen.press("sheet-cancel");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1457,23 +1903,411 @@ fn meeting_notes_with_models_classify_and_reopen_from_the_japanese_detail() {
     screen.services.refiner().shutdown();
 }
 
+// UI-only input: a real Rune view over a fake recording snapshot and an idle coordinator.
+fn fake_recording(screen: &mut Screen, id: &str, elapsed: u64) {
+    let id = id.to_owned();
+    screen.update(move |main| {
+        main.active_meeting.begin(id.clone());
+        let snapshot = &mut main
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .meetings
+            .as_mut()
+            .unwrap()
+            .snapshot;
+        snapshot.capture_id = Some(id);
+        snapshot.state = murmur_core::meetings::State::Recording;
+        snapshot.elapsed_ms = elapsed;
+        snapshot.levels = [0.30, 0.65];
+    });
+    screen.settle();
+}
+
 #[test]
-fn provisional_caption_toggle_keeps_stop_reachable_without_starting_a_device() {
+fn recording_canvas_keeps_stop_and_sources_visible_in_both_layouts() {
     for japanese in [false, true] {
-        let mut screen = meetings_screen("meetings-preview", true, japanese, SIZE);
-        screen.press("nav-meetings");
-        assert!(!screen.has("meetings-toggle-captions"));
-        // Only the UI has the recording snapshot. A delayed click must not activate
-        // captions over the actual idle coordinator.
-        screen.update(|main| {
-            let view = main.snapshot.as_mut().unwrap().meetings.as_mut().unwrap();
-            view.snapshot.state = murmur_core::meetings::State::Recording;
-        });
-        screen.settle();
-        let (toggle_x, _) = screen.rt.find("meetings-toggle-captions").unwrap();
-        let (stop_x, stop_y) = screen.rt.find("meetings-stop").unwrap();
-        assert!(toggle_x < stop_x && stop_x < SIZE.0 && stop_y < SIZE.1);
-        screen.press("meetings-toggle-captions");
-        assert!(screen.services.meetings().unwrap().preview().is_none());
+        for size in [SIZE, (720.0, 480.0)] {
+            let mut screen = meetings_screen("meetings-preview", true, japanese, size);
+            let id = seed_meeting(&screen, 5);
+            screen.update(move |main| main.meetings_select(Some(id)));
+            screen.press("nav-meetings");
+            assert!(screen.has("meetings-export"));
+            fake_recording(&mut screen, "live-fixture", 74_000);
+            screen.update(|main| {
+                main.snapshot
+                    .as_mut()
+                    .unwrap()
+                    .meetings
+                    .as_mut()
+                    .unwrap()
+                    .snapshot
+                    .warnings = vec![murmur_core::meetings::Warning::SourceLost {
+                    source: murmur_core::meetings::Source::MacAudio,
+                    at_ms: 5_000,
+                }];
+            });
+            screen.settle();
+            assert!(screen.text().contains("1:14"));
+            assert!(screen.has("meetings-memo-editor"));
+            assert!(screen.has("meetings-warning-0"));
+            assert!(!screen.has("meetings-notice"));
+            assert!(!screen.has("meetings-export"));
+            assert!(!screen.text().contains("the local side"));
+            assert!(!screen.has("meetings-toggle-captions"));
+            let transcript = format!("tab-{}", screen.rt.state.t().meetings.active_transcript);
+            screen.press(&transcript);
+            assert!(
+                screen
+                    .text()
+                    .contains(screen.rt.state.t().meetings.active_preview_off)
+            );
+            screen.press("meetings-layout");
+            assert!(screen.has("meetings-live-split"));
+            for key in [
+                "meetings-stop",
+                "meetings-mark",
+                "meetings-hide",
+                "meetings-toggle-captions",
+                "meetings-memo-editor",
+                "meetings-level-mic",
+                "meetings-level-mac",
+            ] {
+                let control = screen
+                    .rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap();
+                let [x, y, w, h] = control.visible;
+                assert!(
+                    w > 0.0 && h > 0.0 && x + w <= size.0 && y + h <= size.1,
+                    "{key}: {control:?}"
+                );
+            }
+            screen.press("meetings-toggle-captions");
+            assert!(
+                screen
+                    .services
+                    .meetings()
+                    .unwrap()
+                    .preview("live-fixture")
+                    .is_none()
+            );
+            // The synthetic snapshot cannot stop or present a confirmation for an idle recorder.
+            screen.press("meetings-stop");
+            assert!(screen.rt.state.confirm().is_none());
+        }
     }
+}
+
+#[test]
+fn meeting_memo_survives_switching_panes_but_only_appears_in_its_own_record() {
+    let mut screen = meetings_screen("meetings-02b-memo", true, true, SIZE);
+    let same = seed_meeting(&screen, 5);
+    let other = seed_meeting(&screen, 4);
+    screen.press("nav-meetings");
+    fake_recording(&mut screen, &same, 74_000);
+    screen.press("meetings-memo-editor");
+    screen
+        .rt
+        .ime(Ime::Preedit("けってい".into(), None, Vec::new()));
+    screen.rt.ime(Ime::Commit("来週レビュー".into()));
+    screen.key(Key::Enter);
+    screen.rt.ime(Ime::Commit("議題を共有する".into()));
+    screen.press("tab-要約");
+    assert!(!screen.has("meetings-memo-editor"));
+    screen.press("tab-文字起こし");
+    screen.press("meetings-layout");
+    assert!(screen.has("meetings-memo-editor"));
+    assert!(screen.text().contains("来週レビュー\n議題を共有する"));
+    screen.press("meetings-hide");
+    // Headless has no window handle. Reopening the private view exercises the same
+    // state-preserving path as the edge after its separate live-generation guard.
+    screen.update(Main::open_private_meetings);
+    fake_recording(&mut screen, &same, 80_000);
+    assert!(screen.has("meetings-live-split"));
+    assert!(screen.text().contains("来週レビュー"));
+    assert!(screen.text().contains("1:20"));
+    screen.press("nav-home");
+    screen.press("nav-meetings");
+    screen.update(move |main| main.meetings_select(Some(other.clone())));
+    assert!(!screen.has("meetings-review-memo"));
+    assert!(!screen.text().contains("来週レビュー"));
+    screen.update(|main| main.meetings_select(Some(same.clone())));
+    assert!(screen.has("meetings-review-memo"));
+    fake_recording(&mut screen, "next-fixture", 1000);
+    assert!(!screen.has("meetings-live-split"));
+    assert!(!screen.text().contains("来週レビュー"));
+}
+
+#[test]
+#[ignore = "requires a GPU; set MURMUR_PREVIEW_DIR to an existing output directory"]
+fn render_meeting_02b_preview() {
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+
+    let out = std::env::var_os("MURMUR_PREVIEW_DIR").expect("preview directory");
+    let out = std::path::PathBuf::from(out);
+    let (w, h) = (980, 660);
+    let mut screen = meetings_screen("meetings-02b-render", true, true, (w as f32, h as f32));
+    screen.press("nav-meetings");
+    fake_recording(&mut screen, "render-fixture", 74_000);
+    screen.press("meetings-memo-editor");
+    screen.rt.ime(Ime::Commit("来週のデモに向けて".into()));
+    screen.key(Key::Enter);
+    screen
+        .rt
+        .ime(Ime::Commit("議題を整理して金曜までに共有する。".into()));
+    let gpu = Gpu::headless();
+    let target = Offscreen::new(&gpu.device, w, h);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    for name in ["Murmur-02B-Rune-Compact.png", "Murmur-02B-Rune-Split.png"] {
+        screen.settle();
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut screen.rt);
+        write_png(&out.join(name), w, h, &target.read(&gpu.device)).unwrap();
+        if !screen.has("meetings-live-split") {
+            screen.press("meetings-layout");
+        }
+    }
+}
+
+#[test]
+fn summary_citation_reveals_its_final_transcript_turn() {
+    use murmur_core::meeting_notes::{Citation, Kind};
+    use murmur_runtime::meetings::notes::Status;
+
+    let mut screen = meetings_screen("meetings-02b-citation", true, false, SIZE);
+    let id = seed_meeting(&screen, 5);
+    screen.press("nav-meetings");
+    screen.update(move |main| {
+        main.meetings_select(Some(id));
+        let detail = main
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .meetings
+            .as_mut()
+            .unwrap()
+            .detail
+            .as_mut()
+            .unwrap();
+        let template = detail.turns[0].clone();
+        detail.turns = (0..19)
+            .map(|i| {
+                let mut turn = template.clone();
+                turn.start_frame = i * 32000;
+                turn.end_frame = turn.start_frame + 16000;
+                turn
+            })
+            .collect();
+        let decision = "We decided to ship.";
+        detail.turns[18].text = decision.to_owned();
+        detail.notes = Status::Ready(vec![Citation {
+            kind: Kind::Decision,
+            turn: 18,
+            bytes: 0..decision.len(),
+        }]);
+    });
+    screen.settle();
+    let visible_height = |screen: &Screen| {
+        screen
+            .rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("meetings-turn-18"))
+            .unwrap()
+            .visible[3]
+    };
+    assert_eq!(visible_height(&screen), 0.0);
+    screen.press("notes-at-18-0");
+    assert!(visible_height(&screen) > 0.0);
+}
+
+#[test]
+fn a_marker_reveals_the_correct_transcript_turn_even_with_search_filtering() {
+    use murmur_core::meetings::{Source, frame_at};
+    use murmur_runtime::adapters::store::TurnRow;
+    let mut screen = meetings_screen("meetings-markers", true, true, SIZE);
+    let id = seed_meeting(&screen, 5);
+    let store = screen.services.store();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let turns: Vec<_> = (0..24)
+        .map(|i| TurnRow {
+            source: Source::MacAudio,
+            start_frame: frame_at(i * 2200),
+            end_frame: frame_at(i * 2200 + 1500),
+            text: if i == 0 {
+                "開発の予定".into()
+            } else {
+                format!("発言 {i} のテスト")
+            },
+        })
+        .collect();
+    store.complete_meeting(&row, &turns).unwrap();
+    screen.press("nav-meetings");
+    screen.press("meetings-search");
+    screen.rt.ime(Ime::Commit("開発".into()));
+    screen.key(Key::Enter);
+    screen.settle();
+    screen.press("meetings-row-0");
+    screen.update(|main| {
+        let detail = main
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .meetings
+            .as_mut()
+            .unwrap()
+            .detail
+            .as_mut()
+            .unwrap();
+        detail.markers = vec![42_000, 59_900];
+    });
+    screen.settle();
+    assert!(!screen.has("meetings-turn-19"));
+    assert!(screen.has("meetings-marker-0"));
+    assert!(screen.text().contains("近くに発言がありません"));
+    screen.press("meetings-marker-0");
+    assert!(screen.rt.state.library.full);
+    let visible = screen
+        .rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("meetings-turn-19"))
+        .expect("the marker reveals its target")
+        .visible;
+    assert!(visible[2] > 0.0 && visible[3] > 0.0, "{visible:?}");
+    screen.update(|main| main.meeting_records_hidden = true);
+    screen.settle();
+    assert!(!screen.has("meetings-marker-0"));
+}
+
+#[test]
+fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
+    let inputs = [
+        TranscriptRow {
+            raw_text: Some("原文の例".to_owned()),
+            ..translated("latest", 1, "processed fixture", "規則適用後の例")
+        },
+        row("older", 2, "second fixture"),
+        row("expired", 3000, "expired fixture"),
+        failed("failed", 0),
+    ];
+    let settings = Settings {
+        onboarding_completed: true,
+        history_retention: murmur_core::settings::HistoryRetention::Days { days: 1 },
+        ..Settings::default()
+    };
+    let mut screen = Screen::sized(
+        "quick-history",
+        settings.clone(),
+        &inputs[..3],
+        (720.0, 480.0),
+    );
+    screen.services.store().insert(&inputs[3]).unwrap();
+    screen.update(Main::load_quick_history);
+    assert!(!screen.has("quick-history-picker"));
+    let enabled = Settings {
+        quick_history_enabled: true,
+        ..settings.clone()
+    };
+    screen.services.replace_settings(enabled.clone());
+    screen.update(|main| main.settings_changed(&enabled));
+    let mut pill = screen.services.pill_state();
+    let idle = pill.clone();
+    pill.view = murmur_core::session::PillView::Delivering;
+    screen.services.set_pill_state(pill);
+    screen.update(Main::load_quick_history);
+    assert!(
+        !screen.has("quick-history-picker"),
+        "do not divert an in-flight paste"
+    );
+    screen.services.set_pill_state(idle);
+    screen.update(Main::load_quick_history);
+    assert!(screen.has("quick-history-picker"));
+    assert!(!screen.has("nav-history"), "do not expose the prior screen");
+    assert!(screen.text().contains("processed fixture"));
+    assert!(!screen.text().contains("expired fixture"));
+    assert!(!screen.has("quick-history-row-2"));
+    screen.press("quick-history-original");
+    assert!(screen.text().contains("原文の例"));
+    screen.press("quick-history-processed");
+    assert!(!screen.text().contains("原文の例"));
+    screen.press("quick-history-row-1");
+    assert!(screen.text().contains("second fixture"));
+    screen.key(Key::Escape);
+    screen.settle();
+    assert!(!screen.has("quick-history-picker"));
+    screen.update(Main::load_quick_history);
+    assert!(screen.has("quick-history-picker"));
+    screen.update(|main| main.settings_changed(&settings));
+    assert!(!screen.has("quick-history-picker"));
+}
+
+#[test]
+fn quick_history_copy_resolves_current_row_and_checks_secure_input_again() {
+    use crate::views::quick_history::Version;
+    let settings = Settings {
+        onboarding_completed: true,
+        quick_history_enabled: true,
+        history_retention: murmur_core::settings::HistoryRetention::Days { days: 1 },
+        ..Settings::default()
+    };
+    let rows = [
+        TranscriptRow {
+            raw_text: Some("原文の例".to_owned()),
+            ..translated("recent", 1, "processed fixture", "規則適用後の例")
+        },
+        row("expired", 3000, "expired"),
+    ];
+    let screen = Screen::new("quick-history-copy", settings, &rows);
+    let clipboard = std::cell::RefCell::new(String::new());
+    let copy = |body: &str| {
+        clipboard.replace(body.to_owned());
+        Ok(())
+    };
+    let evals = std::cell::Cell::new(0);
+    let deny_second = || {
+        let eval = evals.get();
+        evals.set(eval + 1);
+        eval == 1
+    };
+    let f = |id, version| copy_saved_quick_history(&screen.services, id, version, || false, copy);
+    assert!(
+        copy_saved_quick_history(
+            &screen.services,
+            "recent",
+            Version::Original,
+            deny_second,
+            copy
+        )
+        .is_err()
+    );
+    assert_eq!(evals.get(), 2);
+    assert!(clipboard.borrow().is_empty());
+    assert!(f("recent", Version::Original).is_ok());
+    assert_eq!(*clipboard.borrow(), "原文の例");
+    assert!(f("recent", Version::Processed).is_ok());
+    assert_eq!(*clipboard.borrow(), "processed fixture");
+    assert!(f("expired", Version::Processed).is_err());
+    assert!(f("missing-or-deleted", Version::Original).is_err());
+    assert_eq!(*clipboard.borrow(), "processed fixture");
+}
+
+#[test]
+fn private_meeting_return_supersedes_the_quick_history_picker() {
+    let mut screen = meetings_screen("integrated-meeting-return", true, false, SIZE);
+    let mut settings = screen.services.settings().as_ref().clone();
+    settings.quick_history_enabled = true;
+    screen.services.replace_settings(settings.clone());
+    screen.update(|main| main.settings_changed(&settings));
+    screen.press("nav-meetings");
+    assert!(screen.rt.state.showing_meetings());
+    screen.update(Main::load_quick_history);
+    assert!(screen.has("quick-history-picker"));
+    assert!(!screen.rt.state.showing_meetings());
+    screen.update(Main::open_private_meetings);
+    assert!(screen.rt.state.showing_meetings());
+    assert!(!screen.has("quick-history-picker"));
+    assert!(screen.rt.state.meeting_records_hidden);
 }

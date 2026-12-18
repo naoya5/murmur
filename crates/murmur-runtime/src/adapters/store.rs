@@ -20,6 +20,8 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
+use crate::meeting_scratch::MAX_MARKERS;
+
 mod meeting_notes;
 
 /// Append-only. Index N holds the SQL that takes `user_version` N to N + 1. Never edit a shipped entry.
@@ -109,6 +111,13 @@ const MIGRATIONS: &[&str] = &[
         meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
         transcript_hash BLOB NOT NULL,
         citations TEXT NOT NULL
+    );",
+    // Migration 6: local user-placed moments, owned and expired by their parent meeting.
+    "CREATE TABLE meeting_markers (
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL,
+        at_ms INTEGER NOT NULL CHECK (at_ms >= 0),
+        PRIMARY KEY (meeting_id, ordinal)
     );",
 ];
 
@@ -515,6 +524,27 @@ impl Store {
         row.transpose()
     }
 
+    /// Most recent completed dictations eligible for the copy-only history picker.
+    pub fn recent_successes(
+        &self,
+        cutoff_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<TranscriptRow>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(concat!(
+            "SELECT ",
+            columns!(),
+            " FROM transcripts WHERE status = 'ok' AND text IS NOT NULL AND text != ''
+              AND created_at >= ?1 ORDER BY created_at DESC, id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![cutoff_ms, limit], read_row)?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row??);
+        }
+        Ok(result)
+    }
+
     /// Newest first. `query` is a plain substring (empty = everything); `%` and `_` are literal.
     pub fn list(
         &self,
@@ -704,22 +734,48 @@ impl Store {
     /// Commits a finished meeting and its turns in one transaction. Fails if the id exists: a
     /// retry uses [`Store::complete_meeting`].
     pub fn insert_meeting(&self, row: &MeetingRow, turns: &[TurnRow]) -> Result<(), StoreError> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        Self::insert_meeting_on(&tx, row, turns)?;
-        tx.commit()?;
-        Ok(())
+        self.write_meeting(row, turns, &[], false)
     }
 
     /// Replaces a draft with its finished form, in one transaction.
     pub fn complete_meeting(&self, row: &MeetingRow, turns: &[TurnRow]) -> Result<(), StoreError> {
+        self.write_meeting(row, turns, &[], true)
+    }
+
+    /// Atomically writes the record, transcript and local markers. Retry replaces the
+    /// prior snapshot as a unit, so bookmarks are neither lost nor counted twice.
+    pub(crate) fn write_meeting(
+        &self,
+        row: &MeetingRow,
+        turns: &[TurnRow],
+        markers: &[u64],
+        replace: bool,
+    ) -> Result<(), StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM meeting_turns WHERE meeting_id = ?1", [&row.id])?;
-        tx.execute("DELETE FROM meetings WHERE id = ?1", [&row.id])?;
+        if replace {
+            tx.execute("DELETE FROM meetings WHERE id = ?1", [&row.id])?;
+        }
         Self::insert_meeting_on(&tx, row, turns)?;
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO meeting_markers (meeting_id, ordinal, at_ms) VALUES (?1,?2,?3)",
+            )?;
+            for (ordinal, at_ms) in markers.iter().take(MAX_MARKERS).enumerate() {
+                insert.execute(params![row.id, ordinal as i64, to_i64(*at_ms)])?;
+            }
+        }
         tx.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn meeting_markers(&self, id: &str) -> Result<Vec<u64>, StoreError> {
+        let conn = self.conn();
+        let mut read = conn.prepare_cached(
+            "SELECT at_ms FROM meeting_markers WHERE meeting_id = ?1 ORDER BY ordinal LIMIT ?2",
+        )?;
+        let rows = read.query_map(params![id, MAX_MARKERS as i64], |r| Ok(to_u64(r.get(0)?)))?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
     }
 
     fn insert_meeting_on(

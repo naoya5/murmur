@@ -97,6 +97,16 @@ pub fn active_pid() -> Option<i32> {
     Some(app.processIdentifier())
 }
 
+/// The active process and exact bundle identifier, from a single OS snapshot.
+pub fn dictation_identity() -> Option<(i32, String)> {
+    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    let pid = app.processIdentifier();
+    if pid <= 0 || pid == std::process::id() as i32 {
+        return None;
+    }
+    Some((pid, app.bundleIdentifier()?.to_string()))
+}
+
 /// Classify the active app without retaining its identifier. Unlike annotation capture this
 /// never queries an accessible element, reads a title, or tries to bring the app forward.
 pub fn meeting_client() -> Option<murmur_core::meeting_prompt::Client> {

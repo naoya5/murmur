@@ -317,12 +317,15 @@ impl Track {
     }
 
     pub(crate) fn stalled(&self, elapsed: Duration) -> bool {
+        self.stalled_at(elapsed, host_now_ns())
+    }
+
+    fn stalled_at(&self, elapsed: Duration, now_ns: u64) -> bool {
         const TIMEOUT: Duration = Duration::from_secs(3);
         let last = self.shared.last_host_ns.load(Ordering::Relaxed);
         self.shared.failed.load(Ordering::Acquire)
             || (elapsed >= TIMEOUT
-                && (last == 0
-                    || Duration::from_nanos(host_now_ns().saturating_sub(last)) >= TIMEOUT))
+                && (last == 0 || Duration::from_nanos(now_ns.saturating_sub(last)) >= TIMEOUT))
     }
 
     pub(crate) fn first_host_ns(&self) -> u64 {
@@ -687,6 +690,32 @@ mod tests {
             .iter()
             .map(|pair| i16::from_le_bytes(*pair))
             .collect()
+    }
+
+    #[test]
+    fn admitted_silent_callbacks_keep_the_track_healthy_until_the_stall_deadline() {
+        let dir = temp_dir("capture-health");
+        let path = dir.join("mac_audio.pcm");
+        let (mut producer, track) =
+            Track::open(path, 16_000, 1, Box::new(|_| {})).expect("the track opens");
+        let one_second = 1_000_000_000;
+        assert!(!track.stalled_at(Duration::from_secs(2), 3 * one_second));
+        assert!(track.stalled_at(Duration::from_secs(3), 4 * one_second));
+
+        // Only frames admitted after the start count. Quiet PCM is still real data.
+        producer.push(&[0.0; 160], 4 * one_second);
+        assert!(!track.stalled_at(Duration::from_secs(3), 4 * one_second));
+        assert!(!track.stalled_at(Duration::from_secs(5), 7 * one_second - 1));
+        assert!(track.stalled_at(Duration::from_secs(6), 7 * one_second));
+        producer.push(&[0.0; 160], 7 * one_second);
+        assert!(!track.stalled_at(Duration::from_secs(6), 7 * one_second));
+
+        // A track/converter failure is not hidden behind the grace period.
+        producer.set_failed();
+        assert!(track.stalled_at(Duration::from_millis(1), 7 * one_second));
+        let stats = track.stop(Duration::from_secs(5));
+        assert_eq!(stats.frames, 320);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

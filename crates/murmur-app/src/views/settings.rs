@@ -19,16 +19,19 @@ use murmur_core::Language;
 use murmur_core::catalog::CATALOG;
 use murmur_core::settings::{
     ANNOTATIONS_RETENTION_DAYS_RANGE, HistoryRetention, RecordMode, Settings, UiLanguage,
+    valid_meetings_export_folder,
 };
 use murmur_runtime::adapters::audio::{self, InputDevice};
 use murmur_runtime::platform::macos::{Permission, PrivacyPane};
-use rune::{El, Tx, col, row, text};
+use rune::{El, FileDialogOptions, Tx, col, row, text};
 
 use crate::format::{format_attribution, format_bytes};
 use crate::main_window::{ConfirmAction, Main, Tab};
 use crate::theme::{Tokens, space, text as type_};
 use crate::ui::{self, Confirm, Recorded};
 use crate::updater;
+
+mod profiles;
 
 /// The value the microphone dropdown uses for "follow the system".
 const SYSTEM_DEFAULT: &str = "__system_default__";
@@ -97,6 +100,8 @@ pub struct State {
     pub listening: Option<Recorder>,
     /// The days the retention field shows before the setting is switched to "days".
     pub retention_days: u32,
+    profile_bundle: rune::TextEdit,
+    profile_style: murmur_core::settings::DictationStyle,
     /// The input devices, read on the first look at the Recording tab.
     devices: OnceLock<Vec<InputDevice>>,
 }
@@ -108,6 +113,8 @@ impl Default for State {
             open: None,
             listening: None,
             retention_days: 30,
+            profile_bundle: rune::TextEdit::default(),
+            profile_style: Default::default(),
             devices: OnceLock::new(),
         }
     }
@@ -269,7 +276,7 @@ fn general(main: &Main, t: Tokens) -> El {
         UiLanguage::En => 1,
         UiLanguage::Ja => 2,
     };
-    let mut rows = vec![row_plain(
+    let language = row_plain(
         t,
         Some(ui::Icon::Globe),
         "settings-ui-language",
@@ -291,8 +298,8 @@ fn general(main: &Main, t: Tokens) -> El {
                 main.save(move |settings| settings.ui_language = language);
             },
         ),
-    )];
-    rows.push(switch_row(
+    );
+    let mut rows = vec![switch_row(
         t,
         Some(ui::Icon::Power),
         "settings-launch-at-login",
@@ -300,7 +307,7 @@ fn general(main: &Main, t: Tokens) -> El {
         None,
         settings.launch_at_login,
         |settings, on| settings.launch_at_login = on,
-    ));
+    )];
     rows.push(switch_row(
         t,
         Some(ui::Icon::RefreshCw),
@@ -388,7 +395,12 @@ fn general(main: &Main, t: Tokens) -> El {
         .min_h(0.0)
         .gap(space::S4)
         .scroll(rune::ScrollSpec::default())
-        .child(ui::group(t, None, rows))
+        .child(ui::group(
+            t,
+            Some(s.desktop().general_interface),
+            vec![language],
+        ))
+        .child(ui::group(t, Some(s.desktop().general_behavior), rows))
         .child(ui::group(t, Some(s.settings.stats), stats))
 }
 
@@ -749,6 +761,79 @@ fn experimental_groups(main: &Main, t: Tokens) -> Vec<El> {
     vec![ann_group, refine_group, translate_group]
 }
 
+fn meetings_export_folder_row(main: &Main, t: Tokens) -> El {
+    let words = main.t().meetings;
+    let chosen = main.settings().meetings_export_folder.as_deref();
+    let mut buttons = row().gap(space::S2).flex_wrap().child(ui::button_tx(
+        t,
+        "settings-meetings-export-choose",
+        words.export_folder_choose,
+        false,
+        false,
+        move |main: &mut Main, tx| {
+            tx.open_folder(
+                FileDialogOptions {
+                    title: words.export_folder.to_owned(),
+                    directory: main
+                        .settings()
+                        .meetings_export_folder
+                        .as_deref()
+                        .map(Into::into),
+                    ..Default::default()
+                },
+                move |main: &mut Main, answer, _| {
+                    if !main.settings().meetings_enabled {
+                        return;
+                    }
+                    match answer {
+                        Ok(Some(path)) => match path.into_os_string().into_string() {
+                            Ok(folder) if valid_meetings_export_folder(&folder) => {
+                                main.save(move |s| s.meetings_export_folder = Some(folder));
+                            }
+                            _ => main.toast(words.export_error),
+                        },
+                        Ok(None) => {}
+                        Err(_) => main.toast(words.export_error),
+                    }
+                },
+            );
+        },
+    ));
+    if chosen.is_some() {
+        buttons = buttons.child(ui::button(
+            t,
+            "settings-meetings-export-forget",
+            words.export_folder_forget,
+            false,
+            false,
+            |main: &mut Main| main.save(|s| s.meetings_export_folder = None),
+        ));
+    }
+    col()
+        .key("settings-meetings-export-folder")
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S2)
+        .child(
+            text(words.export_folder)
+                .font(type_::BODY_STRONG)
+                .color(t.ink),
+        )
+        .child(
+            text(chosen.unwrap_or(words.export_folder_default))
+                .font(type_::SMALL)
+                .color(t.ink)
+                .wrap(),
+        )
+        .child(
+            text(words.export_folder_help)
+                .font(type_::SMALL)
+                .color(t.ink2)
+                .wrap(),
+        )
+        .child(buttons)
+}
+
 /// The Meetings experiment's switch. Turning it off while a capture or a transcription runs asks
 /// first, because the sheet names what happens to the audio that is already captured.
 fn meetings_group(main: &Main, t: Tokens) -> El {
@@ -786,6 +871,7 @@ fn meetings_group(main: &Main, t: Tokens) -> El {
                 })
             }),
         ));
+        rows.push(meetings_export_folder_row(main, t));
     }
     rows.push(ui::note_row(
         t,
@@ -1000,6 +1086,7 @@ fn output(main: &Main, t: Tokens) -> El {
         .gap(space::S4)
         .scroll(rune::ScrollSpec::default())
         .child(ui::group(t, Some(s.settings.text), rows))
+        .child(profiles::panel(main, t))
 }
 
 /// The Privacy tab: how long the history is kept, the permissions, the data folder.
@@ -1064,6 +1151,15 @@ fn privacy(main: &Main, t: Tokens) -> El {
             ),
         ));
     }
+    retention.push(switch_row(
+        t,
+        Some(ui::Icon::Clock),
+        "settings-quick-history",
+        s.history.quick_history,
+        Some(s.history.quick_history_hint),
+        settings.quick_history_enabled,
+        |settings, enabled| settings.quick_history_enabled = enabled,
+    ));
     let microphone = main
         .snapshot()
         .map(|snapshot| snapshot.permissions.microphone)

@@ -3,7 +3,7 @@
 //! What: the pure rules of the Meetings experiment (V1): the two capture sources and their frame
 //! clock, the one-at-a-time session state machine and the events it accepts, the limits and
 //! retention bounds, the typed warnings and error codes a snapshot carries, the deterministic turn
-//! order and the Markdown the user copies.
+//! order and the Markdown and subtitles the user exports.
 //! Why: a meeting is the first Murmur feature whose capture outlives a dictation (up to an hour,
 //! two sources, a shared clock). The timing rules, the budget arithmetic and the text formatting
 //! must be testable without a device, a database or a window, and the shell must hold no rule of
@@ -13,6 +13,9 @@
 //! Core Audio taps); the scratch folder and manifest are `crates/murmur-runtime/src/meeting_scratch.rs`;
 //! rows are `meetings` / `meeting_turns` in `adapters/store.rs`; the screen is
 //! `crates/murmur-app/src/views/meetings.rs`.
+
+mod subtitles;
+pub use subtitles::SubtitleFormat;
 
 use serde::{Deserialize, Serialize};
 

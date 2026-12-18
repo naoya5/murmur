@@ -112,6 +112,8 @@ pub enum ConfirmAction {
     SetOnboarding(bool),
     /// The user confirmed the two-source scope and participants' consent.
     StartMeeting,
+    /// End only the recording for which the sheet was opened.
+    StopMeeting(murmur_core::meetings::Generation),
     /// Delete one recording and the audio kept for it.
     DeleteMeeting(String),
     /// Turn the Meetings experiment off after the sheet named the outcome.
@@ -136,7 +138,10 @@ pub struct Main {
     snapshot: Option<Snapshot>,
     /// The history screen's own state: its search field, its page and its expanded rows.
     pub history: history::State,
+    pub(crate) quick_history: views::quick_history::Picker,
+    main_window_focused: bool,
     pub library: meetings::Library,
+    pub(crate) active_meeting: meetings::Active,
     /// The dictionary screen's draft entry.
     pub dictionary: dictionary::State,
     /// The models screen's per-model download errors.
@@ -162,6 +167,7 @@ pub struct Main {
     /// A suggestion can be opened during screen sharing. Do not render the library until
     /// the user explicitly shows it or navigates away.
     pub(crate) meeting_records_hidden: bool,
+    meeting_edge: crate::meeting_edge::Edge,
     /// The id of the next toast.
     next_toast: u64,
 }
@@ -212,7 +218,10 @@ impl Main {
             settings,
             snapshot: None,
             history: history::State::default(),
+            quick_history: Default::default(),
+            main_window_focused: false,
             library: meetings::Library::default(),
+            active_meeting: Default::default(),
             dictionary: dictionary::State::default(),
             models: models::State::default(),
             settings_ui: settings::State::default(),
@@ -228,6 +237,7 @@ impl Main {
             haas_enrollment_cancel: None,
             next_toast: 0,
             meeting_records_hidden: false,
+            meeting_edge: Default::default(),
         }
     }
 
@@ -238,7 +248,7 @@ impl Main {
 
     /// The tokens. Murmur's windows are pinned to the dark appearance.
     pub fn tokens(&self) -> Tokens {
-        Tokens::dark()
+        Tokens::desktop()
     }
 
     /// The settings the runtime last published.
@@ -317,6 +327,7 @@ impl Main {
         }
         self.meeting_records_hidden = false;
         self.tab = tab;
+        self.sync_meeting_edge();
         // A screen that reads the runtime shows what it reads now, not what it read at launch.
         self.refresh();
     }
@@ -579,9 +590,16 @@ impl Main {
     pub fn settings_changed(&mut self, settings: &Settings) {
         if !settings.meetings_enabled {
             self.library.clear();
+            self.active_meeting = Default::default();
+        }
+        if !settings.quick_history_enabled
+            || self.settings.history_retention != settings.history_retention
+        {
+            self.close_quick_history();
         }
         self.settings = settings.clone();
         self.strings = crate::i18n::for_ui_language(settings.ui_language);
+        self.sync_meeting_edge();
         // Turning the experiment off hides its row: a window showing it returns to a screen that
         // exists rather than an empty one.
         self.keep_tab_reachable();
@@ -643,6 +661,105 @@ impl Main {
         apply(self, value);
     }
 
+    pub(crate) fn close_quick_history(&mut self) {
+        if !self.quick_history.open {
+            return;
+        }
+        let hide = self.quick_history.return_to_other_app;
+        self.quick_history.close();
+        if hide && let Some(handle) = self.handle() {
+            self.meeting_edge.set_focused(false);
+            handle.hide();
+        }
+        self.sync_meeting_edge();
+    }
+
+    pub(crate) fn quick_history_focus(&mut self, focused: bool, _: &mut rune::Tx) {
+        self.main_window_focused = focused;
+        if !focused {
+            self.close_quick_history();
+        }
+    }
+
+    pub(crate) fn open_quick_history(&mut self) {
+        if self.quick_history.open || murmur_runtime::platform::macos::secure_input_enabled() {
+            return;
+        }
+        self.load_quick_history();
+    }
+
+    fn load_quick_history(&mut self) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let settings = services.settings();
+        use murmur_core::session::PillView;
+        if !settings.quick_history_enabled
+            || !settings.onboarding_completed
+            || !matches!(
+                services.pill_state().view,
+                PillView::Hidden | PillView::Notice { .. }
+            )
+        {
+            return;
+        }
+        self.confirm = None;
+        self.toasts.clear();
+        let ticket = self.quick_history.begin();
+        self.quick_history.return_to_other_app = !self.main_window_focused;
+        self.sync_meeting_edge();
+        if let Some(handle) = self.handle() {
+            handle.open();
+        }
+        self.run(
+            move || {
+                services
+                    .store()
+                    .recent_successes(views::quick_history::cutoff(settings.history_retention), 8)
+                    .map_err(|_| ())
+            },
+            move |main, result| main.quick_history.complete(ticket, result),
+        );
+    }
+
+    pub(crate) fn copy_from_quick_history(
+        &mut self,
+        id: String,
+        version: views::quick_history::Version,
+    ) {
+        if !self.quick_history.open || self.quick_history.pending {
+            return;
+        }
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let ticket = self.quick_history.ticket;
+        self.quick_history.pending = true;
+        self.run(
+            move || {
+                copy_saved_quick_history(
+                    &services,
+                    &id,
+                    version,
+                    murmur_runtime::platform::macos::secure_input_enabled,
+                    |body| murmur_runtime::adapters::output::copy_text(body).map_err(|_| ()),
+                )
+            },
+            move |main, result| {
+                if !main.quick_history.open || main.quick_history.ticket != ticket {
+                    return;
+                }
+                main.quick_history.pending = false;
+                if result.is_ok() {
+                    main.close_quick_history();
+                    main.toast(main.t().common.copied);
+                } else {
+                    main.quick_history.copy_failed = true;
+                }
+            },
+        );
+    }
+
     /// Copies `body` to the clipboard, on a blocking thread, and says so.
     pub fn copy(&mut self, body: &str) {
         let body = body.to_owned();
@@ -671,6 +788,10 @@ impl Main {
     /// Re-reads only the Meetings screen: the snapshot is memory, the turns are one short query.
     /// Called at most a few times a second by `RuneHost::meetings_changed`.
     pub fn meetings_changed(&mut self) {
+        if let Some(id) = self.meetings().and_then(|meetings| meetings.recording_id()) {
+            self.active_meeting.begin(id);
+        }
+        self.sync_meeting_edge();
         let Some(services) = self.services.clone() else {
             return;
         };
@@ -732,13 +853,54 @@ impl Main {
     /// Open the existing notice, not Start. Apply the shield before requesting window
     /// activation; a later snapshot with a selected record must not reveal it.
     pub(crate) fn open_meeting_suggestion(&mut self) {
-        if !self.settings.meetings_enabled || !self.settings.meeting_app_suggestions {
+        if self.settings.meeting_app_suggestions {
+            self.open_private_meetings();
+        }
+    }
+
+    pub(crate) fn meeting_window_focus(&mut self, focused: bool, _: &mut rune::Tx) {
+        self.meeting_edge.set_focused(focused);
+        self.sync_meeting_edge();
+    }
+
+    fn showing_meetings(&self) -> bool {
+        self.tab() == Tab::Meetings && !self.quick_history.open
+    }
+
+    fn sync_meeting_edge(&mut self) {
+        let activity = self
+            .settings
+            .meetings_enabled
+            .then(|| self.meetings().and_then(|m| m.activity()))
+            .flatten();
+        let handle = self.handle();
+        let meetings_tab = self.showing_meetings();
+        self.meeting_edge
+            .sync(handle, activity, meetings_tab, self.strings);
+    }
+
+    pub(crate) fn open_live_meeting(&mut self, expected: murmur_core::meetings::Generation) {
+        use murmur_runtime::meetings::Activity;
+        if matches!(self.meetings().and_then(|m| m.activity()),
+            Some(Activity::Recording { generation, .. }) if expected == generation)
+        {
+            self.open_private_meetings();
+        }
+    }
+
+    /// A tray action can run during screen sharing, even with suggestions switched off.
+    pub(crate) fn open_private_meetings(&mut self) {
+        if !self.settings.meetings_enabled {
             return;
         }
+        // A deliberate live-meeting return takes precedence over this transient picker.
+        // Unlike Escape, this replaces the contents without hiding the window.
+        self.quick_history.close();
         self.dismiss();
         self.toasts.clear();
         self.set_tab(Tab::Meetings);
         self.meeting_records_hidden = true;
+        self.library.clear_handoff();
         self.meetings_changed();
         if let Some(handle) = self.handle() {
             handle.open();
@@ -747,6 +909,7 @@ impl Main {
 
     /// Opening the screen or dismissing this sheet never opens a device.
     pub fn meetings_start(&mut self) {
+        self.library.clear_handoff();
         let strings = self.t();
         let overlay = Confirm {
             key: "confirm-start-meeting",
@@ -757,6 +920,36 @@ impl Main {
             destructive: false,
         };
         self.ask(overlay, ConfirmAction::StartMeeting);
+    }
+
+    /// Hiding is a window action only; keep the current capture and memo intact.
+    pub(crate) fn hide_meeting_window(&mut self) {
+        if let Some(handle) = self.handle() {
+            self.meeting_edge.set_focused(false);
+            self.sync_meeting_edge();
+            handle.hide();
+        }
+    }
+
+    pub(crate) fn confirm_meeting_stop(&mut self, id: &str) {
+        let Some(generation) = self
+            .meetings()
+            .and_then(|meetings| meetings.recording_generation_for(id))
+        else {
+            return;
+        };
+        let s = self.t();
+        self.ask(
+            Confirm {
+                key: "confirm-stop-meeting",
+                title: s.meetings.active_end_title.to_owned(),
+                body: s.meetings.active_end_body.to_owned(),
+                confirm_label: s.meetings.stop.to_owned(),
+                cancel_label: s.common.cancel.to_owned(),
+                destructive: false,
+            },
+            ConfirmAction::StopMeeting(generation),
+        );
     }
 
     /// Stops the live capture (or cancels a start that is still opening).
@@ -775,6 +968,7 @@ impl Main {
 
     /// Asks the runtime which record to show. Details are read on the next refresh.
     pub fn meetings_select(&mut self, id: Option<String>) {
+        self.library.clear_handoff();
         if let Some(meetings) = self.meetings() {
             meetings.select(id);
             self.meetings_changed();
@@ -791,8 +985,12 @@ impl Main {
 
     /// Deletes a record and its audio, after the sheet asked.
     pub fn meetings_delete(&mut self, id: String) {
+        self.library.clear_handoff();
         if let Some(meetings) = self.meetings() {
             meetings.delete(&id);
+            if self.active_meeting.belongs_to(&id) {
+                self.active_meeting = Default::default();
+            }
             // Results can include a recording older than the recent snapshot.
             if self.library.active() {
                 self.search_meetings();
@@ -1246,35 +1444,7 @@ pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
         .key("window")
         .w_full()
         .h_full()
-        // Native Liquid Glass (`NSGlassEffectView` on macOS 26+, popover vibrancy earlier).
-        // Rune skips this element's own fill while the native material is active, so the warm
-        // dark scene tint sits in a dedicated child layer right above it.
-        .system_material(rune::SystemMaterial::Glass)
         .fill(t.page())
-        .child(
-            el().key("scene-tint")
-                .w_full()
-                .h_full()
-                .absolute(0.0, 0.0)
-                .fill(t.page())
-                .a11y_hidden(),
-        )
-        // Ember scene light: one warm amber glow from the top over the native glass.
-        .child(
-            el().key("scene-light")
-                .w_full()
-                .h(220.0)
-                .absolute(0.0, 0.0)
-                .radial_gradient(
-                    [0.58, 0.0],
-                    0.55,
-                    [
-                        (0.0, crate::theme::rgb(255, 148, 60, 0.22)),
-                        (0.75, crate::theme::rgb(255, 148, 60, 0.0)),
-                    ],
-                )
-                .a11y_hidden(),
-        )
         // Drag strip across the overlay titlebar area (macOS traffic lights sit at the top-left).
         .child(
             el().key("titlebar-drag")
@@ -1291,6 +1461,9 @@ pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
                 .font(type_::LEAD)
                 .color(t.ink2),
         );
+    }
+    if main.quick_history.open && main.settings().quick_history_enabled {
+        return root.child(views::quick_history::view(main, t));
     }
     if !main.settings().onboarding_completed {
         root = root.child(onboarding::view(main, t));
@@ -1313,6 +1486,33 @@ pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
     root
 }
 
+/// Copy exactly the requested version of a still-retained dictation, never the preview text.
+fn copy_saved_quick_history(
+    services: &App,
+    id: &str,
+    version: views::quick_history::Version,
+    secure_input: impl Fn() -> bool,
+    copy: impl FnOnce(&str) -> Result<(), ()>,
+) -> Result<(), ()> {
+    use views::quick_history::{cutoff, version_text};
+    if secure_input() {
+        return Err(());
+    }
+    let item = services.store().get(id).map_err(|_| ())?.ok_or(())?;
+    let settings = services.settings();
+    if !settings.quick_history_enabled
+        || item.created_at_ms < cutoff(settings.history_retention)
+        || item.status != murmur_runtime::adapters::store::TranscriptStatus::Ok
+    {
+        return Err(());
+    }
+    let body = version_text(&item, version).ok_or(())?;
+    if secure_input() {
+        return Err(());
+    }
+    copy(body)
+}
+
 /// Runs a confirmed action.
 fn confirm_action(main: &mut Main, action: ConfirmAction) {
     let clip = matches!(action, ConfirmAction::EnrollHaasVoice)
@@ -1331,6 +1531,11 @@ fn confirm_action(main: &mut Main, action: ConfirmAction) {
         ConfirmAction::StartMeeting => {
             if let Some(meetings) = main.meetings() {
                 meetings.start();
+            }
+        }
+        ConfirmAction::StopMeeting(generation) => {
+            if let Some(meetings) = main.meetings() {
+                meetings.stop_recording(generation);
             }
         }
         ConfirmAction::DeleteMeeting(id) => main.meetings_delete(id),
@@ -1354,19 +1559,55 @@ fn shell(main: &Main, t: Tokens) -> El {
         .child(content(main, t))
 }
 
-/// The five navigation rows, matching the original Ember Glass sidebar.
+/// Quiet navigation: focused destinations, grouped by what the user is trying to do.
 fn sidebar(main: &Main, t: Tokens) -> El {
+    let desktop = main.t().desktop();
     let mut column = col()
         .key("sidebar")
+        .role("navigation")
+        .label(desktop.navigation)
         .w(geometry::SIDEBAR_W)
         .h_full()
-        .pt(46.0)
-        .px(space::S3)
+        .pt(40.0)
+        .px(space::S2)
         .pb(space::S3)
-        .gap(3.0);
+        .gap(2.0)
+        .child(
+            row()
+                .key("desktop-brand")
+                .h(32.0)
+                .px(space::S2)
+                .items_center()
+                .gap(space::S2)
+                .child(
+                    el().size(24.0, 24.0)
+                        .radius(radius::SM)
+                        .fill(t.accent_soft)
+                        .center()
+                        .child(ui::icon(ui::Icon::Mic, 13.0, t.accent))
+                        .a11y_hidden(),
+                )
+                .child(text("Murmur").font(type_::BODY_STRONG).color(t.ink)),
+        );
     for tab in Tab::visible(main.shows_meetings_tab()) {
+        if let Some(group) = match tab {
+            Tab::Home => Some(desktop.workspace),
+            Tab::Dictionary => Some(desktop.library),
+            Tab::Settings => Some(desktop.settings_group),
+            _ => None,
+        } {
+            column = column.child(
+                text(group)
+                    .key(format!("desktop-nav-group-{}", tab.key()))
+                    .font(type_::CAPTION)
+                    .color(t.ink3)
+                    .pt(space::S3)
+                    .pb(space::S1)
+                    .px(space::S2),
+            );
+        }
         let selected = main.tab() == tab;
-        let (label, icon_kind) = match tab {
+        let (label, icon) = match tab {
             Tab::Home => (main.t().nav.home, ui::Icon::Home),
             Tab::History => (main.t().nav.history, ui::Icon::History),
             Tab::Meetings => (main.t().nav.meetings, ui::Icon::Mic),
@@ -1374,48 +1615,42 @@ fn sidebar(main: &Main, t: Tokens) -> El {
             Tab::Models => (main.t().nav.models, ui::Icon::Models),
             Tab::Settings => (main.t().nav.settings, ui::Icon::Settings),
         };
-        let icon_color = if selected { t.accent } else { t.ink3 };
-        let icon = ui::icon(icon_kind, 16.0, icon_color);
         let mut item = row()
             .key(tab.key())
-            .role("tab")
-            .label(label.to_owned())
-            .checked(selected)
+            .role("button")
+            .label(label)
             .focusable(true)
             .w_full()
-            .h(34.0)
-            .px(if selected { 14.0 } else { 10.0 })
-            .center_y()
-            .gap(10.0)
-            .radius(radius::CONTROL)
-            .hover(if selected {
-                crate::theme::rgb(38, 30, 25, 0.72)
-            } else {
-                t.fill
-            })
+            .h(32.0)
+            .px(space::S2)
+            .items_center()
+            .gap(space::S2)
+            .radius(radius::SM)
+            .hover(if selected { t.fill_active } else { t.fill })
             .press(t.fill_active)
             .on_press(move |main: &mut Main| main.set_tab(tab));
         if selected {
             item = item
-                .gradient(
-                    crate::theme::rgb(38, 30, 25, 0.64),
-                    crate::theme::rgb(16, 13, 11, 0.56),
-                )
-                .border(1.0, t.glass_edge)
+                .current(rune::Current::Page)
+                .fill(t.fill_hover)
+                .border(1.0, t.hairline)
                 .child(
-                    el().key("nav-indicator")
-                        .size(2.5, 14.0)
-                        .absolute(5.0, 10.0)
-                        .radius(2.0)
+                    el().key("nav-current-marker")
+                        .size(2.0, 14.0)
+                        .absolute(3.0, 9.0)
+                        .radius(1.0)
                         .fill(t.accent)
                         .a11y_hidden(),
                 );
-        } else {
-            item = item.fill(crate::theme::rgb(0, 0, 0, 0.0));
         }
         column = column.child(
-            item.child(icon).child(
-                text(label.to_owned())
+            item.child(ui::icon(
+                icon,
+                15.0,
+                if selected { t.accent } else { t.ink3 },
+            ))
+            .child(
+                text(label)
                     .key("label")
                     .font(if selected {
                         type_::BODY_STRONG
@@ -1427,10 +1662,22 @@ fn sidebar(main: &Main, t: Tokens) -> El {
             ),
         );
     }
-    column
+    column.child(el().grow(1.0)).child(
+        row()
+            .key("desktop-local")
+            .items_center()
+            .gap(space::S1)
+            .px(space::S2)
+            .child(
+                text(desktop.local)
+                    .font(type_::CAPTION)
+                    .color(t.ink3)
+                    .wrap(),
+            ),
+    )
 }
 
-/// The content panel: floats on the ember glass scene, inset from the window edges.
+/// The content canvas is brighter than navigation, with a single quiet outline.
 fn content(main: &Main, t: Tokens) -> El {
     let screen = match main.tab() {
         Tab::Home => home::view(main, t),
@@ -1450,29 +1697,10 @@ fn content(main: &Main, t: Tokens) -> El {
         .pt(space::S5)
         .pb(space::S5)
         .gap(space::S3)
-        .gradient(t.glass_top, t.glass_bottom)
-        .radius(radius::PANEL)
-        .clip_rounded(radius::PANEL)
-        .border(1.0, t.glass_edge)
-        .shadow(16.0, 36.0, t.shadow)
-        // Lit top rim catching the amber scene light.
-        .child(
-            el().key("content-lit-rim")
-                .w_full()
-                .h(1.0)
-                .absolute(0.0, 0.0)
-                .linear_gradient(
-                    90.0,
-                    [
-                        (0.0, crate::theme::rgb(255, 180, 120, 0.0)),
-                        (0.25, crate::theme::rgb(255, 180, 120, 0.45)),
-                        (0.55, crate::theme::rgb(255, 236, 214, 0.85)),
-                        (0.85, crate::theme::rgb(255, 180, 120, 0.45)),
-                        (1.0, crate::theme::rgb(255, 180, 120, 0.0)),
-                    ],
-                )
-                .a11y_hidden(),
-        );
+        .fill(t.glass_top)
+        .radius(radius::SM)
+        .clip_rounded(radius::SM)
+        .border(1.0, t.glass_edge);
     if let Some(banner) = banner_of(main) {
         panel = panel.child(ui::update_banner(
             t,

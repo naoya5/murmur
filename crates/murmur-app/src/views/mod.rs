@@ -11,6 +11,7 @@ pub mod home;
 pub mod meetings;
 pub mod models;
 pub mod onboarding;
+pub(crate) mod quick_history;
 pub mod settings;
 
 use std::sync::Arc;

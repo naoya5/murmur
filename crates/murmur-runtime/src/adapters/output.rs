@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use murmur_core::annotations::PasteTarget;
 use murmur_core::session::{CopyReason, DeliveryOutcome};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
-use objc2_core_graphics::{CGEventFlags, CGEventSource, CGEventSourceStateID};
+use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID};
 use objc2_foundation::NSData;
 
 use crate::adapters::frontmost::{BRING_TO_FRONT_TIMEOUT, FrontApp};
@@ -64,12 +64,21 @@ pub fn copy_text(text: &str) -> Result<(), OutputError> {
 /// thread. If the clipboard itself cannot be written there is no better outcome in the shared
 /// type, so it also reports `Unconfirmed`.
 pub fn deliver(text: &str, opts: DeliverOptions) -> DeliveryOutcome {
+    deliver_with_target(text, opts, None)
+}
+
+/// Profiles never refocus another app. On a focus change, the user may paste manually.
+pub fn deliver_profiled(text: &str, opts: DeliverOptions, pid: i32) -> DeliveryOutcome {
+    deliver_with_target(text, opts, Some(pid))
+}
+
+fn deliver_with_target(text: &str, opts: DeliverOptions, target: Option<i32>) -> DeliveryOutcome {
     let (tx, rx) = mpsc::channel();
     let text = text.to_owned();
     let spawned = std::thread::Builder::new()
         .name("deliver".into())
         .spawn(move || {
-            let _ = tx.send(deliver_blocking(&text, opts));
+            let _ = tx.send(deliver_blocking(&text, opts, target));
         });
     if spawned.is_err() {
         return DeliveryOutcome::Unconfirmed;
@@ -88,7 +97,11 @@ pub fn copy_only(text: &str, reason: CopyReason) -> DeliveryOutcome {
     }
 }
 
-fn deliver_blocking(text: &str, opts: DeliverOptions) -> DeliveryOutcome {
+fn still_targeted(target: Option<i32>, front: impl FnOnce() -> Option<i32>) -> bool {
+    target.is_none_or(|target| front() == Some(target))
+}
+
+fn deliver_blocking(text: &str, opts: DeliverOptions, target: Option<i32>) -> DeliveryOutcome {
     // Decide first, so the previous clipboard is only read when we will paste.
     let skip_reason = if !opts.auto_paste {
         Some(CopyReason::AutoPasteOff)
@@ -96,6 +109,8 @@ fn deliver_blocking(text: &str, opts: DeliverOptions) -> DeliveryOutcome {
         Some(CopyReason::NoAccessibility)
     } else if macos::secure_input_enabled() {
         Some(CopyReason::SecureInput)
+    } else if !still_targeted(target, crate::adapters::frontmost::active_pid) {
+        Some(CopyReason::TargetNotInFront)
     } else {
         None
     };
@@ -112,10 +127,12 @@ fn deliver_blocking(text: &str, opts: DeliverOptions) -> DeliveryOutcome {
     if let Some(reason) = skip_reason {
         return DeliveryOutcome::Copied { reason };
     }
-    if post_cmd_v().is_err() {
-        return DeliveryOutcome::Copied {
-            reason: CopyReason::PasteFailed,
-        };
+    let posted = match target {
+        Some(pid) => post_profiled_cmd_v(pid),
+        None => post_cmd_v().map_err(|_| CopyReason::PasteFailed),
+    };
+    if let Err(reason) = posted {
+        return DeliveryOutcome::Copied { reason };
     }
     if let Some(previous) = previous {
         schedule_restore(text.to_owned(), previous);
@@ -293,6 +310,31 @@ fn schedule_restore(ours: String, previous: String) {
         });
 }
 
+/// Do not route a profile's paste through the global HID stream. Even a focus change
+/// between the final check and the event post cannot redirect these events to a new app.
+fn post_profiled_cmd_v(pid: i32) -> Result<(), CopyReason> {
+    let source =
+        CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok_or(CopyReason::PasteFailed)?;
+    let down =
+        CGEvent::new_keyboard_event(Some(&source), KEY_V, true).ok_or(CopyReason::PasteFailed)?;
+    let up =
+        CGEvent::new_keyboard_event(Some(&source), KEY_V, false).ok_or(CopyReason::PasteFailed)?;
+    if !still_targeted(Some(pid), crate::adapters::frontmost::active_pid) {
+        return Err(CopyReason::TargetNotInFront);
+    }
+    if !macos::accessibility_trusted() {
+        return Err(CopyReason::NoAccessibility);
+    }
+    if macos::secure_input_enabled() {
+        return Err(CopyReason::SecureInput);
+    }
+    for event in [down, up] {
+        CGEvent::set_flags(Some(&event), CGEventFlags::MaskCommand);
+        CGEvent::post_to_pid(pid, Some(&event));
+    }
+    Ok(())
+}
+
 /// Post Cmd+V (key down, key up) to the HID event stream. CGEventPost is thread-safe.
 fn post_cmd_v() -> Result<(), OutputError> {
     use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
@@ -312,6 +354,16 @@ fn post_cmd_v() -> Result<(), OutputError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_paste_requires_the_original_process_at_delivery() {
+        assert!(still_targeted(None, || panic!(
+            "unprofiled delivery needs no focus lookup"
+        )));
+        assert!(still_targeted(Some(42), || Some(42)));
+        assert!(!still_targeted(Some(42), || Some(43)));
+        assert!(!still_targeted(Some(42), || None));
+    }
 
     #[test]
     fn modifier_predicate_covers_the_hotkey_keys_only() {

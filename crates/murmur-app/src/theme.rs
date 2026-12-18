@@ -6,19 +6,35 @@
 //! Why: the main window, the pill and the overlay draw one product, and a second hand-typed copy
 //! of the palette would drift. This module is the source of truth: it was ported value for value
 //! from the React UI's `src/styles.css` `:root` block, which Phase 4B removed.
-//! Where: `crate::ui::*` and `crate::views::*` read it. The main window is pinned to the dark
-//! appearance, as the pill is, so there is one palette and `Cx::system_dark` is not consulted for
-//! it; `ui::kit` builds the `rune-kit` palette for the controls that take one.
+//! Where: desktop views use graphite roles while the recording pill and overlay keep their
+//! warm palette. Both are dark; `ui::kit` maps the chosen roles to Rune's controls.
 
 use rune::Color;
 
-/// An sRGB colour from the tokens' `rgba()` values. Both Murmur windows blend in sRGB, so the
-/// alphas read as CSS writes them.
+/// Legacy warm-palette bytes, passed directly to Rune to preserve the pill's existing paint.
 pub const fn rgb(r: u8, g: u8, b: u8, a: f32) -> Color {
     Color {
         r: r as f32 / 255.0,
         g: g as f32 / 255.0,
         b: b as f32 / 255.0,
+        a,
+    }
+}
+
+/// sRGB design values decoded to Rune's linear RGB channels. Alpha is already linear.
+fn srgb(r: u8, g: u8, b: u8, a: f32) -> Color {
+    let decode = |c: u8| {
+        let c = f32::from(c) / 255.0;
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Color {
+        r: decode(r),
+        g: decode(g),
+        b: decode(b),
         a,
     }
 }
@@ -138,10 +154,12 @@ pub struct Tokens {
     pub shadow: Color,
     /// A dimming scrim behind a sheet.
     pub scrim: Color,
+    card_fill: Color,
+    card_outline: Color,
 }
 
 impl Tokens {
-    /// The one palette: Murmur pins both windows to the dark appearance.
+    /// The existing warm palette for recording and annotation surfaces.
     pub const fn dark() -> Tokens {
         Tokens {
             ink: rgb(255, 247, 238, 0.96),
@@ -170,22 +188,59 @@ impl Tokens {
             scene_tint: rgb(10, 8, 7, 0.42),
             shadow: rgb(0, 0, 0, 0.32),
             scrim: rgb(0, 0, 0, 0.42),
+            card_fill: rgb(255, 240, 225, 0.045),
+            card_outline: rgb(255, 238, 220, 0.09),
         }
     }
 
-    /// The page: the scene tint over the native material.
+    /// Flat, opaque layers keep the main window legible over any wallpaper.
+    pub fn desktop() -> Tokens {
+        static PALETTE: std::sync::LazyLock<Tokens> = std::sync::LazyLock::new(|| Tokens {
+            ink: srgb(239, 240, 244, 1.0),
+            ink2: srgb(177, 181, 193, 1.0),
+            ink3: srgb(154, 161, 177, 1.0),
+            hairline: srgb(117, 126, 148, 0.22),
+            fill: srgb(32, 35, 43, 1.0),
+            fill_hover: srgb(40, 44, 54, 1.0),
+            fill_active: srgb(47, 51, 62, 1.0),
+            well: srgb(19, 21, 26, 1.0),
+            accent: srgb(237, 171, 113, 1.0),
+            accent_hi: srgb(244, 188, 139, 1.0),
+            accent_lo: srgb(220, 145, 90, 1.0),
+            accent_ink: srgb(36, 22, 14, 1.0),
+            accent_soft: srgb(237, 171, 113, 0.14),
+            accent_line: srgb(237, 171, 113, 0.40),
+            accent_glow: srgb(237, 171, 113, 0.0),
+            red: srgb(245, 121, 119, 1.0),
+            yellow: srgb(232, 191, 106, 1.0),
+            green: srgb(119, 207, 159, 1.0),
+            glass_top: srgb(23, 25, 31, 1.0),
+            glass_bottom: srgb(23, 25, 31, 1.0),
+            glass_edge: srgb(110, 122, 148, 0.25),
+            glass_rim: srgb(128, 139, 162, 0.29),
+            glass_solid: srgb(28, 31, 38, 1.0),
+            scene_tint: srgb(16, 18, 23, 1.0),
+            shadow: srgb(0, 0, 0, 0.0),
+            scrim: srgb(0, 0, 0, 0.64),
+            card_fill: srgb(28, 31, 38, 1.0),
+            card_outline: srgb(79, 88, 109, 0.30),
+        });
+        *PALETTE
+    }
+
+    /// The page or outer window layer.
     pub const fn page(self) -> Color {
         self.scene_tint
     }
 
     /// A card's fill, which is plain (not blurred) so a scrolling list repaints cheaply.
     pub const fn card(self) -> Color {
-        rgb(255, 240, 225, 0.045)
+        self.card_fill
     }
 
     /// A card's border.
     pub const fn card_border(self) -> Color {
-        rgb(255, 238, 220, 0.09)
+        self.card_outline
     }
 }
 
@@ -282,5 +337,29 @@ mod tests {
         assert_eq!(Tone::Accent.fill(t), t.accent_soft);
         assert_eq!(Tone::Warn.ink(t), t.yellow);
         assert!(Tone::Default.fill(t).a < Tone::Accent.fill(t).a);
+    }
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+
+    fn contrast(lighter: Color, darker: Color) -> f32 {
+        (lighter.luminance() + 0.05) / (darker.luminance() + 0.05)
+    }
+
+    #[test]
+    fn desktop_palette_keeps_dark_layers_and_readable_text() {
+        let t = Tokens::desktop();
+        assert_eq!(t.page().hex(), "#101217ff");
+        assert!(t.page().luminance() < t.glass_top.luminance());
+        assert!(t.glass_top.luminance() < t.card().luminance());
+        for surface in [t.page(), t.glass_top, t.card(), t.fill_hover, t.fill_active] {
+            for ink in [t.ink, t.ink2, t.ink3] {
+                assert!(contrast(ink, surface) >= 4.5);
+            }
+        }
+        assert!(contrast(t.accent, t.accent_ink) >= 4.5);
+        assert_ne!(Tokens::dark().page(), t.page());
     }
 }

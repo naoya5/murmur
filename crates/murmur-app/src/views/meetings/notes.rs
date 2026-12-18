@@ -150,7 +150,23 @@ pub(super) fn panel(main: &Main, t: Tokens, detail: &Detail, state: State) -> El
                             col()
                                 .w_full()
                                 .gap(space::S1)
-                                .child(text(at).key("notes-at").font(type_::CAPTION).color(t.ink2))
+                                .child({
+                                    let jump_key = format!("meetings-turn-{}", cite.turn);
+                                    ui::button_tx(
+                                        t,
+                                        format!("notes-at-{}-{}", cite.turn, cite.bytes.start),
+                                        at,
+                                        false,
+                                        false,
+                                        move |main: &mut Main, tx| {
+                                            main.library.full = true;
+                                            tx.scroll_into_view_in(
+                                                "meetings-detail",
+                                                jump_key.clone(),
+                                            );
+                                        },
+                                    )
+                                })
                                 .child(
                                     text(quote.to_owned())
                                         .key("notes-quote")

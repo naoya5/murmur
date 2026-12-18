@@ -34,6 +34,9 @@ account, no subscription and no usage limit, and no audio or text ever leaves th
   recording, the audio is kept and can be transcribed again. Press `Esc` to cancel, and `Esc`
   again within 3 seconds to undo the cancel.
 - **Learns your words.** A dictionary teaches it names and terms such as "Claude Code" or "Tauri".
+  For a misrecognized name, choose **History > Correct in dictionary** on the dictation,
+  enter both forms, and save. It applies to future dictation without editing the past entry
+  or learning from edits automatically.
 - **Shows your progress.** A dashboard shows the time you saved, your speaking rate, latency and
   streak.
 
@@ -94,6 +97,10 @@ Murmur asks only for the permissions it uses, right before it uses them:
 If a text field does not accept the paste (password fields and other secure input), Murmur copies
 the text and tells you to press `Cmd + V`.
 
+Enable **Quick history** in **Settings > Privacy** to open a picker of eight recent dictations
+with `Option + Shift + V`. Choose Original or Processed, then Copy and paste yourself. The shortcut
+stays off by default, and does not open the picker when macOS Secure Input is active.
+
 ## Models
 
 You choose and download models in the app. Each download comes from a pinned revision on Hugging
@@ -111,6 +118,27 @@ Face and is verified with SHA-256 before use.
 
 ## Experimental features
 
+### App dictation profiles
+
+In **Settings → Output → App dictation profiles**, enable profiles and enter an app's exact
+macOS bundle ID (for example, `com.apple.TextEdit`). For other apps, replace the path in
+`mdls -raw -name kMDItemCFBundleIdentifier "/Applications/YourApp.app"` with the installed app's
+path. Add a profile and select a style:
+
+- **Plain:** keeps fillers and does not add final punctuation.
+- **Casual:** removes fillers without adding final punctuation.
+- **Polished:** removes fillers, adds final punctuation and honors the global Japanese cleanup
+  switch. Plain and Casual do not use that cleanup model.
+
+The dictionary and base formatting rules still apply. Unmatched apps use global settings.
+Profiles apply to regular and alternate-language dictation, not translation, annotations or
+Meetings. The profile is selected at the start, not when you stop. If the matched process is not
+in front at delivery, Murmur copies the result without refocusing that app or pasting. This is
+off by default, and Murmur only checks a foreground bundle ID when enabled and configured. It
+does not read the screen, window title, website, or focused field for matching. Turning off
+profiles keeps your saved choices but stops looking up matches.
+
+
 These features are off by default. While a feature is off, nothing of it runs: no hotkey, no
 process, no model. Turn them on in **Settings > Recording > Experimental**.
 
@@ -126,18 +154,48 @@ sound checks playback capture before the microphone opens. Use headphones: all M
 including notifications, is recorded separately from the microphone. If the check fails, allow
 system audio recording under **System Settings > Privacy & Security**, then try again.
 
+While a meeting records and its window isn't in focus, a small button on the primary
+display's right edge shows the time. Click it to re-open the live meeting without showing
+previous recordings. It is gone when recording stops.
+
+While recording, the menu bar shows a dot and the elapsed time. A warning replaces
+the dot if a source drops out. Open the menu to see which source stopped or choose
+**Stop meeting and transcribe** without switching windows. **Open Meetings** hides prior
+recordings until you reveal them or leave the tab.
+
+While recording, use **Mark moment** to bookmark an important point (up to 32 per meeting).
+After transcription, select its time under **Marked moments** to jump to a nearby utterance.
+A marker in a gap without nearby speech shows only its time. Markers stay on this Mac, expire
+with their meeting and are not included in transcript exports or CLI/MCP results.
+
 Choose **Stop and transcribe** within an hour. Successful transcription removes the audio.
 After an interruption, re-open Meetings and retry from the audio that made it to disk. Cleanup
 runs when you enable Meetings or launch with it on: unfinished audio older than 24 hours and
 transcripts older than 7 days are removed. Turning Meetings off pauses cleanup; it does not
 erase your recordings.
 
+Open a finished meeting to save the full transcript as Markdown, SRT or WebVTT, even when
+search shows only matching lines. Subtitles use recognition-window times, not word timings.
+Choose a new filename. Saved copies do not expire with the meeting and may sync with your folder.
+
 The language models of cleanup and translation run in a separate helper process (llama.cpp),
 which stops after 5 minutes without use.
+
+In **Settings > Recording > Meetings**, choose a **Markdown save folder** to start the manual
+Save dialog there. Choose the final location each time; the preference never saves automatically.
+Forgetting the folder or disabling Meetings clears the preference, not existing exports.
+Exported copies can sync with the destination and do not expire with the local transcript.
 
 With Meetings on, a separate **Allow CLI and MCP access** switch lets local tools read all
 saved meeting transcripts. A connected agent may send them off this Mac. See the
 [read-only CLI and MCP guide](docs/meetings-cli.md) before enabling it.
+
+To hand off only a relevant part, select a saved meeting and choose **Share excerpt**.
+Enter start and end times up to five minutes apart, review the quoted turns, then choose
+**Copy this excerpt**. A turn that crosses a boundary is omitted, not clipped. The excerpt
+contains no title, notes, audio, or other meetings. No destination is opened or sent anything
+by Murmur. This uses the system clipboard, which clipboard tools may retain; review the words
+and your destination before pasting. CLI and MCP can stay off.
 
 ## Privacy
 

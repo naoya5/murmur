@@ -27,6 +27,9 @@ use murmur_core::Language;
 use murmur_core::meetings::{self, SCHEMA_VERSION, Source, Warning};
 use serde::{Deserialize, Serialize};
 
+/// Maximum number of user-placed bookmarks in one capture.
+pub const MAX_MARKERS: usize = 32;
+
 /// Longest manifest this app writes or reads: a malformed or hostile file is refused, not parsed.
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// Longest a single read of stored frames may be (an hour of one track, clamped by the caller).
@@ -116,6 +119,9 @@ pub struct Manifest {
     #[serde(default)]
     pub warnings: Vec<Warning>,
     pub tracks: Vec<TrackInfo>,
+    /// User-placed bookmarks on the same host clock as the two tracks. No text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    marker_host_ns: Vec<u64>,
 }
 
 impl Manifest {
@@ -131,7 +137,50 @@ impl Manifest {
             stop_reason: None,
             warnings: Vec::new(),
             tracks: Source::ALL.iter().map(|s| TrackInfo::empty(*s)).collect(),
+            marker_host_ns: Vec::new(),
         }
+    }
+
+    pub(crate) fn marker_count(&self) -> usize {
+        self.marker_host_ns.len()
+    }
+
+    pub(crate) fn mark(&mut self, host_ns: u64) -> bool {
+        // The UI shows whole seconds; a rapid double-click should not make duplicate labels.
+        const SPACING_NS: u64 = 1_000_000_000;
+        if host_ns == 0
+            || self.marker_count() >= MAX_MARKERS
+            || self
+                .marker_host_ns
+                .last()
+                .is_some_and(|last| host_ns.saturating_sub(*last) < SPACING_NS)
+        {
+            return false;
+        }
+        self.marker_host_ns.push(host_ns);
+        true
+    }
+
+    /// Translate to the same relative clock as final turns. Keep a marker after the last
+    /// received sample at its real elapsed time; the review may have no nearby turn.
+    pub(crate) fn marker_offsets_ms(&self) -> Vec<u64> {
+        let start = self.audio_origin();
+        if start == 0 {
+            return Vec::new();
+        }
+        self.marker_host_ns
+            .iter()
+            .map(|host_ns| host_ns.saturating_sub(start) / 1_000_000)
+            .filter(|offset| *offset <= meetings::MAX_CAPTURE_MS)
+            .collect()
+    }
+
+    fn audio_origin(&self) -> u64 {
+        self.tracks
+            .iter()
+            .map(|track| track.first_host_ns)
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn track(&self, source: Source) -> TrackInfo {
@@ -155,12 +204,7 @@ impl Manifest {
 
     /// The disk files begin at each source's first callback; turns use the later clock.
     pub fn align(&mut self) {
-        let origin = self
-            .tracks
-            .iter()
-            .map(|track| track.first_host_ns)
-            .max()
-            .unwrap_or(0);
+        let origin = self.audio_origin();
         for track in &mut self.tracks {
             if track.first_host_ns > 0 {
                 track.trim_frames = meetings::frame_at((origin - track.first_host_ns) / 1_000_000)
@@ -268,7 +312,7 @@ impl Scratch {
         if body.len() as u64 > MAX_MANIFEST_BYTES {
             return Err(ScratchError::Manifest);
         }
-        let manifest: Manifest =
+        let mut manifest: Manifest =
             serde_json::from_slice(&body).map_err(|_| ScratchError::Manifest)?;
         if manifest.schema_version > SCHEMA_VERSION
             || manifest.id != id
@@ -283,6 +327,11 @@ impl Scratch {
         {
             return Err(ScratchError::Manifest);
         }
+        // Ignore excess numeric bookmark metadata rather than refusing otherwise usable audio.
+        manifest.marker_host_ns.truncate(MAX_MARKERS);
+        manifest.marker_host_ns.retain(|stamp| *stamp != 0);
+        manifest.marker_host_ns.sort_unstable();
+        manifest.marker_host_ns.dedup();
         Ok(manifest)
     }
 
