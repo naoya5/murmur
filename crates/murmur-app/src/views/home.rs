@@ -105,12 +105,15 @@ fn hero(t: Tokens, main: &Main, dashboard: &Dashboard) -> El {
     }
     let summary = col()
         .key("hero-summary")
-        .w_full()
-        .gap(space::S2)
+        .w(224.0)
+        .grow(1.0)
+        .gap(space::S3)
         .child(
             row()
                 .key("hero-head")
                 .w_full()
+                .flex_wrap()
+                .gap(space::S1)
                 .items_center()
                 .justify_between()
                 .child(
@@ -139,10 +142,11 @@ fn hero(t: Tokens, main: &Main, dashboard: &Dashboard) -> El {
         );
     let chart = col()
         .key("hero-chart")
-        .w_full()
+        .w(304.0)
+        .grow(2.0)
         .gap(space::S2)
-        .padding(space::S4)
-        .radius(radius::CARD)
+        .padding(space::S3)
+        .radius(radius::SM)
         .fill(t.well)
         .border(1.0, t.hairline)
         .child(
@@ -174,15 +178,16 @@ fn hero(t: Tokens, main: &Main, dashboard: &Dashboard) -> El {
             main.home_hover,
             |main: &mut Main, idx: Option<usize>| main.home_hover = idx,
         ));
-    col()
+    row()
         .key("hero")
         .w_full()
+        .items_center()
+        .flex_wrap()
         .gap(space::S4)
         .padding(space::S5)
         .fill(t.card())
         .radius(radius::CARD)
         .border(1.0, t.card_border())
-        .shadow(1.0, 2.0, t.shadow)
         .child(summary)
         .child(chart)
 }
@@ -302,8 +307,13 @@ fn totals(t: Tokens, main: &Main, dashboard: &Dashboard) -> El {
     col()
         .key("home-grid")
         .w_full()
-        .gap(space::S3)
+        .gap(space::S1)
+        .padding(space::S1)
+        .radius(radius::CARD)
+        .fill(t.card())
+        .border(1.0, t.card_border())
         .child(row_top)
+        .child(rune::el().w_full().h(1.0).fill(t.hairline).a11y_hidden())
         .child(row_bottom)
 }
 
@@ -362,15 +372,13 @@ fn stat(
         .min_w(0.0)
         .gap(space::S1)
         .px(space::S4)
-        .py(14.0)
-        .radius(radius::CARD)
-        .fill(t.card())
-        .border(1.0, t.card_border())
+        .py(space::S3)
         .child(
             text(label.to_owned())
                 .key("stat-label")
                 .font(type_::SMALL)
-                .color(t.ink2),
+                .color(t.ink2)
+                .wrap(),
         )
         .child(
             row()
@@ -395,7 +403,8 @@ fn stat(
             text(sub.to_owned())
                 .key("stat-sub")
                 .font(type_::CAPTION)
-                .color(t.ink3),
+                .color(t.ink3)
+                .wrap(),
         );
     }
     card

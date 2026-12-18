@@ -23,6 +23,8 @@ use super::*;
 use crate::i18n;
 use crate::tests::{Scratch, app_on_scratch};
 
+mod desktop;
+
 /// The runtime port, with no shell behind it: every notification and window operation is a no-op.
 struct SilentHost;
 

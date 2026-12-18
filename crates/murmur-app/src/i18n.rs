@@ -641,6 +641,49 @@ pub struct Units {
     pub ms: &'static str,
 }
 
+/// Orientation and grouping labels for the desktop workspace.
+pub struct DesktopText {
+    pub navigation: &'static str,
+    pub workspace: &'static str,
+    pub library: &'static str,
+    pub settings_group: &'static str,
+    pub local: &'static str,
+    pub general_interface: &'static str,
+    pub general_behavior: &'static str,
+    pub search_action: &'static str,
+    pub search_prompt: &'static str,
+}
+
+impl Strings {
+    pub fn desktop(&self) -> DesktopText {
+        if self.locale.tight() {
+            DesktopText {
+                navigation: "Murmur のナビゲーション",
+                workspace: "ワークスペース",
+                library: "ライブラリ",
+                settings_group: "環境設定",
+                local: "音声処理は端末内",
+                general_interface: "表示と言語",
+                general_behavior: "アプリの動作",
+                search_action: "検索",
+                search_prompt: "文字起こしを検索",
+            }
+        } else {
+            DesktopText {
+                navigation: "Murmur navigation",
+                workspace: "Workspace",
+                library: "Library",
+                settings_group: "Preferences",
+                local: "On-device speech processing",
+                general_interface: "Interface",
+                general_behavior: "App behavior",
+                search_action: "Search",
+                search_prompt: "Search transcripts",
+            }
+        }
+    }
+}
+
 /// Every string the Rune window shows, in one language.
 #[derive(Clone, Copy)]
 pub struct Strings {
