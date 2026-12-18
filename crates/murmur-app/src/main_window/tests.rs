@@ -637,6 +637,26 @@ fn haas_loaded_fixture_shows_only_offline_style_and_saves_the_choice() {
 }
 
 #[test]
+fn haas_active_dictation_keeps_legacy_model_badge_for_other_workflows_only() {
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    settings.haas_v15.dictation_enabled = true;
+    let mut screen = Screen::sized("haas-legacy-model-role", settings, &[], (1120.0, 1480.0));
+    screen.press("nav-models");
+    screen.update(|main| {
+        let snapshot = main.snapshot.as_mut().expect("models snapshot");
+        snapshot.haas_ready = true;
+        snapshot.haas_installed = true;
+    });
+    assert!(screen.has("haas-dictation-active"));
+    assert!(screen.text().contains("日本語の音声入力で選択中"));
+    assert!(screen.text().contains("会議・翻訳などで使用中"));
+    assert!(!screen.text().contains("日本語で使用中"));
+}
+
+#[test]
 fn haas_verified_compute_control_saves_cpu_only() {
     let mut settings = Settings {
         onboarding_completed: true,

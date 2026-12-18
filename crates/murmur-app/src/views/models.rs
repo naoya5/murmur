@@ -136,6 +136,20 @@ pub fn view(main: &Main, t: Tokens) -> El {
             )
         };
         let mut rows = vec![ui::note_row(t, "haas-dictation-hint", helper.to_owned())];
+        if enabled && snapshot.haas_ready {
+            rows.insert(
+                0,
+                ui::note_row(
+                    t,
+                    "haas-dictation-active",
+                    label(
+                        "Selected for Japanese dictation",
+                        "日本語の音声入力で選択中",
+                    )
+                    .to_owned(),
+                ),
+            );
+        }
         if enabled && !snapshot.haas_ready {
             rows.push(ui::note_row(
                 t,
@@ -604,7 +618,18 @@ fn model_row(
         let used = info
             .selected_for
             .iter()
-            .map(|language| s.used_for(s.language_name(*language)))
+            .map(|language| {
+                if *language == Language::Ja && main.settings().haas_v15.dictation_enabled {
+                    if ja {
+                        "会議・翻訳などで使用中"
+                    } else {
+                        "Other Japanese workflows"
+                    }
+                    .to_owned()
+                } else {
+                    s.used_for(s.language_name(*language))
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         badges = badges.child(ui::badge(
@@ -692,7 +717,16 @@ fn model_row(
             actions = actions.child(ui::button(
                 t,
                 format!("model-use-{index}"),
-                s.choose_for(s.language_name(language)),
+                if language == Language::Ja && main.settings().haas_v15.dictation_enabled {
+                    if ja {
+                        "会議・翻訳などで使う"
+                    } else {
+                        "Use for other Japanese workflows"
+                    }
+                    .to_owned()
+                } else {
+                    s.choose_for(s.language_name(language))
+                },
                 false,
                 false,
                 move |main: &mut Main| {
