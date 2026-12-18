@@ -244,11 +244,10 @@ fn vocabulary_payload(
 
 impl SpeechEngine for HaasCoreMlEngine {
     fn capabilities(&self) -> EngineCapabilities {
-        // Native streaming must be integrated with recording before the app advertises it.
         EngineCapabilities {
             custom_vocabulary: self.vocabulary,
             prompt_vocabulary: false,
-            streaming: false,
+            streaming: self.streaming,
         }
     }
 
@@ -385,7 +384,7 @@ done
         engine.load(&spec).unwrap();
         assert_eq!(engine.loaded(), Some(ID));
         assert!(engine.capabilities().custom_vocabulary);
-        assert!(!engine.capabilities().streaming);
+        assert!(engine.capabilities().streaming);
         let opts = TranscribeOptions {
             language: Language::Ja,
             vocabulary: Default::default(),

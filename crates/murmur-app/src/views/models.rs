@@ -289,6 +289,13 @@ fn haas_settings(main: &Main, t: Tokens, caps: HaasCapabilities) -> El {
         ));
     }
     if caps.streaming {
+        rows.push(ui::note_row(
+            t, "haas-live-hint",
+            label(
+                "Native live modes process audio during recording. Text is delivered only after Stop; no preview is shown.",
+                "ライブモードは録音中に処理します。テキストの出力は停止後のみで、暫定字幕は表示しません。",
+            ).to_owned(),
+        ));
         let methods = [HaasLive::Off, HaasLive::Stream, HaasLive::Draft];
         rows.push(haas_choice(
             t,
@@ -313,7 +320,7 @@ fn haas_settings(main: &Main, t: Tokens, caps: HaasCapabilities) -> El {
                 t,
                 main,
                 "haas-latency",
-                label("Stream latency", "ストリーミング遅延"),
+                label("Stream context", "ストリームの先読み"),
                 vec![
                     label("Fast · 560 ms", "高速 · 560 ms").into(),
                     label("Balanced · 800 ms", "標準 · 800 ms").into(),

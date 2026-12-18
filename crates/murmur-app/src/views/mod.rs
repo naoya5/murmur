@@ -209,10 +209,10 @@ pub fn load(services: &Arc<App>, page: &PageRequest) -> Snapshot {
         haas_helper: services.haas_helper_available(),
         haas_installed: services.check_haas_bundle(),
         haas_progress: services.models().haas_progress(),
-        // Only the verified offline style and optional dictionary route are exposed.
+        // Capabilities belong to the latest successfully loaded exact helper.
         haas_v15: (haas_ready && haas_loaded).then_some(models::HaasCapabilities {
             intended: true,
-            streaming: false,
+            streaming: services.inference().loaded_haas_live(),
             compute: false,
             vocabulary: services.inference().loaded_haas_vocabulary(),
         }),

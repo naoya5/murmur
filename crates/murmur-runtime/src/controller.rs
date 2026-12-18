@@ -790,28 +790,36 @@ impl Controller {
         {
             self.services.inference().warm(model, vad);
         }
-        let specs = (!annotation && !busy && !haas_selected)
-            .then(|| self.services.model_specs(language))
+        let live_options = settings.haas_v15;
+        let native_live =
+            haas_selected && live_options.live != murmur_core::settings::HaasLive::Off;
+        let specs = (!annotation && !busy && (!haas_selected || native_live))
+            .then(|| self.services.dictation_model_specs(language, haas_selected))
             .flatten();
-        let stream = specs
-            .filter(|(model, _)| model.entry.id != murmur_core::settings::HAAS_V15_COREML_ID)
-            .map(|(model, vad)| {
-                // Warm before the stream starts, overlapping the cold engine work with the user's speech.
+        let stream = specs.map(|(model, vad)| {
+            if !native_live {
+                // Keep the existing VAD-based route for legacy models only.
                 self.services.inference().warm(model.clone(), vad.clone());
-                let id = StreamId(session.0);
-                let vocabulary = scoped_vocabulary(&settings, language);
-                self.services.inference().stream_start(
-                    id,
-                    StreamRequest {
-                        language,
-                        model,
-                        vad,
-                        vocabulary,
-                        cancel: cancel.clone(),
-                    },
-                );
-                id
-            });
+            }
+            let id = StreamId(session.0);
+            let vocabulary = scoped_vocabulary(&settings, language);
+            self.services.inference().stream_start(
+                id,
+                StreamRequest {
+                    haas_live: native_live.then(|| crate::inference::HaasLiveOptions {
+                        method: live_options.live,
+                        latency: live_options.latency,
+                        offline: live_options.offline(),
+                    }),
+                    language,
+                    model,
+                    vad,
+                    vocabulary,
+                    cancel: cancel.clone(),
+                },
+            );
+            id
+        });
         let tap = stream.map(|id| self.services.inference().stream_tap(id));
         self.sessions.insert(
             session,

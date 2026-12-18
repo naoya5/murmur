@@ -599,6 +599,44 @@ fn haas_boost_needs_reported_support_and_japanese_dictionary() {
 }
 
 #[test]
+fn exact_haas_live_capability_allows_stream_and_its_context_to_be_saved() {
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    settings.haas_v15.dictation_enabled = true;
+    let mut screen = Screen::sized("haas-live-controls", settings, &[], (1100.0, 1450.0));
+    screen.press("nav-models");
+    let set_ready = |main: &mut Main| {
+        let snap = main.snapshot.as_mut().expect("models snapshot");
+        snap.haas_ready = true;
+        snap.haas_v15 = Some(views::models::HaasCapabilities {
+            intended: true,
+            streaming: true,
+            compute: false,
+            vocabulary: false,
+        });
+    };
+    screen.update(set_ready);
+    assert!(screen.has("haas-live-hint"));
+    assert!(!screen.has("haas-latency"));
+    screen.press("haas-live-select-trigger");
+    screen.press("option-1");
+    assert_eq!(
+        screen.services.settings().haas_v15.live,
+        murmur_core::settings::HaasLive::Stream
+    );
+    screen.update(set_ready);
+    assert!(screen.has("haas-latency"));
+    screen.press("haas-latency-select-trigger");
+    screen.press("option-0");
+    assert_eq!(
+        screen.services.settings().haas_v15.latency,
+        murmur_core::settings::HaasLatency::Fast
+    );
+}
+
+#[test]
 fn haas_download_row_requires_opt_in_bundle_and_shows_progress_separately_from_selection() {
     let mut screen = Screen::open("haas-download-row", &[]);
     screen.press("nav-models");

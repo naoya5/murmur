@@ -73,8 +73,9 @@ annotations continue to use the separate older Japanese model choice.
 Offline output style appears only after the exact backend loads. An optional
 Japanese-dictionary strength (automatic or 0.25–5.00) appears when the loaded
 helper reports vocabulary capability and the app has Japanese dictionary
-entries. It changes bias, not a forced substitution. Live, compute-device
-and enrollment controls remain hidden. Test official weights, both output modes on the
+entries. It changes bias, not a forced substitution. Native Stream and Draft are also exposed only after the loaded helper reports
+support. They process during recording but deliver text only on Stop; they do
+not show a preview. Compute-device and enrollment controls remain hidden. Test official weights, both output modes on the
 same fixture, exact mode/latency propagation, stream cancellation, voiceprint
 deletion, dictionary boost, and regression coverage for the legacy model.
 
@@ -137,7 +138,23 @@ scratch fixture app with an Info.plist, place that driver at
 outer app. Pass the driver the absolute pinned asset directory under a
 mode-0700 owned parent, then the synthesized Japanese fixture in 16 kHz
 mono float32le. The example checks the specific sentence documented above
-and is not an interactive transcription tool.
+and is not an interactive transcription tool. Add the optional final argument
+`live` to run direct Stream and Draft worker acceptance, feeding the same
+bounded PCM tap as dictation and refusing any offline fallback. It also tests
+cancellation without returning transcript content.
+
+#### Native live acceptance
+
+In the signed Apple Silicon fixture, the official model returned native final
+text through both Stream and Draft without falling back to offline. The exact
+PCM was fed through the production tap; the expected meeting time appeared in
+both final outputs. The third capture was cancelled with no final text.
+Stream took 19.36 s including cold setup and all incremental work (67 ms final
+stage); Draft reused the helper and took 24.22 s of staged work (90 ms final
+stage). These are one synthetic sequence and not real-time latency or
+comparative speed claims. Disk free remained above 3.98 GiB; all scratch
+weights and generated audio were cleaned. No microphone or live Rune window
+was used for this acceptance.
 
 ### Production handoff
 
@@ -158,9 +175,11 @@ and is not an interactive transcription tool.
    capability flags read on successful load. In `App::model_specs` preserve
    exact selected identity; an explicit v1.5 selection that cannot load must
    report that fact, not silently fall back to v1.0. The controller snapshots the
-   offline output style at capture start, and the inference worker applies it only
-   to the v1.5 engine. Live mode does not use the old segmented streaming path.
-   Extend the remaining settings and validation before enabling the UI.
+   offline output style and live method at capture start. The inference worker
+   uses a separate native path for exact v1.5 while the previous Japanese model
+   keeps the existing VAD stream. Final output requires the same PCM as the
+   sealed capture; incomplete or failed native streams retry using exact v1.5
+   offline, unless cancelled. Partial results are not saved or output.
 3. **Wire real controls:** use the separately staged settings schema, expose
    output style/compute/dictionary boost only for the selected, verified
    engine; route `Stream` and `Draft` through the foreground recorder's
