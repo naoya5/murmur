@@ -879,7 +879,10 @@ impl Meetings {
             ];
             let lost = [
                 mic.is_some_and(|m| m.lost() || m.stalled(elapsed)),
-                mac.is_some_and(|m| !m.alive() || m.stalled(elapsed)),
+                // The aggregate device can report a transient error or a stale alive flag
+                // while its tap still delivers valid buffers. The track is the authority:
+                // a converter error is immediate, while missing buffers have a bounded grace.
+                mac.is_some_and(|m| m.stalled(elapsed)),
             ];
             let mut changed = false;
             for (source, first) in Source::ALL.into_iter().zip(clocks) {

@@ -51,8 +51,7 @@ use objc2_core_audio::{
     AudioObjectSetPropertyData, CATapDescription, CATapMuteBehavior,
     kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceIsStackedKey,
     kAudioAggregateDeviceNameKey, kAudioAggregateDeviceTapAutoStartKey,
-    kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey,
-    kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyStreamFormat,
+    kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey, kAudioDevicePropertyStreamFormat,
     kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
     kAudioObjectPropertyScopeInput, kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey,
     kAudioTapPropertyFormat, kAudioTapPropertyUID,
@@ -257,29 +256,6 @@ impl SystemAudio {
     /// The tap's channel count before the downmix.
     pub fn source_channels(&self) -> usize {
         self.channels
-    }
-
-    /// Whether the aggregate device still reports itself alive. A route change that cannot be
-    /// followed shows here, instead of as a quiet track (which would be a silence heuristic).
-    pub fn alive(&self) -> bool {
-        let address = AudioObjectPropertyAddress {
-            mSelector: kAudioDevicePropertyDeviceIsAlive,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain,
-        };
-        let mut alive: u32 = 0;
-        let mut size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
-        let status = unsafe {
-            AudioObjectGetPropertyData(
-                self.aggregate,
-                NonNull::from(&address),
-                0,
-                std::ptr::null(),
-                NonNull::from(&mut size),
-                NonNull::from(&mut alive).cast(),
-            )
-        };
-        status == 0 && alive != 0
     }
 
     /// Stops the device and unwinds ownership in reverse, then seals the track. Idempotent: a
@@ -738,7 +714,6 @@ mod tests {
             .spawn()
             .expect("afplay starts");
         std::thread::sleep(Duration::from_millis(1_800));
-        assert!(capture.alive(), "the aggregate device stayed alive");
         let stats = capture.stop();
         let mut playing = playing;
         let _ = playing.wait();
