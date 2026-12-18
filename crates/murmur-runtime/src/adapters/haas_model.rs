@@ -6,6 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -115,6 +116,25 @@ impl Drop for Stage {
     }
 }
 
+fn private_model_root(root: &Path) -> io::Result<File> {
+    if !root.is_absolute() {
+        return Err(rejected());
+    }
+    let root_handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(root)?;
+    let meta = root_handle.metadata()?;
+    // SAFETY: geteuid is a pure process identity query.
+    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Haas model root must be private",
+        ));
+    }
+    Ok(root_handle)
+}
+
 fn publish(
     source: &Path,
     root: &Path,
@@ -133,18 +153,7 @@ fn publish(
     ) {
         return Err(rejected());
     }
-    let root_handle = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(root)?;
-    let meta = root_handle.metadata()?;
-    // SAFETY: geteuid is a pure process identity query.
-    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Haas model root must be private",
-        ));
-    }
+    let root_handle = private_model_root(root)?;
     if check_space {
         require_space(&root_handle)?;
     }
@@ -200,6 +209,63 @@ fn publish(
 /// and Core ML compilation are deliberately outside this operation.
 pub fn install_verified(source: &Path, root: &Path) -> io::Result<PathBuf> {
     publish(source, root, &pinned()?, true)
+}
+
+const HELPER: &str = "murmur-haas-coreml";
+
+fn helper_candidate(exe: &Path) -> Option<(&Path, PathBuf)> {
+    if !exe.is_absolute() || exe.file_name()? != "murmur-app" {
+        return None;
+    }
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    if macos.file_name()? != "MacOS"
+        || contents.file_name()? != "Contents"
+        || bundle.extension()? != "app"
+    {
+        return None;
+    }
+    // Reject symlinks anywhere within the bundle path we're trusting.
+    if ![bundle, contents, macos]
+        .iter()
+        .all(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+        || !fs::symlink_metadata(contents.join("Info.plist")).is_ok_and(|meta| meta.is_file())
+    {
+        return None;
+    }
+    let helper = macos.join(HELPER);
+    let metadata = fs::symlink_metadata(&helper).ok()?;
+    (metadata.is_file() && metadata.mode() & 0o111 != 0).then_some((bundle, helper))
+}
+
+/// Find the exact helper only inside the running, sealed macOS application bundle.
+/// Call on a blocking worker, not during UI rendering or typing. Does not spawn
+/// the helper or infer any engine capabilities.
+pub fn bundled_helper() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let (bundle, helper) = helper_candidate(&exe)?;
+    Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?
+        .success()
+        .then_some(helper)
+}
+
+/// Resolve the exact pinned directory beneath an app-owned model root and confirm
+/// every asset. Does not start Core ML or advertise any loaded features.
+pub fn verified_installed_model(root: &Path) -> io::Result<PathBuf> {
+    let dir = private_model_root(root)?;
+    let manifest = pinned()?;
+    let path = root.join(manifest.folder);
+    verify(&path)?;
+    drop(dir);
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -274,5 +340,27 @@ mod tests {
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(fs::read_dir(&installed.0).unwrap().count(), 1);
+    }
+    #[test]
+    fn helper_candidate_requires_an_executable_in_exact_bundle_layout() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = Stage::new(&std::env::temp_dir()).unwrap();
+        let bundle = temp.0.join("Murmur.app");
+        let macos = bundle.join("Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        fs::write(bundle.join("Contents/Info.plist"), b"fixture").unwrap();
+        let exe = macos.join("murmur-app");
+        let helper = macos.join(HELPER);
+        fs::write(&helper, b"fixture").unwrap();
+        assert!(helper_candidate(&exe).is_none());
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            helper_candidate(&exe),
+            Some((bundle.as_path(), helper.clone()))
+        );
+        assert!(helper_candidate(&macos.join("another-app")).is_none());
+        fs::rename(&helper, macos.join("alternate")).unwrap();
+        std::os::unix::fs::symlink(macos.join("alternate"), &helper).unwrap();
+        assert!(helper_candidate(&exe).is_none());
     }
 }

@@ -100,7 +100,9 @@ comparative latency remain unverified.
 ### Production handoff
 
 1. **Discover and install:** optional signed helper packaging is in place.
-   Never search `PATH` in a release; accept only the expected bundled location.
+   `haas_model::bundled_helper` resolves the exact executable in the sealed
+   app bundle, not a terminal or PATH fallback. `verified_installed_model`
+   rechecks the pinned assets in the private model root before use.
    `murmur-runtime::adapters::haas_model::install_verified` can now publish a
    local source into an existing app-owned 0700 directory. It checks free
    space, verifies all staged sizes and SHA-256 hashes, and atomically
