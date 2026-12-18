@@ -783,6 +783,84 @@ fn seed_meeting(screen: &Screen, minutes: i64) -> String {
 }
 
 #[test]
+fn meeting_handoff_reviews_one_time_slice_and_never_copies_a_changed_excerpt() {
+    for japanese in [false, true] {
+        let mut screen = meetings_screen("handoff", true, japanese, (980.0, 900.0));
+        let first = seed_meeting(&screen, 6);
+        let second = seed_meeting(&screen, 3);
+        let store = Arc::clone(screen.services.store());
+        let record = store.meeting(&first).unwrap().unwrap();
+        let mut turns = store.meeting_turns(&first).unwrap();
+        turns[1].text = "確認用の発言".into();
+        store.complete_meeting(&record, &turns).unwrap();
+        screen.press("nav-meetings");
+        screen.press("meetings-row-1");
+        screen.press("meetings-handoff-open");
+        assert!(!screen.has("meetings-handoff-copy"));
+        for (key, value) in [
+            ("meetings-handoff-from", "0:02"),
+            ("meetings-handoff-to", "0:03"),
+        ] {
+            screen.press(key);
+            screen.rt.key(KeyEvent {
+                key: Key::Command('a'),
+                mods: rune::Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            });
+            screen.rt.ime(Ime::Commit(value.into()));
+            screen.settle();
+        }
+        screen.press("meetings-handoff-preview");
+        assert!(
+            screen.has("meetings-handoff-copy"),
+            "fixture preview absent: {}",
+            screen.text()
+        );
+        let excerpt = screen
+            .rt
+            .elements()
+            .into_iter()
+            .filter(|element| element.key.as_deref() == Some("meetings-handoff-quote"))
+            .find_map(|element| element.text)
+            .unwrap();
+        assert!(excerpt.contains("確認用の発言"));
+        assert!(!excerpt.contains("the local side"));
+        assert!(!excerpt.contains("the remote side"));
+        turns[1].text = "更新後の発言".into();
+        store.complete_meeting(&record, &turns).unwrap();
+        screen.press("meetings-handoff-copy");
+        assert!(!screen.has("meetings-handoff-copy"));
+        assert!(
+            screen
+                .text()
+                .contains(screen.rt.state.t().meeting_handoff().changed)
+        );
+
+        screen.press("meetings-handoff-preview");
+        assert!(screen.has("meetings-handoff-copy"));
+        screen.update(move |main| main.meetings_select(Some(second)));
+        assert!(!screen.has("meetings-handoff-excerpt"));
+        assert!(!screen.has("meetings-handoff-copy"));
+
+        screen.press("meetings-handoff-open");
+        screen.press("meetings-handoff-preview");
+        assert!(screen.has("meetings-handoff-copy"));
+        screen.update(|main| {
+            let mut settings = main.settings().clone();
+            settings.meeting_app_suggestions = true;
+            main.settings_changed(&settings);
+            main.open_meeting_suggestion();
+        });
+        assert!(!screen.has("meetings-handoff-open"));
+        assert!(!screen.has("meetings-handoff-copy"));
+        screen.press("meeting-show-recordings");
+        assert!(!screen.has("meetings-handoff-excerpt"));
+    }
+}
+
+#[test]
 fn the_sidebar_hides_meetings_while_the_experiment_is_off() {
     let mut screen = Screen::sized(
         "meetings-off",
@@ -1073,6 +1151,79 @@ fn meetings_require_confirmation_and_a_busy_microphone_never_opens_a_second_stre
         );
         assert!(!screen.services.paths().meetings.exists());
     }
+}
+
+#[test]
+fn meetings_save_folder_is_only_a_hint_and_can_be_forgotten() {
+    let mut screen = meetings_screen("meetings-export-folder", true, false, (980.0, 1_300.0));
+    let id = seed_meeting(&screen, 5);
+    let favorite = screen._scratch.path().join("議事録");
+    let elsewhere = screen._scratch.path().join("elsewhere.md");
+    std::fs::create_dir(&favorite).unwrap();
+
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("settings-meetings-export-choose");
+    let (kind, options) = screen.rt.file_dialog().expect("folder chooser");
+    assert_eq!(kind, rune::FileDialogKind::Folder);
+    assert!(options.directory.is_none());
+    screen.rt.resolve_file_dialog(None).unwrap();
+    screen.settle();
+    assert!(screen.services.settings().meetings_export_folder.is_none());
+
+    screen.press("settings-meetings-export-choose");
+    screen
+        .rt
+        .resolve_file_dialog(Some(favorite.clone()))
+        .unwrap();
+    screen.settle();
+    assert_eq!(
+        screen.services.settings().meetings_export_folder.as_deref(),
+        favorite.to_str()
+    );
+    let json = std::fs::read_to_string(&screen.services.paths().settings).unwrap();
+    assert_eq!(
+        Settings::migrate(&json)
+            .unwrap()
+            .meetings_export_folder
+            .as_deref(),
+        favorite.to_str()
+    );
+    assert_eq!(std::fs::read_dir(&favorite).unwrap().count(), 0);
+
+    screen.press("nav-meetings");
+    screen.update(move |main| main.meetings_select(Some(id.clone())));
+    screen.press("meetings-export");
+    let (kind, options) = screen.rt.file_dialog().expect("manual Save dialog");
+    assert_eq!(kind, rune::FileDialogKind::Save);
+    assert_eq!(options.directory.as_ref(), Some(&favorite));
+    screen.rt.resolve_file_dialog(None).unwrap();
+    screen.settle();
+    assert_eq!(std::fs::read_dir(&favorite).unwrap().count(), 0);
+    screen.press("meetings-export");
+    screen
+        .rt
+        .resolve_file_dialog(Some(elsewhere.clone()))
+        .unwrap();
+    screen.settle();
+    assert!(
+        elsewhere.is_file(),
+        "save goes only to the destination confirmed"
+    );
+    assert_eq!(std::fs::read_dir(&favorite).unwrap().count(), 0);
+
+    screen.press("nav-settings");
+    screen.press("settings-meetings-export-forget");
+    assert!(screen.services.settings().meetings_export_folder.is_none());
+    screen.press("settings-meetings-export-choose");
+    screen.rt.resolve_file_dialog(Some(favorite)).unwrap();
+    screen.settle();
+    screen.press("settings-meetings");
+    assert!(screen.services.settings().meetings_export_folder.is_none());
+    assert!(
+        elsewhere.exists(),
+        "forgetting never deletes exported copies"
+    );
 }
 
 #[test]

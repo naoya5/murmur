@@ -115,6 +115,7 @@ fn reset_key(settings: &mut Settings, key: SettingKey) {
             settings.unload_model_after_min = defaults.unload_model_after_min
         }
         SettingKey::Models => settings.models = defaults.models,
+        SettingKey::MeetingsExportFolder => settings.meetings_export_folder = None,
         // Keep the good entries, drop only the broken ones.
         SettingKey::Dictionary => settings.dictionary.retain(|e| !e.written.trim().is_empty()),
         SettingKey::AnnotationsRetentionDays => {
@@ -175,6 +176,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn invalid_markdown_folder_does_not_reset_other_settings() {
+        let dir = temp_dir("invalid-markdown-folder");
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            r#"{"meetings_enabled":true,"sounds":true,"meetings_export_folder":"relative"}"#,
+        )
+        .unwrap();
+        let loaded = load(&path);
+        assert!(!loaded.recovered);
+        assert!(loaded.settings.meetings_enabled);
+        assert!(loaded.settings.sounds);
+        assert!(loaded.settings.meetings_export_folder.is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -147,6 +147,8 @@ pub struct Settings {
     pub meetings_enabled: bool,
     /// Suggest opening Meetings for selected foreground apps. Never starts a recording.
     pub meeting_app_suggestions: bool,
+    /// Starting folder for the manual Meetings Markdown Save dialog. Never authorizes a write.
+    pub meetings_export_folder: Option<String>,
 }
 
 /// Default accelerator of the annotations hotkey.
@@ -193,6 +195,7 @@ impl Default for Settings {
             meetings_agent_access: false,
             meetings_enabled: false,
             meeting_app_suggestions: false,
+            meetings_export_folder: None,
         }
     }
 }
@@ -231,6 +234,7 @@ pub enum SettingKey {
     MeetingsAgentAccess,
     MeetingsEnabled,
     MeetingAppSuggestions,
+    MeetingsExportFolder,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -241,6 +245,16 @@ pub enum SettingsError {
     FutureVersion(u32),
     #[error("invalid value for {key:?}: {reason}")]
     Invalid { key: SettingKey, reason: String },
+}
+
+/// Lexical check only. The native Save panel still owns path resolution and user approval.
+pub fn valid_meetings_export_folder(value: &str) -> bool {
+    let path = std::path::Path::new(value);
+    !value.contains('\0')
+        && path.is_absolute()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
 }
 
 impl Settings {
@@ -297,6 +311,7 @@ impl Settings {
             meetings_agent_access,
             meetings_enabled,
             meeting_app_suggestions,
+            meetings_export_folder,
         } = self;
         let mut keys = Vec::new();
         let mut check = |changed: bool, key: SettingKey| {
@@ -388,6 +403,10 @@ impl Settings {
             *meeting_app_suggestions != new.meeting_app_suggestions,
             SettingKey::MeetingAppSuggestions,
         );
+        check(
+            *meetings_export_folder != new.meetings_export_folder,
+            SettingKey::MeetingsExportFolder,
+        );
         keys
     }
 
@@ -400,6 +419,16 @@ impl Settings {
                 reason: reason.into(),
             })
         };
+        if self
+            .meetings_export_folder
+            .as_deref()
+            .is_some_and(|folder| !valid_meetings_export_folder(folder))
+        {
+            return invalid(
+                SettingKey::MeetingsExportFolder,
+                "must be an absolute folder path",
+            );
+        }
         if self.hotkey.trim().is_empty() {
             return invalid(SettingKey::Hotkey, "empty");
         }
@@ -514,6 +543,9 @@ impl Settings {
         let mut settings: Settings =
             serde_json::from_value(value).map_err(|e| SettingsError::Parse(e.to_string()))?;
         settings.schema_version = SCHEMA_VERSION;
+        if !settings.meetings_enabled {
+            settings.meetings_export_folder = None;
+        }
         Ok(settings)
     }
 }
@@ -581,6 +613,35 @@ mod tests {
 
     /// A change to apply to default settings, and the key it must be reported under.
     type Case = (Box<dyn Fn(&mut Settings)>, SettingKey);
+
+    #[test]
+    fn meetings_export_folder_defaults_to_none_and_rejects_nonabsolute_or_parent_paths() {
+        assert!(
+            Settings::migrate("{}")
+                .unwrap()
+                .meetings_export_folder
+                .is_none()
+        );
+        for path in ["", "relative/path", "/folder/../other", "/nul\0invalid"] {
+            let settings = Settings {
+                meetings_enabled: true,
+                meetings_export_folder: Some(path.to_owned()),
+                ..Settings::default()
+            };
+            assert!(matches!(
+                settings.validate(),
+                Err(SettingsError::Invalid {
+                    key: SettingKey::MeetingsExportFolder,
+                    ..
+                })
+            ));
+        }
+        let disabled =
+            Settings::migrate(r#"{"meetings_enabled":false,"meetings_export_folder":"/chosen"}"#)
+                .unwrap();
+        assert!(!disabled.meetings_enabled);
+        assert!(disabled.meetings_export_folder.is_none());
+    }
 
     // --- model unloading ---
 

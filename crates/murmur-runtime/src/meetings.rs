@@ -519,6 +519,15 @@ impl Meetings {
         }
     }
 
+    /// A deliberate share action must still target the selected, finished recording.
+    /// This reads only the live selection and state, never meeting rows or text.
+    pub fn permits_selected_excerpt(&self, id: &str) -> bool {
+        let inner = self.lock();
+        inner.enabled
+            && inner.machine.state().accepts_start()
+            && inner.selected.as_deref() == Some(id)
+    }
+
     /// One record's turns. The shell calls this on a blocking thread when the selection changes.
     pub fn detail(&self, id: &str) -> Result<Option<Detail>, StoreError> {
         let Some(row) = self.store.meeting(id)? else {
@@ -971,7 +980,10 @@ impl Meetings {
             ];
             let lost = [
                 mic.is_some_and(|m| m.lost() || m.stalled(elapsed)),
-                mac.is_some_and(|m| !m.alive() || m.stalled(elapsed)),
+                // The aggregate device can report a transient error or a stale alive flag
+                // while its tap still delivers valid buffers. The track is the authority:
+                // a converter error is immediate, while missing buffers have a bounded grace.
+                mac.is_some_and(|m| m.stalled(elapsed)),
             ];
             let mut changed = *markers_written != session.manifest.marker_count();
             for (source, first) in Source::ALL.into_iter().zip(clocks) {

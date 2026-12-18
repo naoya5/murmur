@@ -57,6 +57,7 @@ pub fn update(
     // Re-enabling Meetings must not silently resume foreground-app sampling.
     if !next.meetings_enabled {
         next.meeting_app_suggestions = false;
+        next.meetings_export_folder = None;
     }
     next.schema_version = old.schema_version;
     // Re-enabling Meetings must never silently restore agent access.
@@ -417,6 +418,8 @@ fn apply(
         SettingKey::RefineLists => Ok(()),
         // The shell starts or drops its focus sampler after the settings are durable.
         SettingKey::MeetingAppSuggestions => Ok(()),
+        // Only the next manually opened Save panel uses this preference.
+        SettingKey::MeetingsExportFolder => Ok(()),
         // No service to start: standalone clients check the persisted choice on every call.
         SettingKey::MeetingsAgentAccess => Ok(()),
         // Meetings (experimental). The coordinator owns the transition: on, it scans and cleans

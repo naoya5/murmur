@@ -1,8 +1,11 @@
 //! Ephemeral search state, with no transcript cache. A submitted query runs once on the
 //! blocking pool, not per IME composition or on the live meter's refresh path.
 
+use std::path::PathBuf;
+
 use chrono::{DateTime, Local};
 use murmur_core::meetings::Summary;
+use murmur_core::settings::valid_meetings_export_folder;
 use murmur_runtime::meetings::{ExportError, SearchHit, Snapshot};
 use rune::{El, FileDialogOptions, Key, TextEdit, el, row};
 use rune_kit::TextInput;
@@ -17,6 +20,7 @@ pub struct Library {
     generation: u64,
     results: Results,
     pub full: bool,
+    pub(super) handoff: super::handoff::Handoff,
 }
 
 #[derive(Default)]
@@ -33,7 +37,12 @@ impl Library {
         !matches!(self.results, Results::Recent)
     }
 
+    pub fn clear_handoff(&mut self) {
+        self.handoff.clear();
+    }
+
     fn invalidate(&mut self) {
+        self.clear_handoff();
         self.generation = self.generation.wrapping_add(1);
         self.results = Results::Recent;
         self.full = false;
@@ -159,10 +168,16 @@ pub fn export_button(main: &Main, t: Tokens, summary: &Summary) -> El {
         s.meetings.export,
         false,
         summary.turns == 0,
-        move |_: &mut Main, tx| {
+        move |main: &mut Main, tx| {
             let options = FileDialogOptions {
                 title: s.meetings.export_title.to_owned(),
                 file_name: Some(format!("Murmur-{stamp}.md")),
+                directory: main
+                    .settings()
+                    .meetings_export_folder
+                    .as_deref()
+                    .filter(|folder| valid_meetings_export_folder(folder))
+                    .map(PathBuf::from),
                 ..Default::default()
             }
             .filter("Markdown", &["md"]);
