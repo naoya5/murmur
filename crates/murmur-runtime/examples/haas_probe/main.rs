@@ -1,11 +1,13 @@
 //! Explicit developer probe of the real Core ML adapter; not available in the normal app.
 mod bridge;
+mod engine;
 
 use std::path::Path;
 use std::process::ExitCode;
 
-use bridge::Bridge;
-use murmur_core::ports::CancelToken;
+use engine::{EXPERIMENTAL_MODEL, HaasCoreMlEngine};
+use murmur_core::Language;
+use murmur_core::ports::{CancelToken, ModelSpec, SpeechEngine, TranscribeOptions};
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -23,18 +25,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .chunks_exact(4)
         .map(|x| f32::from_le_bytes(x.try_into().expect("four bytes")))
         .collect();
-    let mut bridge = Bridge::start(Path::new(helper))?;
-    let cancel = CancelToken::new();
-    let capabilities = bridge.load(Path::new(model), "cpuAndGPU", &cancel)?;
-    assert_eq!(capabilities.vocabulary, Some(true));
-    assert_eq!(capabilities.enrollment, Some(true));
+    let spec = ModelSpec {
+        entry: &EXPERIMENTAL_MODEL,
+        path: Path::new(model).to_path_buf(),
+    };
     for mode in ["verbatim", "intended"] {
-        let output = bridge.offline(&audio, mode, None, None, &cancel)?;
-        if output.trim().is_empty() {
+        let mut engine = HaasCoreMlEngine::new(Path::new(helper).to_path_buf(), mode);
+        engine.load(&spec)?;
+        assert_eq!(engine.loaded(), Some(EXPERIMENTAL_MODEL.id));
+        assert!(engine.capabilities().custom_vocabulary);
+        assert_eq!(engine.upstream_extra_capabilities(), (true, true));
+        let output = engine.transcribe(
+            &audio,
+            &TranscribeOptions {
+                language: Language::Ja,
+                vocabulary: Default::default(),
+                cancel: CancelToken::new(),
+            },
+        )?;
+        if output.text.trim().is_empty() {
             return Err("no text produced on the synthetic fixture".into());
         }
         // Deliberately do not print recognized text here.
-        println!("{mode}: received {} UTF-8 bytes", output.len());
+        println!("{mode}: received {} UTF-8 bytes", output.text.len());
     }
     Ok(())
 }
