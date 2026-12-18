@@ -110,15 +110,15 @@ fn reset_key(settings: &mut Settings, key: SettingKey) {
         SettingKey::Hotkey => settings.hotkey = defaults.hotkey,
         SettingKey::TypingWpmEn => settings.typing_wpm_en = defaults.typing_wpm_en,
         SettingKey::TypingCpmJa => settings.typing_cpm_ja = defaults.typing_cpm_ja,
+        SettingKey::DictationProfiles => {
+            settings.dictation_profiles.clear();
+            settings.dictation_profiles_enabled = false;
+        }
         SettingKey::HistoryRetention => settings.history_retention = defaults.history_retention,
         SettingKey::UnloadModelAfterMin => {
             settings.unload_model_after_min = defaults.unload_model_after_min
         }
         SettingKey::Models => settings.models = defaults.models,
-        SettingKey::DictationProfiles => {
-            settings.dictation_profiles.clear();
-            settings.dictation_profiles_enabled = false;
-        }
         // Keep the good entries, drop only the broken ones.
         SettingKey::Dictionary => settings.dictionary.retain(|e| !e.written.trim().is_empty()),
         SettingKey::AnnotationsRetentionDays => {
@@ -245,6 +245,11 @@ mod tests {
         let dir = temp_dir("invalid");
         let path = dir.join("settings.json");
         let settings = Settings {
+            dictation_profiles_enabled: true,
+            dictation_profiles: vec![murmur_core::settings::AppDictationProfile {
+                bundle_id: "not a bundle identifier".into(),
+                style: murmur_core::settings::DictationStyle::Casual,
+            }],
             hotkey: "Ctrl+Shift+K".into(),
             typing_wpm_en: 1,                // out of range
             unload_model_after_min: Some(0), // invalid
@@ -261,6 +266,8 @@ mod tests {
             loaded.settings.typing_wpm_en,
             Settings::default().typing_wpm_en
         );
+        assert!(loaded.settings.dictation_profiles.is_empty());
+        assert!(!loaded.settings.dictation_profiles_enabled);
         assert_eq!(loaded.settings.unload_model_after_min, None);
         assert!(loaded.settings.validate().is_ok());
         assert!(path.exists());
