@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use murmur_core::annotations::PasteTarget;
 use murmur_core::session::{CopyReason, DeliveryOutcome};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
-use objc2_core_graphics::{CGEventFlags, CGEventSource, CGEventSourceStateID};
+use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID};
 use objc2_foundation::NSData;
 
 use crate::adapters::frontmost::{BRING_TO_FRONT_TIMEOUT, FrontApp};
@@ -313,15 +313,12 @@ fn schedule_restore(ours: String, previous: String) {
 /// Do not route a profile's paste through the global HID stream. Even a focus change
 /// between the final check and the event post cannot redirect these events to a new app.
 fn post_profiled_cmd_v(pid: i32) -> Result<(), CopyReason> {
-    use core_graphics::event::{CGEvent, CGEventFlags};
-    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
-
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|()| CopyReason::PasteFailed)?;
-    let down = CGEvent::new_keyboard_event(source.clone(), KEY_V, true)
-        .map_err(|()| CopyReason::PasteFailed)?;
+    let source =
+        CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok_or(CopyReason::PasteFailed)?;
+    let down =
+        CGEvent::new_keyboard_event(Some(&source), KEY_V, true).ok_or(CopyReason::PasteFailed)?;
     let up =
-        CGEvent::new_keyboard_event(source, KEY_V, false).map_err(|()| CopyReason::PasteFailed)?;
+        CGEvent::new_keyboard_event(Some(&source), KEY_V, false).ok_or(CopyReason::PasteFailed)?;
     if !still_targeted(Some(pid), crate::adapters::frontmost::active_pid) {
         return Err(CopyReason::TargetNotInFront);
     }
@@ -332,8 +329,8 @@ fn post_profiled_cmd_v(pid: i32) -> Result<(), CopyReason> {
         return Err(CopyReason::SecureInput);
     }
     for event in [down, up] {
-        event.set_flags(CGEventFlags::CGEventFlagCommand);
-        event.post_to_pid(pid);
+        CGEvent::set_flags(Some(&event), CGEventFlags::MaskCommand);
+        CGEvent::post_to_pid(pid, Some(&event));
     }
     Ok(())
 }
