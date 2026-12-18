@@ -70,8 +70,11 @@ The first-run onboarding flow is unchanged.
 The shared inference worker rechecks the helper and pinned artifact and does
 not fall back to speech.cpp on a load failure. Meetings, translation and
 annotations continue to use the separate older Japanese model choice.
-Only the offline output style is offered, and only after the backend loads.
-Live, compute-device, dictionary-boost and enrollment UI remain hidden. Test official weights, both output modes on the
+Offline output style appears only after the exact backend loads. An optional
+Japanese-dictionary strength (automatic or 0.25–5.00) appears when the loaded
+helper reports vocabulary capability and the app has Japanese dictionary
+entries. It changes bias, not a forced substitution. Live, compute-device
+and enrollment controls remain hidden. Test official weights, both output modes on the
 same fixture, exact mode/latency propagation, stream cancellation, voiceprint
 deletion, dictionary boost, and regression coverage for the legacy model.
 
@@ -107,6 +110,12 @@ No voices were recorded. The source weights and synthetic audio were deleted
 from the private scratch directory after the test. Voice conditioning,
 dictionary boost, cancellation with loaded weights, native UI wiring and
 comparative latency remain unverified.
+
+In an additional CPU+GPU check, the official helper accepted a Japanese
+dictionary candidate with an explicit strength of 5.0. Both the baseline and
+boosted result matched on this one sentence; the run does not establish an
+accuracy benefit. The sequence took 13.11 seconds, and the remaining device
+modes were skipped when scratch free space dropped below the 5 GiB start gate.
 
 ### Production worker acceptance
 

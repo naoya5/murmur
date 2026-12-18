@@ -157,7 +157,31 @@ pub struct HaasV15Settings {
     pub vocabulary_boost_quarters: Option<u8>,
 }
 
+/// Settings the offline recognizer actually consumes, frozen for one capture.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HaasOffline {
+    pub output: HaasOutput,
+    pub compute: HaasCompute,
+    boost_quarters: Option<u8>,
+}
+
+impl HaasOffline {
+    pub fn boost(self) -> Option<f32> {
+        self.boost_quarters
+            .filter(|value| (1..=20).contains(value))
+            .map(|value| f32::from(value) / 4.0)
+    }
+}
+
 impl HaasV15Settings {
+    pub fn offline(self) -> HaasOffline {
+        HaasOffline {
+            output: self.output,
+            compute: self.compute,
+            boost_quarters: self.vocabulary_boost_quarters,
+        }
+    }
+
     pub fn boost(self) -> Option<f32> {
         self.vocabulary_boost_quarters.map(|v| f32::from(v) / 4.0)
     }
@@ -1275,6 +1299,10 @@ mod haas_v15_tests {
         for quarters in [1, 20] {
             s.haas_v15.vocabulary_boost_quarters = Some(quarters);
             assert_eq!(s.haas_v15.boost(), Some(f32::from(quarters) / 4.0));
+            assert_eq!(
+                s.haas_v15.offline().boost(),
+                Some(f32::from(quarters) / 4.0)
+            );
             s.validate().unwrap();
             assert_eq!(old.diff(&s), vec![SettingKey::HaasV15]);
             let decoded: Settings =

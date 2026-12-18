@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use murmur_core::Language;
 use murmur_core::ports::{CancelToken, EngineError, ModelSpec};
-use murmur_core::settings::HaasOutput;
+use murmur_core::settings::{HaasOutput, HaasV15Settings};
 use murmur_runtime::adapters::{engine, haas_engine::EXPERIMENTAL_MODEL};
 use murmur_runtime::inference::{Inference, TranscribeRequest};
 
@@ -36,21 +36,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
     let start = Instant::now();
-    let output = runtime.block_on(inference.transcribe(TranscribeRequest {
-        haas_output: HaasOutput::Intended,
-        pcm: Arc::new(pcm),
-        language: Language::Ja,
-        model: ModelSpec {
-            entry: &EXPERIMENTAL_MODEL,
-            path: PathBuf::from(model),
-        },
-        vad: ModelSpec {
-            entry: vad_entry,
-            path: PathBuf::new(),
-        },
-        vocabulary: Arc::from([]),
-        cancel: CancelToken::new(),
-    }))?;
+    let output = runtime.block_on(
+        inference.transcribe(TranscribeRequest {
+            haas_offline: HaasV15Settings {
+                output: HaasOutput::Intended,
+                ..Default::default()
+            }
+            .offline(),
+            pcm: Arc::new(pcm),
+            language: Language::Ja,
+            model: ModelSpec {
+                entry: &EXPERIMENTAL_MODEL,
+                path: PathBuf::from(model),
+            },
+            vad: ModelSpec {
+                entry: vad_entry,
+                path: PathBuf::new(),
+            },
+            vocabulary: Arc::from([]),
+            cancel: CancelToken::new(),
+        }),
+    )?;
     if output.model_id != EXPERIMENTAL_MODEL.id || inference.loaded_model() != Some(output.model_id)
     {
         return Err("unexpected loaded model".into());

@@ -209,12 +209,12 @@ pub fn load(services: &Arc<App>, page: &PageRequest) -> Snapshot {
         haas_helper: services.haas_helper_available(),
         haas_installed: services.check_haas_bundle(),
         haas_progress: services.models().haas_progress(),
-        // Only the offline style route is wired end-to-end at this point.
+        // Only the verified offline style and optional dictionary route are exposed.
         haas_v15: (haas_ready && haas_loaded).then_some(models::HaasCapabilities {
             intended: true,
             streaming: false,
             compute: false,
-            vocabulary: false,
+            vocabulary: services.inference().loaded_haas_vocabulary(),
         }),
         dashboard,
         history,

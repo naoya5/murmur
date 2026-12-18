@@ -192,8 +192,9 @@ impl ControllerHandle {
 /// Per-session data that the pure machine does not hold.
 struct SessionCtx {
     language: Language,
-    haas_output: murmur_core::settings::HaasOutput,
+    haas_offline: murmur_core::settings::HaasOffline,
     haas_selected: bool,
+    haas_vocabulary: Option<Arc<[murmur_core::settings::DictionaryEntry]>>,
     spool_path: PathBuf,
     t_hotkey: Instant,
     t_stop: Option<Instant>,
@@ -816,8 +817,9 @@ impl Controller {
             session,
             SessionCtx {
                 language,
-                haas_output: settings.haas_v15.output,
+                haas_offline: settings.haas_v15.offline(),
                 haas_selected,
+                haas_vocabulary: haas_selected.then(|| scoped_vocabulary(&settings, language)),
                 spool_path: spool_path.clone(),
                 t_hotkey: Instant::now(),
                 t_stop: None,
@@ -946,8 +948,9 @@ impl Controller {
         };
         let mut audio_rx = ctx.audio_rx.clone();
         let language = ctx.language;
-        let haas_output = ctx.haas_output;
+        let haas_offline = ctx.haas_offline;
         let haas_selected = ctx.haas_selected;
+        let haas_vocabulary = ctx.haas_vocabulary.clone();
         let cancel = ctx.cancel.clone();
         let stream = ctx.stream;
         let services = self.services.clone();
@@ -979,7 +982,8 @@ impl Controller {
             let result = match pcm {
                 Some(pcm) => {
                     let settings = services.settings();
-                    let vocabulary = scoped_vocabulary(&settings, language);
+                    let vocabulary =
+                        haas_vocabulary.unwrap_or_else(|| scoped_vocabulary(&settings, language));
                     match services.dictation_model_specs(language, haas_selected) {
                         Some((model, vad)) => {
                             // A different v1.5 style restarts the helper even when its ID
@@ -992,7 +996,7 @@ impl Controller {
                             }
                             let budget = backstop_timeout(pcm.len(), loading);
                             let request = TranscribeRequest {
-                                haas_output,
+                                haas_offline,
                                 pcm,
                                 language,
                                 model,

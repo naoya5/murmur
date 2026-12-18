@@ -358,6 +358,14 @@ fn haas_settings(main: &Main, t: Tokens, caps: HaasCapabilities) -> El {
         let values = std::iter::once(label("Automatic", "自動").into())
             .chain((1..=20).map(|q| format!("{:.2}", f32::from(q as u8) / 4.0)))
             .collect();
+        rows.push(ui::note_row(
+            t,
+            "haas-boost-hint",
+            label(
+                "A higher value favors Japanese dictionary entries, but does not force a replacement.",
+                "値を上げると日本語辞書の語句が優先されますが、必ず置き換わるわけではありません。",
+            ).to_owned(),
+        ));
         rows.push(haas_choice(
             t,
             main,

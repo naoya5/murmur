@@ -964,7 +964,7 @@ mod tests {
                 Language::En => catalog::DEFAULT_EN_MODEL,
             };
             TranscribeRequest {
-                haas_output: Default::default(),
+                haas_offline: Default::default(),
                 pcm,
                 language,
                 model: spec(model),

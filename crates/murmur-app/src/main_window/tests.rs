@@ -557,6 +557,48 @@ fn haas_loaded_fixture_shows_only_offline_style_and_saves_the_choice() {
 }
 
 #[test]
+fn haas_boost_needs_reported_support_and_japanese_dictionary() {
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    settings.haas_v15.dictation_enabled = true;
+    settings.dictionary.push(DictionaryEntry {
+        id: "haas-term".into(),
+        written: "朝霧時報".into(),
+        readings: vec!["あさぎりじほう".into()],
+        scope: DictionaryScope::Ja,
+    });
+    let mut screen = Screen::sized("haas-boost", settings, &[], (1100.0, 1450.0));
+    screen.press("nav-models");
+    let inject = |state: &mut Main, vocabulary| {
+        let snap = state.snapshot.as_mut().expect("models snapshot");
+        snap.haas_ready = true;
+        snap.haas_v15 = Some(views::models::HaasCapabilities {
+            intended: true,
+            streaming: false,
+            compute: false,
+            vocabulary,
+        });
+    };
+    screen.update(|state| inject(state, false));
+    assert!(!screen.has("haas-boost"));
+    screen.update(|state| inject(state, true));
+    assert!(screen.has("haas-boost-hint"));
+    assert!(!screen.has("haas-compute"));
+    screen.press("haas-boost-select-trigger");
+    screen.press("option-1");
+    assert_eq!(
+        screen
+            .services
+            .settings()
+            .haas_v15
+            .vocabulary_boost_quarters,
+        Some(1)
+    );
+}
+
+#[test]
 fn haas_download_row_requires_opt_in_bundle_and_shows_progress_separately_from_selection() {
     let mut screen = Screen::open("haas-download-row", &[]);
     screen.press("nav-models");

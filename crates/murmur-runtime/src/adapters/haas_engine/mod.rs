@@ -9,6 +9,7 @@ use murmur_core::ports::{
     CancelToken, EngineCapabilities, EngineError, ModelSpec, RawTranscript, SpeechEngine,
     TranscribeOptions,
 };
+use murmur_core::settings::{HaasCompute, HaasOffline};
 use serde_json::json;
 
 use self::bridge::Bridge;
@@ -49,6 +50,8 @@ pub struct HaasCoreMlEngine {
     streaming: bool,
     enrollment: bool,
     mode: &'static str,
+    compute_units: &'static str,
+    boost: Option<f32>,
     bundled: bool,
     load_cancel: CancelToken,
 }
@@ -62,13 +65,15 @@ impl HaasCoreMlEngine {
             streaming: false,
             enrollment: false,
             mode,
+            compute_units: "cpuAndGPU",
+            boost: None,
             bundled: false,
             load_cancel: CancelToken::new(),
         }
     }
 
     pub(crate) fn bundled(
-        output: murmur_core::settings::HaasOutput,
+        options: HaasOffline,
         load_cancel: CancelToken,
     ) -> Result<Self, EngineError> {
         if !cfg!(target_arch = "aarch64") || !crate::platform::macos::meetings_supported() {
@@ -79,10 +84,16 @@ impl HaasCoreMlEngine {
         let helper = haas_model::bundled_helper().ok_or_else(|| {
             EngineError::Other("verified bundled Haas Core ML helper unavailable".into())
         })?;
-        let mut engine = Self::new(helper, mode_name(output));
+        let mut engine = Self::new(helper, mode_name(options.output)).configured(options);
         engine.bundled = true;
         engine.load_cancel = load_cancel;
         Ok(engine)
+    }
+
+    fn configured(mut self, options: HaasOffline) -> Self {
+        self.compute_units = compute_name(options.compute);
+        self.boost = options.boost();
+        self
     }
 
     pub fn upstream_extra_capabilities(&self) -> (bool, bool) {
@@ -96,6 +107,45 @@ fn mode_name(output: murmur_core::settings::HaasOutput) -> &'static str {
         HaasOutput::Verbatim => "verbatim",
         HaasOutput::Intended => "intended",
     }
+}
+
+fn compute_name(compute: HaasCompute) -> &'static str {
+    match compute {
+        HaasCompute::CpuAndGpu => "cpuAndGPU",
+        HaasCompute::CpuAndNeuralEngine => "cpuAndNeuralEngine",
+        HaasCompute::CpuOnly => "cpuOnly",
+        HaasCompute::All => "all",
+    }
+}
+
+fn vocabulary_payload(
+    entries: &[murmur_core::settings::DictionaryEntry],
+) -> Option<serde_json::Value> {
+    // The helper enforces per-term limits. Reserve room for worst-case escaped
+    // dictionary text while leaving the largest allowed PCM frame below its cap.
+    const MAX_WIRE_DICTIONARY: usize = 96 * 1024;
+    let mut wire = 2;
+    let mut words = Vec::new();
+    for entry in entries {
+        if words.len() == 500 {
+            break;
+        }
+        if entry.written.trim().is_empty()
+            || entry.written.len() > 256
+            || entry.readings.len() > 16
+            || entry.readings.iter().any(|read| read.len() > 256)
+        {
+            continue;
+        }
+        let word = json!({"written": entry.written, "readings": entry.readings});
+        let size = word.to_string().len() + 1;
+        if wire + size > MAX_WIRE_DICTIONARY {
+            break;
+        }
+        wire += size;
+        words.push(word);
+    }
+    (!words.is_empty()).then_some(serde_json::Value::Array(words))
 }
 
 impl SpeechEngine for HaasCoreMlEngine {
@@ -131,7 +181,7 @@ impl SpeechEngine for HaasCoreMlEngine {
             }
         }
         let mut child = Bridge::start(&self.helper)?;
-        let reply = child.load(&model.path, "cpuAndGPU", &self.load_cancel)?;
+        let reply = child.load(&model.path, self.compute_units, &self.load_cancel)?;
         self.vocabulary = reply.vocabulary.unwrap_or(false);
         self.streaming = reply.streaming.unwrap_or(false);
         self.enrollment = reply.enrollment.unwrap_or(false);
@@ -156,22 +206,16 @@ impl SpeechEngine for HaasCoreMlEngine {
                 "Haas v1.5 only recognizes Japanese".into(),
             ));
         }
-        let words = (self.vocabulary && !opts.vocabulary.is_empty()).then(|| {
-            json!(
-                opts.vocabulary
-                    .iter()
-                    .map(|w| json!({
-                        "written": w.written,
-                        "readings": w.readings,
-                    }))
-                    .collect::<Vec<_>>()
-            )
-        });
+        let words = self
+            .vocabulary
+            .then(|| vocabulary_payload(&opts.vocabulary))
+            .flatten();
+        let boost = words.as_ref().and(self.boost);
         let result = self.child.as_mut().ok_or(EngineError::NotLoaded)?.offline(
             pcm,
             self.mode,
             words,
-            None,
+            boost,
             &opts.cancel,
         );
         if result.is_err() {
@@ -208,8 +252,10 @@ mod tests {
             fs::write(&helper, r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
-    *'"op":"load"'*) printf '%s\n' '{"ok":true,"modes":["verbatim","intended"],"streaming":true,"enrollment":true,"vocabulary":true}' ;;
-    *'"mode":"intended"'*'"op":"transcribe"'*) printf '%s\n' '{"ok":true,"text":"整文"}' ;;
+    *'"computeUnits":"cpuOnly"'*'"op":"load"'*) printf '%s\n' '{"ok":true,"modes":["verbatim","intended"],"streaming":true,"enrollment":true,"vocabulary":true}' ;;
+    *'"computeUnits":"cpuAndGPU"'*'"op":"load"'*) printf '%s\n' '{"ok":true,"modes":["verbatim","intended"],"streaming":true,"enrollment":true,"vocabulary":true}' ;;
+    *'"alpha":1.25'*'"mode":"intended"'*'"op":"transcribe"'*'"written":"朝霧時報"'*) printf '%s\n' '{"ok":true,"text":"辞書を受け取った"}' ;;
+    *'"alpha":null'*'"mode":"intended"'*'"op":"transcribe"'*'"words":null'*) printf '%s\n' '{"ok":true,"text":"整文"}' ;;
     *) printf '%s\n' '{"ok":false,"error":"invalid"}' ;;
   esac
 done
@@ -263,5 +309,67 @@ done
             Err(EngineError::Unsupported(_))
         ));
         assert_eq!(engine.loaded(), None);
+    }
+    #[test]
+    fn offline_compute_dictionary_and_quarter_strength_reach_swift_protocol() {
+        use murmur_core::settings::{
+            DictionaryEntry, DictionaryScope, HaasOutput, HaasV15Settings,
+        };
+        let fixture = Fixture::new();
+        let options = HaasV15Settings {
+            output: HaasOutput::Intended,
+            compute: HaasCompute::CpuOnly,
+            vocabulary_boost_quarters: Some(5),
+            ..Default::default()
+        }
+        .offline();
+        let mut engine = HaasCoreMlEngine::new(fixture.0.join("helper"), mode_name(options.output))
+            .configured(options);
+        engine
+            .load(&ModelSpec {
+                entry: &EXPERIMENTAL_MODEL,
+                path: fixture.0.clone(),
+            })
+            .unwrap();
+        let entry = DictionaryEntry {
+            id: "haas-fixture-word".into(),
+
+            written: "朝霧時報".into(),
+            readings: vec!["あしたのかいぎ".into()],
+            scope: DictionaryScope::Ja,
+        };
+        let opts = TranscribeOptions {
+            language: Language::Ja,
+            vocabulary: std::sync::Arc::from([entry]),
+            cancel: CancelToken::new(),
+        };
+        let output = engine.transcribe(&[0.5; 1600], &opts).unwrap();
+        assert_eq!(output.text, "辞書を受け取った");
+        let empty = TranscribeOptions {
+            vocabulary: Default::default(),
+            ..opts
+        };
+        let output = engine.transcribe(&[0.5; 1600], &empty).unwrap();
+        assert_eq!(output.text, "整文");
+    }
+    #[test]
+    fn dictionary_payload_bounds_serialized_size_and_drops_invalid_entries() {
+        use murmur_core::settings::{DictionaryEntry, DictionaryScope};
+        let repeated = DictionaryEntry {
+            id: "escaped".into(),
+            written: "短語".into(),
+            readings: vec!["\u{0001}".repeat(256); 16],
+            scope: DictionaryScope::Ja,
+        };
+        let mut entries = vec![DictionaryEntry {
+            written: "長".repeat(257),
+            ..repeated.clone()
+        }];
+        entries.extend(std::iter::repeat_n(repeated, 500));
+        let words = vocabulary_payload(&entries).unwrap();
+        assert!(words.to_string().len() <= 96 * 1024);
+        let words = words.as_array().unwrap();
+        assert!(!words.is_empty() && words.len() < 500);
+        assert!(words.iter().all(|word| word["written"] == "短語"));
     }
 }

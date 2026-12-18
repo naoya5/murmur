@@ -196,7 +196,7 @@ pub async fn retry(
         .collect();
     let duration_ms = (pcm.len() as u64 * 1000) / u64::from(murmur_core::SAMPLE_RATE_HZ);
     let request = TranscribeRequest {
-        haas_output: Default::default(),
+        haas_offline: Default::default(),
         pcm: Arc::new(pcm),
         language,
         model,

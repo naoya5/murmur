@@ -38,7 +38,7 @@ pub type EngineFactory = fn(Family) -> Box<dyn SpeechEngine>;
 pub type VadFactory = fn(&ModelSpec) -> Result<Box<dyn VoiceDetector>, EngineError>;
 
 pub struct TranscribeRequest {
-    pub haas_output: murmur_core::settings::HaasOutput,
+    pub haas_offline: murmur_core::settings::HaasOffline,
     pub pcm: Arc<Vec<f32>>,
     pub language: Language,
     pub model: ModelSpec,
@@ -226,6 +226,12 @@ enum Job {
     Shutdown(std::sync::mpsc::Sender<()>),
 }
 
+#[derive(Clone, Copy)]
+struct LoadedStatus {
+    id: &'static str,
+    custom_vocabulary: bool,
+}
+
 /// Handle to the inference thread. Cheap to clone.
 #[derive(Clone)]
 pub struct Inference {
@@ -235,7 +241,7 @@ pub struct Inference {
     background: std::sync::mpsc::Sender<Job>,
     preview: Arc<tokio::sync::Semaphore>,
     warm_pending: Arc<AtomicBool>,
-    loaded: Arc<Mutex<Option<&'static str>>>,
+    loaded: Arc<Mutex<Option<LoadedStatus>>>,
     /// When the worker last finished a job: the end of the model's latest use (S5).
     last_used: Arc<Mutex<Instant>>,
     stream_buffer: Arc<Mutex<Option<(StreamId, SharedStreamBuffer)>>>,
@@ -505,7 +511,10 @@ impl Inference {
     }
 
     pub fn loaded_model(&self) -> Option<&'static str> {
-        self.loaded.lock().ok().and_then(|guard| *guard)
+        self.loaded
+            .lock()
+            .ok()
+            .and_then(|guard| guard.map(|status| status.id))
     }
 
     /// How long the model has gone unused: since the worker finished its latest job, such as a
@@ -516,10 +525,19 @@ impl Inference {
             .map(|at| at.elapsed())
             .unwrap_or_default()
     }
+
+    /// True only when the exact loaded v1.5 bridge reports custom vocabulary.
+    pub fn loaded_haas_vocabulary(&self) -> bool {
+        self.loaded.lock().ok().is_some_and(|guard| {
+            guard.is_some_and(|status| {
+                status.id == murmur_core::settings::HAAS_V15_COREML_ID && status.custom_vocabulary
+            })
+        })
+    }
 }
 
 struct LoadedEngine {
-    haas_output: murmur_core::settings::HaasOutput,
+    haas_offline: murmur_core::settings::HaasOffline,
     id: &'static str,
     engine: Box<dyn SpeechEngine>,
     custom_vocabulary: bool,
@@ -556,7 +574,7 @@ struct Worker {
     engine: Option<LoadedEngine>,
     vad: Option<LoadedVad>,
     stream: Option<Stream>,
-    loaded: Arc<Mutex<Option<&'static str>>>,
+    loaded: Arc<Mutex<Option<LoadedStatus>>>,
     warm_pending: Arc<AtomicBool>,
 }
 
@@ -577,6 +595,12 @@ impl Worker {
             }
             Job::Transcribe { req, reply } => {
                 let result = self.transcribe(req);
+                if self.engine.as_ref().is_some_and(|engine| {
+                    engine.id == murmur_core::settings::HAAS_V15_COREML_ID
+                        && engine.engine.loaded().is_none()
+                }) {
+                    self.set_loaded(None);
+                }
                 let _ = reply.send(result);
             }
             Job::DetectRegions { req, reply } => {
@@ -696,9 +720,9 @@ impl Worker {
         Ok(Some(MeetingWindowText { raw, span }))
     }
 
-    fn set_loaded(&self, id: Option<&'static str>) {
+    fn set_loaded(&self, status: Option<LoadedStatus>) {
         if let Ok(mut guard) = self.loaded.lock() {
-            *guard = id;
+            *guard = status;
         }
     }
 
@@ -753,19 +777,19 @@ impl Worker {
     }
 
     fn ensure_model(&mut self, spec: &ModelSpec) -> Result<(), EngineError> {
-        self.ensure_model_with_output(spec, Default::default(), &CancelToken::new())
+        self.ensure_model_offline(spec, Default::default(), &CancelToken::new())
     }
 
-    fn ensure_model_with_output(
+    fn ensure_model_offline(
         &mut self,
         spec: &ModelSpec,
-        haas_output: murmur_core::settings::HaasOutput,
+        haas_offline: murmur_core::settings::HaasOffline,
         load_cancel: &CancelToken,
     ) -> Result<(), EngineError> {
         if self.engine.as_ref().is_some_and(|e| {
             e.id == spec.entry.id
                 && (e.id != murmur_core::settings::HAAS_V15_COREML_ID
-                    || (e.haas_output == haas_output && e.engine.loaded() == Some(e.id)))
+                    || (e.haas_offline == haas_offline && e.engine.loaded() == Some(e.id)))
         }) {
             return Ok(());
         }
@@ -779,7 +803,7 @@ impl Worker {
         let mut engine: Box<dyn SpeechEngine> =
             if spec.entry.id == murmur_core::settings::HAAS_V15_COREML_ID {
                 Box::new(crate::adapters::haas_engine::HaasCoreMlEngine::bundled(
-                    haas_output,
+                    haas_offline,
                     load_cancel.clone(),
                 )?)
             } else {
@@ -795,13 +819,16 @@ impl Worker {
             "model loaded"
         );
         self.engine = Some(LoadedEngine {
-            haas_output,
+            haas_offline,
             id: spec.entry.id,
             engine,
             custom_vocabulary,
             warmed: false,
         });
-        self.set_loaded(Some(spec.entry.id));
+        self.set_loaded(Some(LoadedStatus {
+            id: spec.entry.id,
+            custom_vocabulary,
+        }));
         Ok(())
     }
 
@@ -893,7 +920,7 @@ impl Worker {
         if req.cancel.is_cancelled() {
             return Err(InferenceError::Cancelled);
         }
-        self.ensure_model_with_output(&req.model, req.haas_output, &req.cancel)
+        self.ensure_model_offline(&req.model, req.haas_offline, &req.cancel)
             .map_err(InferenceError::ModelLoad)?;
         if req.cancel.is_cancelled() {
             return Err(InferenceError::Cancelled);
@@ -1462,7 +1489,7 @@ mod tests {
 
     fn request(pcm: Vec<f32>, model: &str) -> TranscribeRequest {
         TranscribeRequest {
-            haas_output: Default::default(),
+            haas_offline: Default::default(),
             pcm: Arc::new(pcm),
             language: Language::Ja,
             model: spec(model),
