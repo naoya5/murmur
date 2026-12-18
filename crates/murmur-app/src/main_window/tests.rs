@@ -410,6 +410,84 @@ fn a_cleaned_row_offers_what_the_rules_wrote() {
 }
 
 #[test]
+fn a_history_correction_requires_an_explicit_dictionary_save() {
+    let settings = Settings {
+        onboarding_completed: true,
+        ui_language: UiLanguage::Ja,
+        ..Settings::default()
+    };
+    let entry = row("misheard", 1, "今週は赤根さんが担当です。");
+    let translation = translated("translated", 2, "An English result", "赤根さんです");
+    let mut screen = Screen::new("dictionary-correction", settings, &[entry, translation]);
+    screen.press("nav-history");
+    assert_eq!(
+        screen
+            .rt
+            .elements()
+            .iter()
+            .filter(|el| el.key.as_deref() == Some("hist-dictionary-correction"))
+            .count(),
+        1,
+        "translated output is not offered as a dictation replacement",
+    );
+    screen.press("hist-dictionary-correction");
+    assert!(screen.has("screen-dictionary"));
+    assert!(screen.rt.state.dictionary.draft.written.text.is_empty());
+    assert!(screen.rt.state.dictionary.draft.reading.text.is_empty());
+    assert_eq!(screen.rt.state.dictionary.draft.scope, DictionaryScope::Ja);
+    screen.press("form-cancel");
+    assert!(screen.services.settings().dictionary.is_empty());
+    screen.press("nav-history");
+    screen.press("hist-dictionary-correction");
+    screen.press("dictionary-written");
+    screen.rt.ime(Ime::Commit("茜さん".into()));
+    screen.settle();
+    screen.press("form-save");
+    assert!(screen.services.settings().dictionary.is_empty());
+    assert!(
+        screen
+            .text()
+            .contains(i18n::JA.dictionary.correction_required)
+    );
+    screen.press("dictionary-reading");
+    screen.rt.ime(Ime::Commit("赤根さん".into()));
+    screen.settle();
+    assert!(screen.services.settings().dictionary.is_empty());
+    screen.press("form-save");
+    let saved = screen.services.settings();
+    let [correction] = saved.dictionary.as_slice() else {
+        panic!("one explicit dictionary entry must be saved");
+    };
+    assert_eq!(correction.written, "茜さん");
+    assert_eq!(correction.readings, ["赤根さん"]);
+    assert_eq!(correction.scope, DictionaryScope::Ja);
+    assert_eq!(
+        murmur_core::text::replace_dictionary("赤根さんです", Language::Ja, &saved.dictionary),
+        "茜さんです",
+    );
+    assert_eq!(
+        murmur_core::text::replace_dictionary("赤根さんです", Language::En, &saved.dictionary),
+        "赤根さんです",
+    );
+    screen.press("nav-history");
+    assert!(screen.text().contains("今週は赤根さんが担当です。"));
+    screen.press("hist-dictionary-correction");
+    screen.press("dictionary-written");
+    screen.rt.ime(Ime::Commit("別の名前".into()));
+    screen.settle();
+    screen.press("dictionary-reading");
+    screen.rt.ime(Ime::Commit("赤根さん".into()));
+    screen.settle();
+    screen.press("form-save");
+    assert_eq!(screen.services.settings().dictionary.len(), 1);
+    assert!(
+        screen
+            .text()
+            .contains(i18n::JA.dictionary.correction_conflict)
+    );
+}
+
+#[test]
 fn the_dictionary_takes_a_japanese_composition_and_adds_an_entry() {
     let settings = Settings {
         onboarding_completed: true,

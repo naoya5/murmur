@@ -139,6 +139,10 @@ With Meetings on, a separate **Allow CLI and MCP access** switch lets local tool
 saved meeting transcripts. A connected agent may send them off this Mac. See the
 [read-only CLI and MCP guide](docs/meetings-cli.md) before enabling it.
 
+To correct a name you just dictated, choose **History > Correct in dictionary** on the dictation.
+Enter the misrecognized form and the correct spelling, then save explicitly. The original
+history stays unchanged, and Murmur never learns from edits automatically.
+
 ## Privacy
 
 Murmur makes exactly two kinds of network request:
