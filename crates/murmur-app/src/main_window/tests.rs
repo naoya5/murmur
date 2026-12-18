@@ -1229,7 +1229,7 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
         },
         row("older", 2, "second fixture"),
         row("expired", 3000, "expired fixture"),
-        failed("failed", 0, "not ready"),
+        failed("failed", 0),
     ];
     let settings = Settings {
         onboarding_completed: true,

@@ -475,6 +475,13 @@ impl Main {
         }
     }
 
+    pub(crate) fn quick_history_focus(&mut self, focused: bool, _: &mut rune::Tx) {
+        self.main_window_focused = focused;
+        if !focused {
+            self.close_quick_history();
+        }
+    }
+
     pub(crate) fn open_quick_history(&mut self) {
         if self.quick_history.open || murmur_runtime::platform::macos::secure_input_enabled() {
             return;
@@ -1437,12 +1444,7 @@ fn banner_of(main: &Main) -> Option<ui::Banner> {
 /// The window's specification: a title, a size and a view. The shell attaches the services with
 /// `App::init`, which is what `AppSpec::init` cannot do (it is a plain `fn`).
 pub fn spec() -> rune::AppSpec<Main> {
-    rune::AppSpec::new("Murmur", SIZE, Main::unstarted, view).on_focus(|main, focused, _| {
-        main.main_window_focused = focused;
-        if !focused {
-            main.close_quick_history();
-        }
-    })
+    rune::AppSpec::new("Murmur", SIZE, Main::unstarted, view)
 }
 
 #[cfg(test)]
