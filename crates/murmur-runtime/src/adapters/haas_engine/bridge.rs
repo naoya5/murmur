@@ -19,6 +19,7 @@ pub(crate) struct Reply {
     pub ok: bool,
     pub error: Option<String>,
     pub text: Option<String>,
+    pub preview: Option<String>,
     pub modes: Option<Vec<String>>,
     pub streaming: Option<bool>,
     pub vocabulary: Option<bool>,
@@ -30,6 +31,14 @@ pub(crate) struct Bridge {
     sender: Option<mpsc::SyncSender<Vec<u8>>>,
     replies: Receiver<Option<Reply>>,
     worker: Option<JoinHandle<()>>,
+}
+
+fn valid_reply(reply: Reply) -> Result<Reply, EngineError> {
+    if reply.ok && reply.error.is_none() {
+        Ok(reply)
+    } else {
+        Err(unavailable())
+    }
 }
 
 fn unavailable() -> EngineError {
@@ -178,6 +187,43 @@ impl Bridge {
             return Err(unavailable());
         }
         reply.text.ok_or_else(unavailable)
+    }
+
+    pub fn live_start(&mut self, body: Value, cancel: &CancelToken) -> Result<(), EngineError> {
+        self.live_reply(body, cancel).map(|_| ())
+    }
+
+    pub fn live_push(&mut self, pcm: &[f32], cancel: &CancelToken) -> Result<Reply, EngineError> {
+        if pcm.is_empty()
+            || pcm.len() > 32_000
+            || pcm.iter().any(|x| !x.is_finite() || x.abs() > 1.0)
+        {
+            return Err(EngineError::Unsupported(
+                "invalid Haas live audio block".into(),
+            ));
+        }
+        self.live_reply(json!({"op":"push", "pcm":encode_pcm(pcm)}), cancel)
+    }
+
+    pub fn live_finish(&mut self, cancel: &CancelToken) -> Result<String, EngineError> {
+        self.live_reply(json!({"op":"finish"}), cancel)?
+            .text
+            .ok_or_else(unavailable)
+    }
+
+    pub fn live_cancel(&mut self) -> Result<(), EngineError> {
+        self.request(
+            json!({"op":"cancel"}),
+            &CancelToken::new(),
+            Duration::from_secs(2),
+        )
+        .and_then(valid_reply)
+        .map(|_| ())
+    }
+
+    fn live_reply(&mut self, value: Value, cancel: &CancelToken) -> Result<Reply, EngineError> {
+        self.request(value, cancel, Duration::from_secs(30))
+            .and_then(valid_reply)
     }
 
     fn stop(&mut self) {
