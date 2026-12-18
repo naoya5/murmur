@@ -34,6 +34,9 @@ account, no subscription and no usage limit, and no audio or text ever leaves th
   recording, the audio is kept and can be transcribed again. Press `Esc` to cancel, and `Esc`
   again within 3 seconds to undo the cancel.
 - **Learns your words.** A dictionary teaches it names and terms such as "Claude Code" or "Tauri".
+  For a misrecognized name, choose **History > Correct in dictionary** on the dictation,
+  enter both forms, and save. It applies to future dictation without editing the past entry
+  or learning from edits automatically.
 - **Shows your progress.** A dashboard shows the time you saved, your speaking rate, latency and
   streak.
 
