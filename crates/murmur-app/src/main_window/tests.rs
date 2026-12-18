@@ -557,6 +557,39 @@ fn haas_loaded_fixture_shows_only_offline_style_and_saves_the_choice() {
 }
 
 #[test]
+fn haas_download_row_requires_opt_in_bundle_and_shows_progress_separately_from_selection() {
+    let mut screen = Screen::open("haas-download-row", &[]);
+    screen.press("nav-models");
+    assert!(!screen.has("haas-install"));
+    screen.update(|main| {
+        let snapshot = main.snapshot.as_mut().expect("models snapshot");
+        snapshot.haas_helper = true;
+    });
+    assert!(screen.has("haas-install"));
+    assert!(!screen.has("haas-dictation-select"));
+    screen.update(|main| {
+        let snapshot = main.snapshot.as_mut().expect("models snapshot");
+        snapshot.haas_progress = Some(murmur_runtime::adapters::models::DownloadProgress {
+            received: 10,
+            total: 40,
+            bytes_per_sec: 20.0,
+        });
+    });
+    assert!(screen.has("haas-install-progress"));
+    assert!(screen.has("haas-install-cancel"));
+    assert!(!screen.has("haas-install"));
+    screen.update(|main| {
+        let snapshot = main.snapshot.as_mut().expect("models snapshot");
+        snapshot.haas_progress = None;
+        snapshot.haas_installed = true;
+        snapshot.haas_ready = true;
+    });
+    assert!(screen.has("haas-dictation-select"));
+    assert!(!screen.has("haas-install"));
+    assert!(!screen.services.settings().haas_v15.dictation_enabled);
+}
+
+#[test]
 fn settings_renders_in_both_languages_and_a_toggle_saves() {
     let settings = Settings {
         onboarding_completed: true,

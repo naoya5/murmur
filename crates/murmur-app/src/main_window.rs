@@ -847,15 +847,25 @@ impl Main {
         let progress_id = id.clone();
         let finish_id = id.clone();
         task::spawn(async move {
-            let outcome = catalogue
-                .download(&finish_id, move |tick| {
-                    let id = progress_id.clone();
-                    progress.update(move |main: &mut Main, _tx| {
-                        main.models.set_progress(&id, Some(tick));
-                    });
-                })
-                .await;
-            let failure = outcome.as_ref().err().map(|error| error.to_string());
+            let tick = move |tick| {
+                let id = progress_id.clone();
+                progress.update(move |main: &mut Main, _tx| {
+                    main.models.set_progress(&id, Some(tick));
+                });
+            };
+            let outcome = if finish_id == murmur_core::settings::HAAS_V15_COREML_ID {
+                services.download_haas(tick).await
+            } else {
+                catalogue.download(&finish_id, tick).await
+            };
+            let failure = outcome.as_ref().err().and_then(|error| {
+                use murmur_runtime::adapters::models::ModelError;
+                (!matches!(
+                    error,
+                    ModelError::Cancelled | ModelError::AlreadyDownloading
+                ))
+                .then(|| error.to_string())
+            });
             finished.update(move |main: &mut Main, _tx| {
                 main.models.set_progress(&finish_id, None);
                 if let Some(failure) = failure {

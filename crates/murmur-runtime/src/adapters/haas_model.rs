@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -12,16 +12,17 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 #[derive(Deserialize)]
-struct Manifest {
-    folder: String,
-    files: Vec<Asset>,
+pub(crate) struct Manifest {
+    pub revision: String,
+    pub folder: String,
+    pub files: Vec<Asset>,
 }
 
 #[derive(Deserialize)]
-struct Asset {
-    path: String,
-    bytes: u64,
-    sha256: String,
+pub(crate) struct Asset {
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 fn rejected() -> io::Error {
@@ -64,7 +65,7 @@ pub fn verify(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn pinned() -> io::Result<Manifest> {
+pub(crate) fn pinned() -> io::Result<Manifest> {
     serde_json::from_str(include_str!("../../../../tools/haas-coreml/manifest.json"))
         .map_err(io::Error::other)
 }
@@ -75,7 +76,7 @@ fn c_path(path: &Path) -> io::Result<CString> {
 
 const MIN_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
-fn require_space(root: &File) -> io::Result<()> {
+fn require_space(root: &File, minimum: u64) -> io::Result<()> {
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: stat points to writable storage; successful fstatvfs initializes it.
     if unsafe { libc::fstatvfs(root.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
@@ -83,16 +84,21 @@ fn require_space(root: &File) -> io::Result<()> {
     }
     // SAFETY: success was checked above.
     let stat = unsafe { stat.assume_init() };
-    if u64::from(stat.f_bavail).saturating_mul(stat.f_frsize) < MIN_FREE_BYTES {
-        return Err(io::Error::other("Haas Core ML needs at least 5 GiB free"));
+    if u64::from(stat.f_bavail).saturating_mul(stat.f_frsize) < minimum {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
     }
     Ok(())
 }
 
-struct Stage(PathBuf);
+pub(crate) struct Stage(PathBuf);
 
 impl Stage {
-    fn new(root: &Path) -> io::Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn new(root: &Path) -> io::Result<Self> {
         let template = c_path(&root.join(".haas-stage.XXXXXX"))?;
         let mut bytes = template.into_bytes_with_nul();
         // SAFETY: bytes is a mutable NUL-terminated name ending in six Xs.
@@ -105,6 +111,55 @@ impl Stage {
         Ok(Self(
             Path::new(std::ffi::OsStr::from_bytes(name)).to_path_buf(),
         ))
+    }
+    pub(crate) fn for_download(root: &Path) -> io::Result<Self> {
+        match fs::DirBuilder::new().mode(0o700).create(root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let dir = private_model_root(root)?;
+        require_space(&dir, MIN_FREE_BYTES)?;
+        Self::new(root)
+    }
+
+    pub(crate) fn asset_path(&self, asset: &Asset) -> io::Result<PathBuf> {
+        let relative = Path::new(&asset.path);
+        if !relative
+            .components()
+            .all(|p| matches!(p, Component::Normal(_)))
+        {
+            return Err(rejected());
+        }
+        let path = self.0.join(relative);
+        fs::create_dir_all(path.parent().ok_or_else(rejected)?)?;
+        Ok(path)
+    }
+
+    pub(crate) fn check_download_space(&self) -> io::Result<()> {
+        let dir = private_model_root(&self.0)?;
+        require_space(&dir, 3 * 1024 * 1024 * 1024)
+    }
+
+    pub(crate) fn commit(mut self, folder: &str) -> io::Result<PathBuf> {
+        if !matches!(
+            Path::new(folder)
+                .components()
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [Component::Normal(_)]
+        ) {
+            return Err(rejected());
+        }
+        let dest = self.0.parent().ok_or_else(rejected)?.join(folder);
+        let from = c_path(&self.0)?;
+        let to = c_path(&dest)?;
+        // SAFETY: valid live C strings on the same volume. RENAME_EXCL never overwrites.
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.0.clear();
+        Ok(dest)
     }
 }
 
@@ -155,7 +210,7 @@ fn publish(
     }
     let root_handle = private_model_root(root)?;
     if check_space {
-        require_space(&root_handle)?;
+        require_space(&root_handle, MIN_FREE_BYTES)?;
     }
     let destination = root.join(&manifest.folder);
     match fs::symlink_metadata(&destination) {
@@ -163,7 +218,7 @@ fn publish(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let mut stage = Stage::new(root)?;
+    let stage = Stage::new(root)?;
     for asset in &manifest.files {
         let relative = Path::new(&asset.path);
         if !relative
@@ -194,14 +249,7 @@ fn publish(
         output.sync_all()?;
         verify_one(&stage.0, asset)?;
     }
-    let from = c_path(&stage.0)?;
-    let to = c_path(&destination)?;
-    // SAFETY: valid live C strings on the same volume. RENAME_EXCL never overwrites.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    stage.0.clear();
-    Ok(destination)
+    stage.commit(&manifest.folder)
 }
 
 /// Atomically publish the exact pinned bundle into an existing app-owned 0700
@@ -313,6 +361,7 @@ mod tests {
             sha256: format!("{:x}", Sha256::digest(b"good")),
         };
         let manifest = Manifest {
+            revision: "fixture".into(),
             folder: "only-version".into(),
             files: vec![asset],
         };
@@ -341,6 +390,16 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&installed.0).unwrap().count(), 1);
     }
+    #[test]
+    fn volume_check_refuses_insufficient_available_space() {
+        let temp = Stage::new(&std::env::temp_dir()).unwrap();
+        let handle = private_model_root(temp.path()).unwrap();
+        assert_eq!(
+            require_space(&handle, u64::MAX).unwrap_err().raw_os_error(),
+            Some(libc::ENOSPC)
+        );
+    }
+
     #[test]
     fn helper_candidate_requires_an_executable_in_exact_bundle_layout() {
         use std::os::unix::fs::PermissionsExt;

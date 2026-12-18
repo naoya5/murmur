@@ -120,7 +120,7 @@ pub fn view(main: &Main, t: Tokens) -> El {
         recognition(Language::Ja),
     ));
     let enabled = main.settings().haas_v15.dictation_enabled;
-    if snapshot.haas_ready || enabled {
+    if snapshot.haas_ready || snapshot.haas_helper || enabled {
         let ja = main.t().locale.tight();
         let label = |en, jp| if ja { jp } else { en };
         let helper = label(
@@ -147,16 +147,66 @@ pub fn view(main: &Main, t: Tokens) -> El {
                 .to_owned(),
             ));
         }
-        rows.push(ui::button(
-            t,
-            "haas-dictation-select",
-            action,
-            false,
-            false,
-            move |main: &mut Main| {
-                main.save(move |settings| settings.haas_v15.dictation_enabled = !enabled);
-            },
-        ));
+        if let Some(progress) = main
+            .models
+            .progress
+            .get(HAAS_V15_COREML_ID)
+            .or(snapshot.haas_progress.as_ref())
+        {
+            let portion = progress.received as f64 / progress.total.max(1) as f64;
+            rows.push(ui::note_row(
+                t,
+                "haas-install-progress",
+                format_percent(portion, ja),
+            ));
+            rows.push(ui::button(
+                t,
+                "haas-install-cancel",
+                s.models.cancel,
+                false,
+                false,
+                |main: &mut Main| main.cancel_download(HAAS_V15_COREML_ID.to_owned()),
+            ));
+        } else if snapshot.haas_helper && !snapshot.haas_installed {
+            rows.push(ui::note_row(
+                t, "haas-install-hint",
+                label("Official Hugging Face weights (717 MB). At least 5 GiB free is required; audio stays on this Mac.",
+                      "公式モデルを Hugging Face から取得します（717 MB）。空き容量は5 GiB以上必要です。音声はMacの外に送りません。").to_owned(),
+            ));
+            rows.push(ui::button(
+                t,
+                "haas-install",
+                label("Download Haas-ja v1.5", "Haas-ja v1.5をダウンロード"),
+                false,
+                false,
+                |main: &mut Main| main.download_model(HAAS_V15_COREML_ID.to_owned()),
+            ));
+        } else if snapshot.haas_installed && !snapshot.haas_ready {
+            rows.push(ui::note_row(
+                t,
+                "haas-install-vad",
+                label(
+                    "Download the voice detection model below to use Haas for dictation.",
+                    "音声入力で使うには、下の音声検出モデルをダウンロードしてください。",
+                )
+                .to_owned(),
+            ));
+        }
+        if let Some(error) = main.models.errors.get(HAAS_V15_COREML_ID) {
+            rows.push(ui::note_row(t, "haas-install-error", error.clone()));
+        }
+        if enabled || snapshot.haas_ready {
+            rows.push(ui::button(
+                t,
+                "haas-dictation-select",
+                action,
+                false,
+                false,
+                move |main: &mut Main| {
+                    main.save(move |settings| settings.haas_v15.dictation_enabled = !enabled);
+                },
+            ));
+        }
         sections = sections.child(ui::group(t, Some("Haas-ja v1.5 · Core ML"), rows));
     }
     let selected = if enabled {

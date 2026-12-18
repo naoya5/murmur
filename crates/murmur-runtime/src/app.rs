@@ -87,6 +87,8 @@ fn support_dir(folder: &str) -> Result<PathBuf, String> {
 
 pub struct App {
     haas_dictation: OnceLock<Option<PathBuf>>,
+    haas_helper: OnceLock<bool>,
+    haas_just_installed: OnceLock<PathBuf>,
     paths: Paths,
     settings: RwLock<Arc<Settings>>,
     pub(crate) settings_update: Mutex<()>,
@@ -129,6 +131,8 @@ impl App {
         };
         App {
             haas_dictation: OnceLock::new(),
+            haas_helper: OnceLock::new(),
+            haas_just_installed: OnceLock::new(),
             paths,
             settings: RwLock::new(Arc::new(settings)),
             settings_update: Mutex::new(()),
@@ -207,24 +211,52 @@ impl App {
         Some((model, vad))
     }
 
-    /// Readiness for an optional local bundle. Call from a blocking settings
-    /// task or view loader: signature and artifact hashing are not hot-path work.
-    pub fn check_haas_dictation(&self) -> bool {
-        let ready = self.haas_dictation.get_or_init(|| {
+    /// Check the opt-in helper once from a blocking settings/view task.
+    pub fn haas_helper_available(&self) -> bool {
+        *self.haas_helper.get_or_init(|| {
             #[cfg(target_os = "macos")]
             {
-                if crate::platform::macos::meetings_supported() {
-                    use crate::adapters::haas_model;
-                    haas_model::bundled_helper()?;
-                    return haas_model::verified_installed_model(
-                        &self.paths.models.join("haas-coreml"),
-                    )
-                    .ok();
-                }
+                crate::platform::macos::meetings_supported()
+                    && crate::adapters::haas_model::bundled_helper().is_some()
+            }
+            #[cfg(not(target_os = "macos"))]
+            false
+        })
+    }
+
+    fn haas_model_path(&self) -> Option<&PathBuf> {
+        self.haas_just_installed
+            .get()
+            .or_else(|| self.haas_dictation.get()?.as_ref())
+    }
+
+    /// Verify an existing local bundle on a blocking settings or view task.
+    pub fn check_haas_bundle(&self) -> bool {
+        self.haas_dictation.get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            if self.haas_helper_available() {
+                return crate::adapters::haas_model::verified_installed_model(
+                    &self.paths.models.join("haas-coreml"),
+                )
+                .ok();
             }
             None
         });
-        ready.is_some() && self.models.spec(catalog::VAD_MODEL).is_some()
+        self.haas_model_path().is_some()
+    }
+
+    pub fn check_haas_dictation(&self) -> bool {
+        self.check_haas_bundle() && self.models.spec(catalog::VAD_MODEL).is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn download_haas(
+        &self,
+        progress: impl Fn(crate::adapters::models::DownloadProgress) + Send + Sync,
+    ) -> Result<PathBuf, crate::adapters::models::ModelError> {
+        let path = self.models.download_haas(progress).await?;
+        let _ = self.haas_just_installed.set(path.clone());
+        Ok(path)
     }
 
     /// Dictation does not change the saved legacy model used by other workflows.
@@ -239,7 +271,7 @@ impl App {
         }
         #[cfg(target_os = "macos")]
         {
-            let path = self.haas_dictation.get()?.as_ref()?.clone();
+            let path = self.haas_model_path()?.clone();
             let vad = self.models.spec(catalog::VAD_MODEL)?;
             Some((
                 ModelSpec {

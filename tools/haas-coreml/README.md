@@ -61,8 +61,12 @@ the helper alone does not enable the model or install any weights.
 The Models screen offers v1.5 for Japanese dictation only in an opt-in signed
 bundle, after startup verification of the exact int8 directory under
 `models/haas-coreml` (the private root must be mode 0700) and an installed
-Silero VAD. Restart the app after externally provisioning these development
-assets. This draft does not add a download or first-run setup flow.
+Silero VAD. Click Download in Models on an opt-in build to request the pinned
+717 MB model from Hugging Face. The app checks for 5 GiB free before any request,
+stops a staged download if free storage falls below 3 GiB, bounds each response
+and verifies per-file SHA-256. Cancel discards only private staging. A verified
+install enables selection, but never changes the selected model automatically.
+The first-run onboarding flow is unchanged.
 The shared inference worker rechecks the helper and pinned artifact and does
 not fall back to speech.cpp on a load failure. Meetings, translation and
 annotations continue to use the separate older Japanese model choice.

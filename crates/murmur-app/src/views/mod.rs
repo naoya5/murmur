@@ -108,6 +108,9 @@ pub struct Snapshot {
     pub models: Vec<ModelInfo>,
     pub haas_v15: Option<models::HaasCapabilities>,
     pub haas_ready: bool,
+    pub haas_helper: bool,
+    pub haas_installed: bool,
+    pub haas_progress: Option<murmur_runtime::adapters::models::DownloadProgress>,
     pub permissions: Permissions,
     pub refiner: RefinerStatus,
     pub meetings: Option<MeetingView>,
@@ -203,6 +206,9 @@ pub fn load(services: &Arc<App>, page: &PageRequest) -> Snapshot {
         services.inference().loaded_model() == Some(murmur_core::settings::HAAS_V15_COREML_ID);
     Snapshot {
         haas_ready,
+        haas_helper: services.haas_helper_available(),
+        haas_installed: services.check_haas_bundle(),
+        haas_progress: services.models().haas_progress(),
         // Only the offline style route is wired end-to-end at this point.
         haas_v15: (haas_ready && haas_loaded).then_some(models::HaasCapabilities {
             intended: true,
