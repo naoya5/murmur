@@ -34,6 +34,9 @@ account, no subscription and no usage limit, and no audio or text ever leaves th
   recording, the audio is kept and can be transcribed again. Press `Esc` to cancel, and `Esc`
   again within 3 seconds to undo the cancel.
 - **Learns your words.** A dictionary teaches it names and terms such as "Claude Code" or "Tauri".
+  For a misrecognized name, choose **History > Correct in dictionary** on the dictation,
+  enter both forms, and save. It applies to future dictation without editing the past entry
+  or learning from edits automatically.
 - **Shows your progress.** A dashboard shows the time you saved, your speaking rate, latency and
   streak.
 
@@ -138,10 +141,6 @@ which stops after 5 minutes without use.
 With Meetings on, a separate **Allow CLI and MCP access** switch lets local tools read all
 saved meeting transcripts. A connected agent may send them off this Mac. See the
 [read-only CLI and MCP guide](docs/meetings-cli.md) before enabling it.
-
-To correct a name you just dictated, choose **History > Correct in dictionary** on the dictation.
-Enter the misrecognized form and the correct spelling, then save explicitly. The original
-history stays unchanged, and Murmur never learns from edits automatically.
 
 ## Privacy
 
