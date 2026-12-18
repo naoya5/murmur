@@ -112,6 +112,8 @@ pub enum ConfirmAction {
     SetOnboarding(bool),
     /// The user confirmed the two-source scope and participants' consent.
     StartMeeting,
+    /// End only the recording for which the sheet was opened.
+    StopMeeting(murmur_core::meetings::Generation),
     /// Delete one recording and the audio kept for it.
     DeleteMeeting(String),
     /// Turn the Meetings experiment off after the sheet named the outcome.
@@ -135,6 +137,7 @@ pub struct Main {
     /// The history screen's own state: its search field, its page and its expanded rows.
     pub history: history::State,
     pub library: meetings::Library,
+    pub(crate) active_meeting: meetings::Active,
     /// The dictionary screen's draft entry.
     pub dictionary: dictionary::State,
     /// The models screen's per-model download errors.
@@ -208,6 +211,7 @@ impl Main {
             snapshot: None,
             history: history::State::default(),
             library: meetings::Library::default(),
+            active_meeting: Default::default(),
             dictionary: dictionary::State::default(),
             models: models::State::default(),
             settings_ui: settings::State::default(),
@@ -397,6 +401,7 @@ impl Main {
     pub fn settings_changed(&mut self, settings: &Settings) {
         if !settings.meetings_enabled {
             self.library.clear();
+            self.active_meeting = Default::default();
         }
         self.settings = settings.clone();
         self.strings = crate::i18n::for_ui_language(settings.ui_language);
@@ -490,6 +495,9 @@ impl Main {
     /// Re-reads only the Meetings screen: the snapshot is memory, the turns are one short query.
     /// Called at most a few times a second by `RuneHost::meetings_changed`.
     pub fn meetings_changed(&mut self) {
+        if let Some(id) = self.meetings().and_then(|meetings| meetings.recording_id()) {
+            self.active_meeting.begin(id);
+        }
         self.sync_meeting_edge();
         let Some(services) = self.services.clone() else {
             return;
@@ -612,6 +620,36 @@ impl Main {
         self.ask(overlay, ConfirmAction::StartMeeting);
     }
 
+    /// Hiding is a window action only; keep the current capture and memo intact.
+    pub(crate) fn hide_meeting_window(&mut self) {
+        if let Some(handle) = self.handle() {
+            self.meeting_edge.set_focused(false);
+            self.sync_meeting_edge();
+            handle.hide();
+        }
+    }
+
+    pub(crate) fn confirm_meeting_stop(&mut self, id: &str) {
+        let Some(generation) = self
+            .meetings()
+            .and_then(|meetings| meetings.recording_generation_for(id))
+        else {
+            return;
+        };
+        let s = self.t();
+        self.ask(
+            Confirm {
+                key: "confirm-stop-meeting",
+                title: s.meetings.active_end_title.to_owned(),
+                body: s.meetings.active_end_body.to_owned(),
+                confirm_label: s.meetings.stop.to_owned(),
+                cancel_label: s.common.cancel.to_owned(),
+                destructive: false,
+            },
+            ConfirmAction::StopMeeting(generation),
+        );
+    }
+
     /// Stops the live capture (or cancels a start that is still opening).
     pub fn meetings_stop(&mut self) {
         if let Some(meetings) = self.meetings() {
@@ -646,6 +684,9 @@ impl Main {
     pub fn meetings_delete(&mut self, id: String) {
         if let Some(meetings) = self.meetings() {
             meetings.delete(&id);
+            if self.active_meeting.belongs_to(&id) {
+                self.active_meeting = Default::default();
+            }
             // Results can include a recording older than the recent snapshot.
             if self.library.active() {
                 self.search_meetings();
@@ -1171,6 +1212,11 @@ fn confirm_action(main: &mut Main, action: ConfirmAction) {
         ConfirmAction::StartMeeting => {
             if let Some(meetings) = main.meetings() {
                 meetings.start();
+            }
+        }
+        ConfirmAction::StopMeeting(generation) => {
+            if let Some(meetings) = main.meetings() {
+                meetings.stop_recording(generation);
             }
         }
         ConfirmAction::DeleteMeeting(id) => main.meetings_delete(id),

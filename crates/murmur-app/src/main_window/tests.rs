@@ -1228,8 +1228,29 @@ fn meeting_notes_with_models_classify_and_reopen_from_the_japanese_detail() {
     screen.services.refiner().shutdown();
 }
 
+// UI-only input: a real Rune view over a fake recording snapshot and an idle coordinator.
+fn fake_recording(screen: &mut Screen, id: &str, elapsed: u64) {
+    let id = id.to_owned();
+    screen.update(move |main| {
+        main.active_meeting.begin(id.clone());
+        let snapshot = &mut main
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .meetings
+            .as_mut()
+            .unwrap()
+            .snapshot;
+        snapshot.capture_id = Some(id);
+        snapshot.state = murmur_core::meetings::State::Recording;
+        snapshot.elapsed_ms = elapsed;
+        snapshot.levels = [0.30, 0.65];
+    });
+    screen.settle();
+}
+
 #[test]
-fn recording_canvas_keeps_stop_and_caption_toggle_reachable_without_disclosing_past_meetings() {
+fn recording_canvas_keeps_stop_and_sources_visible_in_both_layouts() {
     for japanese in [false, true] {
         for size in [SIZE, (720.0, 480.0)] {
             let mut screen = meetings_screen("meetings-preview", true, japanese, size);
@@ -1237,30 +1258,42 @@ fn recording_canvas_keeps_stop_and_caption_toggle_reachable_without_disclosing_p
             screen.update(move |main| main.meetings_select(Some(id)));
             screen.press("nav-meetings");
             assert!(screen.has("meetings-export"));
-            assert!(!screen.has("meetings-toggle-captions"));
-            // Only the UI has the recording snapshot. A delayed click must not activate
-            // captions over the actual idle coordinator.
+            fake_recording(&mut screen, "live-fixture", 74_000);
             screen.update(|main| {
-                let view = main.snapshot.as_mut().unwrap().meetings.as_mut().unwrap();
-                view.snapshot.state = murmur_core::meetings::State::Recording;
-                view.snapshot.elapsed_ms = 74_000;
-                view.snapshot.levels = [0.30, 0.65];
-                view.snapshot.warnings = vec![murmur_core::meetings::Warning::SourceLost {
+                main.snapshot
+                    .as_mut()
+                    .unwrap()
+                    .meetings
+                    .as_mut()
+                    .unwrap()
+                    .snapshot
+                    .warnings = vec![murmur_core::meetings::Warning::SourceLost {
                     source: murmur_core::meetings::Source::MacAudio,
                     at_ms: 5_000,
                 }];
             });
             screen.settle();
-            let text = screen.text();
-            assert!(text.contains("1:14"));
-            assert!(text.contains(screen.rt.state.t().meetings.active_preview_off));
-            assert!(!text.contains("the local side"));
+            assert!(screen.text().contains("1:14"));
+            assert!(screen.has("meetings-memo-editor"));
             assert!(screen.has("meetings-warning-0"));
             assert!(!screen.has("meetings-notice"));
             assert!(!screen.has("meetings-export"));
+            assert!(!screen.text().contains("the local side"));
+            assert!(!screen.has("meetings-toggle-captions"));
+            let transcript = format!("tab-{}", screen.rt.state.t().meetings.active_transcript);
+            screen.press(&transcript);
+            assert!(
+                screen
+                    .text()
+                    .contains(screen.rt.state.t().meetings.active_preview_off)
+            );
+            screen.press("meetings-layout");
+            assert!(screen.has("meetings-live-split"));
             for key in [
                 "meetings-stop",
+                "meetings-hide",
                 "meetings-toggle-captions",
+                "meetings-memo-editor",
                 "meetings-level-mic",
                 "meetings-level-mac",
             ] {
@@ -1277,7 +1310,139 @@ fn recording_canvas_keeps_stop_and_caption_toggle_reachable_without_disclosing_p
                 );
             }
             screen.press("meetings-toggle-captions");
-            assert!(screen.services.meetings().unwrap().preview().is_none());
+            assert!(
+                screen
+                    .services
+                    .meetings()
+                    .unwrap()
+                    .preview("live-fixture")
+                    .is_none()
+            );
+            // The synthetic snapshot cannot stop or present a confirmation for an idle recorder.
+            screen.press("meetings-stop");
+            assert!(screen.rt.state.confirm().is_none());
         }
     }
+}
+
+#[test]
+fn meeting_memo_survives_switching_panes_but_only_appears_in_its_own_record() {
+    let mut screen = meetings_screen("meetings-02b-memo", true, true, SIZE);
+    let same = seed_meeting(&screen, 5);
+    let other = seed_meeting(&screen, 4);
+    screen.press("nav-meetings");
+    fake_recording(&mut screen, &same, 74_000);
+    screen.press("meetings-memo-editor");
+    screen
+        .rt
+        .ime(Ime::Preedit("けってい".into(), None, Vec::new()));
+    screen.rt.ime(Ime::Commit("来週レビュー".into()));
+    screen.key(Key::Enter);
+    screen.rt.ime(Ime::Commit("議題を共有する".into()));
+    screen.press("tab-要約");
+    assert!(!screen.has("meetings-memo-editor"));
+    screen.press("tab-文字起こし");
+    screen.press("meetings-layout");
+    assert!(screen.has("meetings-memo-editor"));
+    assert!(screen.text().contains("来週レビュー\n議題を共有する"));
+    screen.press("meetings-hide");
+    // Headless has no window handle. Reopening the private view exercises the same
+    // state-preserving path as the edge after its separate live-generation guard.
+    screen.update(Main::open_private_meetings);
+    fake_recording(&mut screen, &same, 80_000);
+    assert!(screen.has("meetings-live-split"));
+    assert!(screen.text().contains("来週レビュー"));
+    assert!(screen.text().contains("1:20"));
+    screen.press("nav-home");
+    screen.press("nav-meetings");
+    screen.update(move |main| main.meetings_select(Some(other.clone())));
+    assert!(!screen.has("meetings-review-memo"));
+    assert!(!screen.text().contains("来週レビュー"));
+    screen.update(|main| main.meetings_select(Some(same.clone())));
+    assert!(screen.has("meetings-review-memo"));
+    fake_recording(&mut screen, "next-fixture", 1000);
+    assert!(!screen.has("meetings-live-split"));
+    assert!(!screen.text().contains("来週レビュー"));
+}
+
+#[test]
+#[ignore = "requires a GPU; set MURMUR_PREVIEW_DIR to an existing output directory"]
+fn render_meeting_02b_preview() {
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+
+    let out = std::env::var_os("MURMUR_PREVIEW_DIR").expect("preview directory");
+    let out = std::path::PathBuf::from(out);
+    let (w, h) = (980, 660);
+    let mut screen = meetings_screen("meetings-02b-render", true, true, (w as f32, h as f32));
+    screen.press("nav-meetings");
+    fake_recording(&mut screen, "render-fixture", 74_000);
+    screen.press("meetings-memo-editor");
+    screen.rt.ime(Ime::Commit("来週のデモに向けて".into()));
+    screen.key(Key::Enter);
+    screen
+        .rt
+        .ime(Ime::Commit("議題を整理して金曜までに共有する。".into()));
+    let gpu = Gpu::headless();
+    let target = Offscreen::new(&gpu.device, w, h);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    for name in ["Murmur-02B-Rune-Compact.png", "Murmur-02B-Rune-Split.png"] {
+        screen.settle();
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut screen.rt);
+        write_png(&out.join(name), w, h, &target.read(&gpu.device)).unwrap();
+        if !screen.has("meetings-live-split") {
+            screen.press("meetings-layout");
+        }
+    }
+}
+
+#[test]
+fn summary_citation_reveals_its_final_transcript_turn() {
+    use murmur_core::meeting_notes::{Citation, Kind};
+    use murmur_runtime::meetings::notes::Status;
+
+    let mut screen = meetings_screen("meetings-02b-citation", true, false, SIZE);
+    let id = seed_meeting(&screen, 5);
+    screen.press("nav-meetings");
+    screen.update(move |main| {
+        main.meetings_select(Some(id));
+        let detail = main
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .meetings
+            .as_mut()
+            .unwrap()
+            .detail
+            .as_mut()
+            .unwrap();
+        let template = detail.turns[0].clone();
+        detail.turns = (0..19)
+            .map(|i| {
+                let mut turn = template.clone();
+                turn.start_frame = i * 32000;
+                turn.end_frame = turn.start_frame + 16000;
+                turn
+            })
+            .collect();
+        let decision = "We decided to ship.";
+        detail.turns[18].text = decision.to_owned();
+        detail.notes = Status::Ready(vec![Citation {
+            kind: Kind::Decision,
+            turn: 18,
+            bytes: 0..decision.len(),
+        }]);
+    });
+    screen.settle();
+    let visible_height = |screen: &Screen| {
+        screen
+            .rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("meetings-turn-18"))
+            .unwrap()
+            .visible[3]
+    };
+    assert_eq!(visible_height(&screen), 0.0);
+    screen.press("notes-at-18-0");
+    assert!(visible_height(&screen) > 0.0);
 }
