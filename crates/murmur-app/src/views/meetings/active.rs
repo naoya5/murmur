@@ -90,6 +90,7 @@ pub(super) fn canvas(
                 .font(type_::NUMERIC)
                 .color(t.ink),
         )
+        .child(super::markers::live(main, t, snapshot))
         .child(ui::button(
             t,
             "meetings-stop",

@@ -135,6 +135,11 @@ the dot if a source drops out. Open the menu to see which source stopped or choo
 **Stop meeting and transcribe** without switching windows. **Open Meetings** hides prior
 recordings until you reveal them or leave the tab.
 
+While recording, use **Mark moment** to bookmark an important point (up to 32 per meeting).
+After transcription, select its time under **Marked moments** to jump to a nearby utterance.
+A marker in a gap without nearby speech shows only its time. Markers stay on this Mac, expire
+with their meeting and are not included in transcript exports or CLI/MCP results.
+
 Choose **Stop and transcribe** within an hour. Successful transcription removes the audio.
 After an interruption, re-open Meetings and retry from the audio that made it to disk. Cleanup
 runs when you enable Meetings or launch with it on: unfinished audio older than 24 hours and

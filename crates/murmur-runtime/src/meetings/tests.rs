@@ -626,6 +626,7 @@ fn a_synthetic_two_source_meeting_becomes_a_labeled_transcript() {
     // were sealed. The recovered draft, not handcrafted metadata, must reach the engine.
     manifest.tracks[0].first_host_ns = 5_000_001_000;
     manifest.tracks[1].first_host_ns = 1_000;
+    assert!(manifest.mark(11_500_001_000));
     scratch
         .create(&manifest)
         .expect("the draft folder is created");
@@ -637,6 +638,7 @@ fn a_synthetic_two_source_meeting_becomes_a_labeled_transcript() {
         .read(&id)
         .expect("the interrupted draft is recovered");
     assert_eq!(manifest.state, DraftState::Interrupted);
+    assert_eq!(store.meeting_markers(&id).unwrap(), [6_500]);
     assert_eq!(
         manifest.track(Source::MacAudio).trim_frames,
         trim_frames as u64
@@ -711,6 +713,19 @@ fn a_synthetic_two_source_meeting_becomes_a_labeled_transcript() {
         (5 * 16_000..=6 * 16_000).contains(&mac_start),
         "the Mac's turn starts where its speech does ({mac_start})"
     );
+    let at = meetings::frame_at(store.meeting_markers(&id).unwrap()[0]);
+    assert!(
+        rows.iter()
+            .any(|row| row.source == Source::MacAudio
+                && (row.start_frame..row.end_frame).contains(&at)),
+        "the recovered bookmark shares the Mac turn's actual alignment"
+    );
+    let warnings = manifest_warnings(&manifest);
+    let finished = finished_row(&manifest, record_state(&warnings), &warnings, None);
+    store
+        .write_meeting(&finished, &rows, &manifest.marker_offsets_ms(), true)
+        .unwrap();
+    assert_eq!(store.meeting_markers(&id).unwrap(), [6_500]);
     assert!(
         rows.iter().all(|row| row.end_frame > row.start_frame),
         "no turn covers an empty interval"
@@ -1082,4 +1097,118 @@ fn meeting_notes_are_explicit_cancellable_and_retryable() {
     job.run();
     assert_eq!(meetings.notes_status(&row.id, &turns), notes::Status::Idle);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn markers_only_accept_the_active_capture_and_never_start_a_device() {
+    let root = temp_root("marker-capture");
+    let (meetings, store) = coordinator(&root, true);
+    assert!(!meetings.mark_moment("here"));
+    meetings.set_enabled(true);
+    assert!(!meetings.mark_moment("here"));
+    {
+        let mut inner = meetings.lock();
+        let generation = inner.machine.generation();
+        inner
+            .machine
+            .step(
+                generation,
+                meetings::Event::Start {
+                    id: MeetingId(1),
+                    now_ms: wall_now_ms(),
+                },
+            )
+            .unwrap();
+        let generation = inner.machine.generation();
+        for source in Source::ALL {
+            inner
+                .machine
+                .step(generation, meetings::Event::SourceReady { source })
+                .unwrap();
+        }
+        inner.session = Some(Session {
+            id: "here".to_owned(),
+            mic: None,
+            mac: None,
+            manifest: manifest("here", wall_now_ms(), 0),
+            lease: None,
+            started_at: Instant::now(),
+            ticking: Arc::new(AtomicBool::new(false)),
+            ticker: None,
+            preview: None,
+        });
+    }
+    assert_eq!(meetings.snapshot().capture_id.as_deref(), Some("here"));
+    assert_eq!(meetings.snapshot().marker_count, 0);
+    assert!(!meetings.mark_moment("previous-capture"));
+    assert!(meetings.mark_moment("here"));
+    assert_eq!(meetings.snapshot().marker_count, 1);
+    {
+        let mut inner = meetings.lock();
+        let generation = inner.machine.generation();
+        inner
+            .machine
+            .step(generation, meetings::Event::Stop)
+            .unwrap();
+    }
+    assert!(!meetings.mark_moment("here"));
+    assert_eq!(meetings.snapshot().marker_count, 0);
+    assert!(store.list_meetings(10).unwrap().is_empty());
+    assert!(!root.join("meetings").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn markers_use_shared_audio_clock_survive_retry_and_follow_meeting_retention() {
+    let root = temp_root("marker-retention");
+    let (_, store) = coordinator(&root, true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = wall_now_ms();
+    let scratch = Scratch::new(root.join("meetings"));
+    let mut manifest = manifest(&id, now, 80_000);
+    manifest.tracks[0].first_host_ns = 60_000_000;
+    manifest.tracks[1].first_host_ns = 200_000_000;
+    manifest.align();
+    assert!(manifest.mark(210_000_000));
+    assert!(!manifest.mark(220_000_000));
+    assert!(manifest.mark(1_440_000_000));
+    scratch.create(&manifest).unwrap();
+    let after_restart = scratch.read(&id).unwrap();
+    let markers = after_restart.marker_offsets_ms();
+    assert_eq!(markers, [10, 1240]);
+    let interrupted = draft_row(&manifest, Some(ErrorCode::Shutdown));
+    store
+        .write_meeting(&interrupted, &[], &markers, false)
+        .unwrap();
+    assert_eq!(store.meeting_markers(&id).unwrap(), markers);
+    let final_row = finished_row_for(&manifest);
+    let final_turns = [turn(
+        Source::MacAudio,
+        0,
+        80_000,
+        "Synthetic final utterance",
+    )];
+    store
+        .write_meeting(&final_row, &final_turns, &markers, true)
+        .unwrap();
+    assert_eq!(store.meeting_turns(&id).unwrap(), final_turns);
+    assert_eq!(store.meeting_markers(&id).unwrap(), markers);
+    assert!(store.delete_meeting(&id).unwrap());
+    assert!(store.meeting_markers(&id).unwrap().is_empty());
+    store
+        .write_meeting(&final_row, &final_turns, &markers, false)
+        .unwrap();
+    store.purge_meetings_before(now + 1).unwrap();
+    assert!(store.meeting_markers(&id).unwrap().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn marker_metadata_is_bounded() {
+    let mut manifest = manifest("bounded", wall_now_ms(), 80_000);
+    for n in 1..=MAX_MARKERS {
+        assert!(manifest.mark(n as u64 * 1_100_000_000));
+    }
+    assert!(!manifest.mark((MAX_MARKERS as u64 + 1) * 1_100_000_000));
+    assert_eq!(manifest.marker_count(), MAX_MARKERS);
 }
