@@ -111,6 +111,11 @@ pub struct HomeText {
 /// The History screen.
 #[derive(Clone, Copy)]
 pub struct HistoryText {
+    pub quick_history: &'static str,
+    pub quick_history_hint: &'static str,
+    pub quick_history_original: &'static str,
+    pub quick_history_processed: &'static str,
+    pub quick_history_copy_error: &'static str,
     pub title: &'static str,
     pub search: &'static str,
     pub clear_all: &'static str,
@@ -1000,6 +1005,11 @@ pub static EN: Strings = Strings {
     },
     history: HistoryText {
         title: "History",
+        quick_history: "Quick history",
+        quick_history_hint: "Option-Shift-V opens recent dictations. Copy only; never auto-pastes.",
+        quick_history_original: "Original",
+        quick_history_processed: "Processed",
+        quick_history_copy_error: "Could not copy. The dictation may no longer be available or secure input may be active.",
         search: "Search",
         clear_all: "Clear all",
         clear_title: "Clear the whole history?",
@@ -1419,6 +1429,11 @@ pub static JA: Strings = Strings {
     },
     history: HistoryText {
         title: "履歴",
+        quick_history: "クイック履歴",
+        quick_history_hint: "⌥⇧Vで最近の音声入力を開きます。コピーのみで、自動貼り付けは行いません。",
+        quick_history_original: "原文",
+        quick_history_processed: "整形後",
+        quick_history_copy_error: "コピーできませんでした。履歴が削除されたか、セキュア入力が有効な可能性があります。",
         search: "検索",
         clear_all: "すべて消去",
         clear_title: "履歴をすべて消去しますか?",

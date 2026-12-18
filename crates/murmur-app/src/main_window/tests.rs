@@ -1219,3 +1219,105 @@ fn provisional_caption_toggle_keeps_stop_reachable_without_starting_a_device() {
         assert!(screen.services.meetings().unwrap().preview().is_none());
     }
 }
+
+#[test]
+fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
+    let inputs = [
+        TranscriptRow {
+            raw_text: Some("原文の例".to_owned()),
+            ..translated("latest", 1, "processed fixture", "規則適用後の例")
+        },
+        row("older", 2, "second fixture"),
+        row("expired", 3000, "expired fixture"),
+        failed("failed", 0, "not ready"),
+    ];
+    let settings = Settings {
+        onboarding_completed: true,
+        history_retention: murmur_core::settings::HistoryRetention::Days { days: 1 },
+        ..Settings::default()
+    };
+    let mut screen = Screen::sized(
+        "quick-history",
+        settings.clone(),
+        &inputs[..3],
+        (720.0, 480.0),
+    );
+    screen.services.store().insert(&inputs[3]).unwrap();
+    screen.update(Main::load_quick_history);
+    assert!(!screen.has("quick-history-picker"));
+    let enabled = Settings {
+        quick_history_enabled: true,
+        ..settings.clone()
+    };
+    screen.services.replace_settings(enabled.clone());
+    screen.update(|main| main.settings_changed(&enabled));
+    screen.update(Main::load_quick_history);
+    assert!(screen.has("quick-history-picker"));
+    assert!(!screen.has("nav-history"), "do not expose the prior screen");
+    assert!(screen.text().contains("processed fixture"));
+    assert!(!screen.text().contains("expired fixture"));
+    assert!(!screen.has("quick-history-row-2"));
+    screen.press("quick-history-original");
+    assert!(screen.text().contains("原文の例"));
+    screen.press("quick-history-processed");
+    assert!(!screen.text().contains("原文の例"));
+    screen.press("quick-history-row-1");
+    assert!(screen.text().contains("second fixture"));
+    screen.key(Key::Escape);
+    screen.settle();
+    assert!(!screen.has("quick-history-picker"));
+    screen.update(Main::load_quick_history);
+    assert!(screen.has("quick-history-picker"));
+    screen.update(|main| main.settings_changed(&settings));
+    assert!(!screen.has("quick-history-picker"));
+}
+
+#[test]
+fn quick_history_copy_resolves_current_row_and_checks_secure_input_again() {
+    use crate::views::quick_history::Version;
+    let settings = Settings {
+        onboarding_completed: true,
+        quick_history_enabled: true,
+        history_retention: murmur_core::settings::HistoryRetention::Days { days: 1 },
+        ..Settings::default()
+    };
+    let rows = [
+        TranscriptRow {
+            raw_text: Some("原文の例".to_owned()),
+            ..translated("recent", 1, "processed fixture", "規則適用後の例")
+        },
+        row("expired", 3000, "expired"),
+    ];
+    let screen = Screen::new("quick-history-copy", settings, &rows);
+    let clipboard = std::cell::RefCell::new(String::new());
+    let copy = |body: &str| {
+        clipboard.replace(body.to_owned());
+        Ok(())
+    };
+    let evals = std::cell::Cell::new(0);
+    let deny_second = || {
+        let eval = evals.get();
+        evals.set(eval + 1);
+        eval == 1
+    };
+    let f = |id, version| copy_saved_quick_history(&screen.services, id, version, || false, copy);
+    assert!(
+        copy_saved_quick_history(
+            &screen.services,
+            "recent",
+            Version::Original,
+            deny_second,
+            copy
+        )
+        .is_err()
+    );
+    assert_eq!(evals.get(), 2);
+    assert!(clipboard.borrow().is_empty());
+    assert!(f("recent", Version::Original).is_ok());
+    assert_eq!(*clipboard.borrow(), "原文の例");
+    assert!(f("recent", Version::Processed).is_ok());
+    assert_eq!(*clipboard.borrow(), "processed fixture");
+    assert!(f("expired", Version::Processed).is_err());
+    assert!(f("missing-or-deleted", Version::Original).is_err());
+    assert_eq!(*clipboard.borrow(), "processed fixture");
+}

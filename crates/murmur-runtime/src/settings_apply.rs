@@ -75,6 +75,11 @@ pub fn update(
         || services.replace_settings(next.clone()),
         || {
             if let Some(hotkeys) = services.hotkeys() {
+                if keys.contains(&SettingKey::QuickHistoryEnabled)
+                    && let Err(error) = hotkeys.set_quick_history(old.quick_history_enabled)
+                {
+                    tracing::error!(%error, "could not restore the quick history hotkey");
+                }
                 if keys.contains(&SettingKey::Hotkey)
                     && let Err(error) = hotkeys.set_main(&old.hotkey)
                 {
@@ -277,6 +282,11 @@ pub fn apply_at_start(host: &dyn RuntimeHost, services: &Arc<App>) {
         {
             tracing::warn!(%error, "could not register the annotations hotkey at start");
         }
+        if settings.quick_history_enabled
+            && let Err(error) = hotkeys.set_quick_history(true)
+        {
+            tracing::warn!(%error, "could not register the quick history hotkey at start");
+        }
         // No sidecar starts here: the first translation recording starts it (D3).
         if settings.translate_enabled
             && let Err(error) = hotkeys.set_translate(Some(&settings.translate_hotkey))
@@ -430,6 +440,18 @@ fn apply(
         }
         // Translation registers only its hotkey here. Teardown is applied after save and keeps
         // the shared cleanup model while dictation cleanup is on.
+        SettingKey::QuickHistoryEnabled => {
+            if let Some(hotkeys) = services.hotkeys() {
+                hotkeys
+                    .set_quick_history(next.quick_history_enabled)
+                    .map_err(|error| {
+                        next.quick_history_enabled = old.quick_history_enabled;
+                        ApplyError::Hotkey(error.to_string())
+                    })
+            } else {
+                Ok(())
+            }
+        }
         SettingKey::TranslateEnabled => {
             if next.translate_enabled {
                 let Some(hotkeys) = services.hotkeys() else {

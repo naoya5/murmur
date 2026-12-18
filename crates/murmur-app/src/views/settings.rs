@@ -1064,6 +1064,15 @@ fn privacy(main: &Main, t: Tokens) -> El {
             ),
         ));
     }
+    retention.push(switch_row(
+        t,
+        Some(ui::Icon::Clock),
+        "settings-quick-history",
+        s.history.quick_history,
+        Some(s.history.quick_history_hint),
+        settings.quick_history_enabled,
+        |settings, enabled| settings.quick_history_enabled = enabled,
+    ));
     let microphone = main
         .snapshot()
         .map(|snapshot| snapshot.permissions.microphone)

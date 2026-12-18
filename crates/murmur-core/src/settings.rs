@@ -112,6 +112,8 @@ pub struct Settings {
     pub typing_wpm_en: u32,
     pub typing_cpm_ja: u32,
     pub history_retention: HistoryRetention,
+    /// Opt-in shortcut for the local, copy-only history picker.
+    pub quick_history_enabled: bool,
     pub launch_at_login: bool,
     pub auto_check_updates: bool,
     pub ui_language: UiLanguage,
@@ -155,6 +157,8 @@ pub const DEFAULT_ANNOTATIONS_RETENTION_DAYS: u32 = 7;
 pub const ANNOTATIONS_RETENTION_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=90;
 /// Default accelerator of the translation hotkey.
 pub const DEFAULT_TRANSLATE_HOTKEY: &str = "Alt+Shift+KeyE";
+/// Fixed accelerator for the optional history picker.
+pub const QUICK_HISTORY_HOTKEY: &str = "Alt+Shift+KeyV";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -176,6 +180,7 @@ impl Default for Settings {
             typing_wpm_en: 40,
             typing_cpm_ja: 80,
             history_retention: HistoryRetention::Forever,
+            quick_history_enabled: false,
             launch_at_login: false,
             auto_check_updates: true,
             ui_language: UiLanguage::System,
@@ -214,6 +219,7 @@ pub enum SettingKey {
     TypingWpmEn,
     TypingCpmJa,
     HistoryRetention,
+    QuickHistoryEnabled,
     LaunchAtLogin,
     AutoCheckUpdates,
     UiLanguage,
@@ -280,6 +286,7 @@ impl Settings {
             typing_wpm_en,
             typing_cpm_ja,
             history_retention,
+            quick_history_enabled,
             launch_at_login,
             auto_check_updates,
             ui_language,
@@ -328,6 +335,10 @@ impl Settings {
         check(
             *history_retention != new.history_retention,
             SettingKey::HistoryRetention,
+        );
+        check(
+            *quick_history_enabled != new.quick_history_enabled,
+            SettingKey::QuickHistoryEnabled,
         );
         check(
             *launch_at_login != new.launch_at_login,
@@ -440,6 +451,22 @@ impl Settings {
         }
         if !ANNOTATIONS_RETENTION_DAYS_RANGE.contains(&self.annotations_retention_days) {
             return invalid(SettingKey::AnnotationsRetentionDays, "must be 1 to 90");
+        }
+        if self.quick_history_enabled {
+            let clashes = |key: &str| same_accelerator(QUICK_HISTORY_HOTKEY, key);
+            if clashes(&self.hotkey)
+                || self
+                    .alternate_language_hotkey
+                    .as_deref()
+                    .is_some_and(clashes)
+                || (self.annotations_enabled && clashes(&self.annotations_hotkey))
+                || (self.translate_enabled && clashes(&self.translate_hotkey))
+            {
+                return invalid(
+                    SettingKey::QuickHistoryEnabled,
+                    "Shift+Option+V is already used by another Murmur shortcut",
+                );
+            }
         }
         if self.translate_hotkey.trim().is_empty() {
             return invalid(SettingKey::TranslateHotkey, "empty");
@@ -583,6 +610,33 @@ mod tests {
     type Case = (Box<dyn Fn(&mut Settings)>, SettingKey);
 
     // --- model unloading ---
+
+    #[test]
+    fn quick_history_reserves_its_accelerator_only_while_enabled() {
+        let mut settings = Settings {
+            hotkey: "Option+Shift+KeyV".to_owned(),
+            ..Settings::default()
+        };
+        assert!(settings.validate().is_ok());
+        settings.quick_history_enabled = true;
+        assert!(matches!(
+            settings.validate(),
+            Err(SettingsError::Invalid {
+                key: SettingKey::QuickHistoryEnabled,
+                ..
+            })
+        ));
+        settings.hotkey = Settings::default().hotkey;
+        assert!(settings.validate().is_ok());
+        let previous = Settings {
+            quick_history_enabled: false,
+            ..settings.clone()
+        };
+        assert_eq!(
+            previous.diff(&settings),
+            vec![SettingKey::QuickHistoryEnabled]
+        );
+    }
 
     #[test]
     fn model_unload_counts_from_the_last_use() {

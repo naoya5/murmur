@@ -234,7 +234,11 @@ fn start() -> Result<Shell, String> {
 
     let hotkeys = Hotkeys::new(
         Arc::new(RuneMainThread::new()),
-        hotkey_callback(controller.clone(), Arc::clone(&services)),
+        hotkey_callback(
+            controller.clone(),
+            Arc::clone(&services),
+            Arc::downgrade(&host),
+        ),
     );
     services.set_hotkeys(hotkeys);
     // The settings' first side effects (hotkeys, autostart, models). The tray comes after, as
@@ -334,6 +338,7 @@ fn pill_click_handler(controller: ControllerHandle) -> pill::ClickHandler {
 fn hotkey_callback(
     controller: ControllerHandle,
     services: Arc<App>,
+    host: std::sync::Weak<RuneHost>,
 ) -> Arc<dyn Fn(HotkeyEvent) + Send + Sync> {
     Arc::new(move |event| match event {
         HotkeyEvent::MainDown => controller.event(Event::HotkeyDown {
@@ -352,6 +357,11 @@ fn hotkey_callback(
             controller.send(Msg::HotkeyDownWithLanguage(other));
         }
         HotkeyEvent::Annotations => controller.send(Msg::AnnotationsHotkey),
+        HotkeyEvent::QuickHistory => {
+            if let Some(host) = host.upgrade() {
+                host.open_quick_history();
+            }
+        }
         HotkeyEvent::Esc => controller.event(Event::Esc),
     })
 }

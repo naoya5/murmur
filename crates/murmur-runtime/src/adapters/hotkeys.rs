@@ -1,9 +1,8 @@
 //! Adapter: hotkeys, on top of `global-hotkey`.
 //!
 //! Registers the main hotkey, an optional alternate hotkey, the annotations hotkey and the
-//! translation hotkey (each only while its feature is on) and plain Esc. Press and release are
-//! reported separately so push-to-talk can work. The four configurable keys must differ; each
-//! setter refuses a clash with the other three.
+//! translation and quick-history hotkeys (each only while its feature is on) and plain Esc. Press
+//! and release are reported separately so push-to-talk can work. Active shortcuts must differ.
 //!
 //! The shell owns the main thread: macOS installs and removes keyboard shortcuts with Carbon on
 //! it, so the manager is created in `new` (the shell calls it during setup on the main thread)
@@ -32,6 +31,7 @@ pub enum HotkeyEvent {
     /// The translation hotkey (records Japanese for translation, like the main hotkey).
     TranslateDown,
     TranslateUp,
+    QuickHistory,
     Esc,
 }
 
@@ -60,6 +60,7 @@ struct State {
     alternate: Option<HotKey>,
     annotations: Option<HotKey>,
     translate: Option<HotKey>,
+    quick_history: Option<HotKey>,
     esc: bool,
     /// While suspended, nothing is registered with the system; `resume` restores it all.
     suspended: bool,
@@ -217,7 +218,14 @@ impl Hotkeys {
     pub fn set_main(&self, accelerator: &str) -> Result<(), HotkeyError> {
         let new = parse_accelerator(accelerator)?;
         let mut state = self.lock();
-        if [state.alternate, state.annotations, state.translate].contains(&Some(new)) {
+        if [
+            state.alternate,
+            state.annotations,
+            state.translate,
+            state.quick_history,
+        ]
+        .contains(&Some(new))
+        {
             return Err(HotkeyError::Conflict);
         }
         if state.main == Some(new) {
@@ -237,7 +245,15 @@ impl Hotkeys {
     pub fn set_alternate(&self, accelerator: Option<&str>) -> Result<(), HotkeyError> {
         let new = accelerator.map(parse_accelerator).transpose()?;
         let mut state = self.lock();
-        if new.is_some() && [state.main, state.annotations, state.translate].contains(&new) {
+        if new.is_some()
+            && [
+                state.main,
+                state.annotations,
+                state.translate,
+                state.quick_history,
+            ]
+            .contains(&new)
+        {
             return Err(HotkeyError::Conflict);
         }
         if new == state.alternate {
@@ -264,7 +280,15 @@ impl Hotkeys {
     pub fn set_annotations(&self, accelerator: Option<&str>) -> Result<(), HotkeyError> {
         let new = accelerator.map(parse_accelerator).transpose()?;
         let mut state = self.lock();
-        if new.is_some() && [state.main, state.alternate, state.translate].contains(&new) {
+        if new.is_some()
+            && [
+                state.main,
+                state.alternate,
+                state.translate,
+                state.quick_history,
+            ]
+            .contains(&new)
+        {
             return Err(HotkeyError::Conflict);
         }
         if new == state.annotations {
@@ -287,7 +311,15 @@ impl Hotkeys {
     pub fn set_translate(&self, accelerator: Option<&str>) -> Result<(), HotkeyError> {
         let new = accelerator.map(parse_accelerator).transpose()?;
         let mut state = self.lock();
-        if new.is_some() && [state.main, state.alternate, state.annotations].contains(&new) {
+        if new.is_some()
+            && [
+                state.main,
+                state.alternate,
+                state.annotations,
+                state.quick_history,
+            ]
+            .contains(&new)
+        {
             return Err(HotkeyError::Conflict);
         }
         if new == state.translate {
@@ -306,6 +338,35 @@ impl Hotkeys {
             }
         }
         state.translate = new;
+        Ok(())
+    }
+
+    /// Registers the fixed, opt-in copy-only history shortcut.
+    pub fn set_quick_history(&self, on: bool) -> Result<(), HotkeyError> {
+        let key = parse_accelerator(murmur_core::settings::QUICK_HISTORY_HOTKEY)?;
+        let mut state = self.lock();
+        if state.quick_history.is_some() == on {
+            return Ok(());
+        }
+        if on
+            && [
+                state.main,
+                state.alternate,
+                state.annotations,
+                state.translate,
+            ]
+            .contains(&Some(key))
+        {
+            return Err(HotkeyError::Conflict);
+        }
+        if !state.suspended {
+            if on {
+                self.register(key, HotkeyEvent::QuickHistory, None)?;
+            } else {
+                self.unregister(key);
+            }
+        }
+        state.quick_history = on.then_some(key);
         Ok(())
     }
 
@@ -338,6 +399,7 @@ impl Hotkeys {
             state.alternate,
             state.annotations,
             state.translate,
+            state.quick_history,
         ]
         .into_iter()
         .flatten()
@@ -385,6 +447,9 @@ impl Hotkeys {
                 Some(HotkeyEvent::TranslateUp),
             ));
         }
+        if let Some(history) = state.quick_history {
+            note(self.register(history, HotkeyEvent::QuickHistory, None));
+        }
         if state.esc {
             note(self.register(esc_hotkey(), HotkeyEvent::Esc, None));
         }
@@ -402,6 +467,7 @@ mod tests {
         // The defaults of the feature hotkeys, registered only at start when the feature is on.
         assert!(parse_accelerator(murmur_core::settings::DEFAULT_ANNOTATIONS_HOTKEY).is_ok());
         assert!(parse_accelerator(murmur_core::settings::DEFAULT_TRANSLATE_HOTKEY).is_ok());
+        assert!(parse_accelerator(murmur_core::settings::QUICK_HISTORY_HOTKEY).is_ok());
         assert!(parse_accelerator("CommandOrControl+Shift+D").is_ok());
         assert!(parse_accelerator("F5").is_ok());
         assert!(parse_accelerator("Ctrl+Option+KeyM").is_ok());
