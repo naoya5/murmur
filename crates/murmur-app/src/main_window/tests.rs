@@ -1443,6 +1443,18 @@ fn meetings_subtitle_buttons_export_the_full_transcript_only_after_confirmation(
         screen.press("meetings-find");
         screen.press("meetings-row-0");
         assert!(!screen.text().contains("次の開発の予定"));
+        let preferred = screen._scratch.path().join("preferred");
+        std::fs::create_dir(&preferred).unwrap();
+        let folder = preferred.to_string_lossy().into_owned();
+        screen.update(move |main| {
+            main.save(move |settings| settings.meetings_export_folder = Some(folder));
+        });
+        screen.settle();
+        screen.press("meetings-export");
+        let (_, options) = screen.rt.file_dialog().expect("Markdown picker");
+        assert_eq!(options.directory.as_ref(), Some(&preferred));
+        screen.rt.resolve_file_dialog(None).unwrap();
+        screen.settle();
         for (key, extension, name) in [
             ("meetings-export-srt", "srt", "SRT"),
             ("meetings-export-vtt", "vtt", "WebVTT"),
@@ -1451,6 +1463,10 @@ fn meetings_subtitle_buttons_export_the_full_transcript_only_after_confirmation(
             screen.press(key);
             let (kind, options) = screen.rt.file_dialog().expect("save picker");
             assert_eq!(kind, rune::FileDialogKind::Save);
+            assert!(
+                options.directory.is_none(),
+                "subtitle picker uses the default directory"
+            );
             assert!(options.title.contains(name));
             assert!(
                 options
