@@ -75,12 +75,27 @@ python3 tools/haas-coreml/model_smoke.py /tmp/murmur-haas-coreml /absolute/model
 cargo run -p murmur-runtime --example haas_probe -- /tmp/murmur-haas-coreml /absolute/model /absolute/synthetic.f32le
 ```
 
-The Core ML int8 fixture was downloaded and precompiled from model revision
-`d94a9ea278fe0b23d2e4fcc3c4d5e11d547ee061` (717 MB of source assets plus compiled
-Core ML models). First inference was stopped when the test Mac ran out of spare
-disk space; the supplied model smoke is not claimed to pass. A production
-installer must verify all bundle files (see the checked-in manifest), not just
-an encoder weight, and install atomically into a dedicated app-owned directory.
+### Apple Silicon smoke result
+
+On the development Mac, the CPU+GPU helper loaded the official int8 files
+at revision `d94a9ea278fe0b23d2e4fcc3c4d5e11d547ee061`. All 12 files
+(717 MB) matched the pinned sizes and digests before loading. One locally
+synthesized Japanese sentence produced:
+
+- Verbatim: えっと、明日の会議は、あの、午前10時からです。資料を確認してください。
+- Intended: 明日の会議は午前10時からです。資料を確認してください。
+- Stream, intended (chunk 2/right 8): 明日の会議は、あの午前10時からです。資料を確認してください。
+- Draft, first second only: えっと、明日の
+
+Local enrollment returned a 192-value voiceprint, which was not persisted.
+The single cold helper sequence (load, both offline passes, enrollment,
+Stream, Draft and reset) took 43.43 seconds, with a minimum of 4.14 GiB
+free. This is aggregate smoke timing, not per-mode latency, an accuracy
+benchmark, or evidence that streaming and offline intended outputs match.
+No voices were recorded. The source weights and synthetic audio were deleted
+from the private scratch directory after the test. Voice conditioning,
+dictionary boost, cancellation with loaded weights, native UI wiring and
+comparative latency remain unverified.
 
 ### Production handoff
 
