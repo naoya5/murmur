@@ -94,6 +94,10 @@ Murmur asks only for the permissions it uses, right before it uses them:
 If a text field does not accept the paste (password fields and other secure input), Murmur copies
 the text and tells you to press `Cmd + V`.
 
+Enable **Quick history** in **Settings > Privacy** to open a picker of eight recent dictations
+with `Option + Shift + V`. Choose Original or Processed, then Copy and paste yourself. The shortcut
+stays off by default, and does not open the picker when macOS Secure Input is active.
+
 ## Models
 
 You choose and download models in the app. Each download comes from a pinned revision on Hugging

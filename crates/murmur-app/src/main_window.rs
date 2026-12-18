@@ -136,6 +136,8 @@ pub struct Main {
     snapshot: Option<Snapshot>,
     /// The history screen's own state: its search field, its page and its expanded rows.
     pub history: history::State,
+    pub(crate) quick_history: views::quick_history::Picker,
+    main_window_focused: bool,
     pub library: meetings::Library,
     pub(crate) active_meeting: meetings::Active,
     /// The dictionary screen's draft entry.
@@ -210,6 +212,8 @@ impl Main {
             settings,
             snapshot: None,
             history: history::State::default(),
+            quick_history: Default::default(),
+            main_window_focused: false,
             library: meetings::Library::default(),
             active_meeting: Default::default(),
             dictionary: dictionary::State::default(),
@@ -403,6 +407,11 @@ impl Main {
             self.library.clear();
             self.active_meeting = Default::default();
         }
+        if !settings.quick_history_enabled
+            || self.settings.history_retention != settings.history_retention
+        {
+            self.close_quick_history();
+        }
         self.settings = settings.clone();
         self.strings = crate::i18n::for_ui_language(settings.ui_language);
         self.sync_meeting_edge();
@@ -465,6 +474,99 @@ impl Main {
         }
         let value = job();
         apply(self, value);
+    }
+
+    pub(crate) fn close_quick_history(&mut self) {
+        let hide = self.quick_history.open && self.quick_history.return_to_other_app;
+        self.quick_history.close();
+        if hide && let Some(handle) = self.handle() {
+            handle.hide();
+        }
+    }
+
+    pub(crate) fn quick_history_focus(&mut self, focused: bool, _: &mut rune::Tx) {
+        self.main_window_focused = focused;
+        if !focused {
+            self.close_quick_history();
+        }
+    }
+
+    pub(crate) fn open_quick_history(&mut self) {
+        if self.quick_history.open || murmur_runtime::platform::macos::secure_input_enabled() {
+            return;
+        }
+        self.load_quick_history();
+    }
+
+    fn load_quick_history(&mut self) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let settings = services.settings();
+        use murmur_core::session::PillView;
+        if !settings.quick_history_enabled
+            || !settings.onboarding_completed
+            || !matches!(
+                services.pill_state().view,
+                PillView::Hidden | PillView::Notice { .. }
+            )
+        {
+            return;
+        }
+        self.confirm = None;
+        self.toasts.clear();
+        let ticket = self.quick_history.begin();
+        self.quick_history.return_to_other_app = !self.main_window_focused;
+        if let Some(handle) = self.handle() {
+            handle.open();
+        }
+        self.run(
+            move || {
+                services
+                    .store()
+                    .recent_successes(views::quick_history::cutoff(settings.history_retention), 8)
+                    .map_err(|_| ())
+            },
+            move |main, result| main.quick_history.complete(ticket, result),
+        );
+    }
+
+    pub(crate) fn copy_from_quick_history(
+        &mut self,
+        id: String,
+        version: views::quick_history::Version,
+    ) {
+        if !self.quick_history.open || self.quick_history.pending {
+            return;
+        }
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let ticket = self.quick_history.ticket;
+        self.quick_history.pending = true;
+        self.run(
+            move || {
+                copy_saved_quick_history(
+                    &services,
+                    &id,
+                    version,
+                    murmur_runtime::platform::macos::secure_input_enabled,
+                    |body| murmur_runtime::adapters::output::copy_text(body).map_err(|_| ()),
+                )
+            },
+            move |main, result| {
+                if !main.quick_history.open || main.quick_history.ticket != ticket {
+                    return;
+                }
+                main.quick_history.pending = false;
+                if result.is_ok() {
+                    main.close_quick_history();
+                    main.toast(main.t().common.copied);
+                } else {
+                    main.quick_history.copy_failed = true;
+                }
+            },
+        );
     }
 
     /// Copies `body` to the clipboard, on a blocking thread, and says so.
@@ -1180,6 +1282,9 @@ pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
                 .color(t.ink2),
         );
     }
+    if main.quick_history.open && main.settings().quick_history_enabled {
+        return root.child(views::quick_history::view(main, t));
+    }
     if !main.settings().onboarding_completed {
         root = root.child(onboarding::view(main, t));
     } else {
@@ -1199,6 +1304,33 @@ pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
         ));
     }
     root
+}
+
+/// Copy exactly the requested version of a still-retained dictation, never the preview text.
+fn copy_saved_quick_history(
+    services: &App,
+    id: &str,
+    version: views::quick_history::Version,
+    secure_input: impl Fn() -> bool,
+    copy: impl FnOnce(&str) -> Result<(), ()>,
+) -> Result<(), ()> {
+    use views::quick_history::{cutoff, version_text};
+    if secure_input() {
+        return Err(());
+    }
+    let item = services.store().get(id).map_err(|_| ())?.ok_or(())?;
+    let settings = services.settings();
+    if !settings.quick_history_enabled
+        || item.created_at_ms < cutoff(settings.history_retention)
+        || item.status != murmur_runtime::adapters::store::TranscriptStatus::Ok
+    {
+        return Err(());
+    }
+    let body = version_text(&item, version).ok_or(())?;
+    if secure_input() {
+        return Err(());
+    }
+    copy(body)
 }
 
 /// Runs a confirmed action.

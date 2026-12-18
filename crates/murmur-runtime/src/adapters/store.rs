@@ -524,6 +524,27 @@ impl Store {
         row.transpose()
     }
 
+    /// Most recent completed dictations eligible for the copy-only history picker.
+    pub fn recent_successes(
+        &self,
+        cutoff_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<TranscriptRow>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(concat!(
+            "SELECT ",
+            columns!(),
+            " FROM transcripts WHERE status = 'ok' AND text IS NOT NULL AND text != ''
+              AND created_at >= ?1 ORDER BY created_at DESC, id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![cutoff_ms, limit], read_row)?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row??);
+        }
+        Ok(result)
+    }
+
     /// Newest first. `query` is a plain substring (empty = everything); `%` and `_` are literal.
     pub fn list(
         &self,

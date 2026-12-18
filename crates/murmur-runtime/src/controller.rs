@@ -91,6 +91,8 @@ pub enum Msg {
     HotkeyDownWithLanguage(Language),
     /// The translation hotkey went down (experimental). Its release is a plain `HotkeyUp`.
     TranslateHotkey,
+    /// The optional history picker can only take focus between dictation sessions.
+    QuickHistoryHotkey,
     /// The annotations hotkey. The permissions are checked here, right before use (G8).
     AnnotationsHotkey,
     CaptureOpened {
@@ -367,6 +369,14 @@ impl Controller {
                     mode: settings.record_mode,
                     refine: profile_refine(&settings, language, self.profile_override),
                 })
+            }
+            Msg::QuickHistoryHotkey => {
+                if matches!(self.machine.state(), State::Idle { .. })
+                    && self.services.settings().quick_history_enabled
+                {
+                    self.host.show_quick_history();
+                }
+                None
             }
             Msg::TranslateHotkey => {
                 let settings = self.services.settings();

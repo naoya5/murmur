@@ -144,7 +144,10 @@ pub fn run() {
         let window_host = window_host.clone();
         let mut app = RuneApp::new(main_window::spec())
             .init(move || Main::attached(Arc::clone(&window_services), window_host))
-            .on_focus(Main::meeting_window_focus)
+            .on_focus(|main, focused, tx| {
+                main.meeting_window_focus(focused, tx);
+                main.quick_history_focus(focused, tx);
+            })
             .args(Vec::new())
             .titlebar(rune::Titlebar::new(30.0))
             // Murmur lives in the menu bar: closing the main window leaves the app (the hotkey,
@@ -347,6 +350,7 @@ fn hotkey_callback(
             controller.send(Msg::HotkeyDownWithLanguage(other));
         }
         HotkeyEvent::Annotations => controller.send(Msg::AnnotationsHotkey),
+        HotkeyEvent::QuickHistory => controller.send(Msg::QuickHistoryHotkey),
         HotkeyEvent::Esc => controller.event(Event::Esc),
     })
 }
