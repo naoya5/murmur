@@ -147,6 +147,8 @@ pub enum HaasCompute {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HaasV15Settings {
+    /// Uses the private local Core ML bundle only for Japanese dictation.
+    pub dictation_enabled: bool,
     pub output: HaasOutput,
     pub live: HaasLive,
     pub latency: HaasLatency,

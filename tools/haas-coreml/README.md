@@ -58,11 +58,16 @@ the helper alone does not enable the model or install any weights.
 
 ## Remaining app integration
 
-This branch does not make v1.5 selectable in the application. The shared
-inference worker understands the exact model ID, checks the sealed helper and
-pinned artifact, and does not fall back to speech.cpp on a load failure. Meetings
-rejects the experimental ID. The Settings model picker does not produce this
-model spec yet; the draft does not register it in the file-based model catalog. Test official weights, both output modes on the
+The Models screen offers v1.5 for Japanese dictation only in an opt-in signed
+bundle, after startup verification of the exact int8 directory under
+`models/haas-coreml` (the private root must be mode 0700) and an installed
+Silero VAD. Restart the app after externally provisioning these development
+assets. This draft does not add a download or first-run setup flow.
+The shared inference worker rechecks the helper and pinned artifact and does
+not fall back to speech.cpp on a load failure. Meetings, translation and
+annotations continue to use the separate older Japanese model choice.
+Only the offline output style is offered, and only after the backend loads.
+Live, compute-device, dictionary-boost and enrollment UI remain hidden. Test official weights, both output modes on the
 same fixture, exact mode/latency propagation, stream cancellation, voiceprint
 deletion, dictionary boost, and regression coverage for the legacy model.
 

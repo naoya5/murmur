@@ -50,6 +50,7 @@ pub struct HaasCoreMlEngine {
     enrollment: bool,
     mode: &'static str,
     bundled: bool,
+    load_cancel: CancelToken,
 }
 
 impl HaasCoreMlEngine {
@@ -62,10 +63,14 @@ impl HaasCoreMlEngine {
             enrollment: false,
             mode,
             bundled: false,
+            load_cancel: CancelToken::new(),
         }
     }
 
-    pub(crate) fn bundled(output: murmur_core::settings::HaasOutput) -> Result<Self, EngineError> {
+    pub(crate) fn bundled(
+        output: murmur_core::settings::HaasOutput,
+        load_cancel: CancelToken,
+    ) -> Result<Self, EngineError> {
         if !cfg!(target_arch = "aarch64") || !crate::platform::macos::meetings_supported() {
             return Err(EngineError::Unsupported(
                 "Haas Core ML requires Apple Silicon and macOS 15+".into(),
@@ -76,6 +81,7 @@ impl HaasCoreMlEngine {
         })?;
         let mut engine = Self::new(helper, mode_name(output));
         engine.bundled = true;
+        engine.load_cancel = load_cancel;
         Ok(engine)
     }
 
@@ -125,7 +131,7 @@ impl SpeechEngine for HaasCoreMlEngine {
             }
         }
         let mut child = Bridge::start(&self.helper)?;
-        let reply = child.load(&model.path, "cpuAndGPU", &CancelToken::new())?;
+        let reply = child.load(&model.path, "cpuAndGPU", &self.load_cancel)?;
         self.vocabulary = reply.vocabulary.unwrap_or(false);
         self.streaming = reply.streaming.unwrap_or(false);
         self.enrollment = reply.enrollment.unwrap_or(false);

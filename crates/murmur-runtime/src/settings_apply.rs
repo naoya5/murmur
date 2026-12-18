@@ -152,6 +152,9 @@ pub fn update(
     {
         services.ensure_model_loaded(next.language);
     }
+    if !old.haas_v15.dictation_enabled && next.haas_v15.dictation_enabled {
+        services.prepare_haas_dictation();
+    }
     host.settings_changed(&next);
     host.refresh_tray();
     match first_error {
@@ -327,7 +330,18 @@ fn apply(
                     ApplyError::Hotkey(error.to_string())
                 })
         }
-        SettingKey::HaasV15 => Ok(()),
+        SettingKey::HaasV15 => {
+            if next.haas_v15.dictation_enabled
+                && !old.haas_v15.dictation_enabled
+                && !services.check_haas_dictation()
+            {
+                next.haas_v15 = old.haas_v15;
+                return Err(ApplyError::Invalid(
+                    "Haas Core ML is not ready for Japanese dictation".into(),
+                ));
+            }
+            Ok(())
+        }
         SettingKey::Language | SettingKey::Models => {
             // The model is preloaded in `update` once the new settings are in place; the old model
             // serves until then. Language is read at the start of each recording.

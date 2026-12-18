@@ -500,6 +500,63 @@ fn the_models_screen_lists_the_catalog_and_the_refiners_only_when_asked() {
 }
 
 #[test]
+fn haas_selector_is_hidden_until_ready_and_can_turn_off_an_unavailable_selection() {
+    let mut plain = Screen::open("haas-no-bundle", &[]);
+    plain.press("nav-models");
+    assert!(!plain.has("haas-dictation-select"));
+    assert!(!plain.has("haas-output"));
+
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    let original = settings.models.ja.clone();
+    settings.haas_v15.dictation_enabled = true;
+    let mut selected = Screen::sized("haas-bundle-missing", settings, &[], (1100.0, 1250.0));
+    selected.press("nav-models");
+    assert!(selected.has("haas-dictation-unavailable"));
+    assert!(!selected.has("haas-output"));
+    assert!(!selected.has("haas-compute"));
+    assert!(!selected.has("haas-live"));
+    selected.press("haas-dictation-select");
+    let after = selected.services.settings();
+    assert!(!after.haas_v15.dictation_enabled);
+    assert_eq!(after.models.ja, original);
+}
+
+#[test]
+fn haas_loaded_fixture_shows_only_offline_style_and_saves_the_choice() {
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    settings.haas_v15.dictation_enabled = true;
+    let mut screen = Screen::sized("haas-style", settings, &[], (1100.0, 1250.0));
+    screen.press("nav-models");
+    // Simulate a verified and loaded engine snapshot, without opening Core ML or using a microphone.
+    screen.update(|main| {
+        let snapshot = main.snapshot.as_mut().expect("models snapshot");
+        snapshot.haas_ready = true;
+        snapshot.haas_v15 = Some(views::models::HaasCapabilities {
+            intended: true,
+            streaming: false,
+            compute: false,
+            vocabulary: false,
+        });
+    });
+    assert!(screen.has("haas-output"));
+    assert!(!screen.has("haas-live"));
+    assert!(!screen.has("haas-compute"));
+    assert!(!screen.has("haas-boost"));
+    screen.press("haas-output-select-trigger");
+    screen.press("option-1");
+    assert_eq!(
+        screen.services.settings().haas_v15.output,
+        murmur_core::settings::HaasOutput::Intended
+    );
+}
+
+#[test]
 fn settings_renders_in_both_languages_and_a_toggle_saves() {
     let settings = Settings {
         onboarding_completed: true,

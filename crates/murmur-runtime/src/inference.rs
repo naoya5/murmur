@@ -753,13 +753,14 @@ impl Worker {
     }
 
     fn ensure_model(&mut self, spec: &ModelSpec) -> Result<(), EngineError> {
-        self.ensure_model_with_output(spec, Default::default())
+        self.ensure_model_with_output(spec, Default::default(), &CancelToken::new())
     }
 
     fn ensure_model_with_output(
         &mut self,
         spec: &ModelSpec,
         haas_output: murmur_core::settings::HaasOutput,
+        load_cancel: &CancelToken,
     ) -> Result<(), EngineError> {
         if self.engine.as_ref().is_some_and(|e| {
             e.id == spec.entry.id
@@ -779,6 +780,7 @@ impl Worker {
             if spec.entry.id == murmur_core::settings::HAAS_V15_COREML_ID {
                 Box::new(crate::adapters::haas_engine::HaasCoreMlEngine::bundled(
                     haas_output,
+                    load_cancel.clone(),
                 )?)
             } else {
                 (self.engines)(spec.entry.family)
@@ -891,7 +893,7 @@ impl Worker {
         if req.cancel.is_cancelled() {
             return Err(InferenceError::Cancelled);
         }
-        self.ensure_model_with_output(&req.model, req.haas_output)
+        self.ensure_model_with_output(&req.model, req.haas_output, &req.cancel)
             .map_err(InferenceError::ModelLoad)?;
         if req.cancel.is_cancelled() {
             return Err(InferenceError::Cancelled);

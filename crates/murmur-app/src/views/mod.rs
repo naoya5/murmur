@@ -107,6 +107,7 @@ pub struct Snapshot {
     pub history: Option<HistoryPage>,
     pub models: Vec<ModelInfo>,
     pub haas_v15: Option<models::HaasCapabilities>,
+    pub haas_ready: bool,
     pub permissions: Permissions,
     pub refiner: RefinerStatus,
     pub meetings: Option<MeetingView>,
@@ -197,9 +198,18 @@ pub fn load(services: &Arc<App>, page: &PageRequest) -> Snapshot {
             })
             .collect()
     };
+    let haas_ready = services.check_haas_dictation();
+    let haas_loaded =
+        services.inference().loaded_model() == Some(murmur_core::settings::HAAS_V15_COREML_ID);
     Snapshot {
-        // The Core ML adapter will publish capabilities here only after a successful load.
-        haas_v15: None,
+        haas_ready,
+        // Only the offline style route is wired end-to-end at this point.
+        haas_v15: (haas_ready && haas_loaded).then_some(models::HaasCapabilities {
+            intended: true,
+            streaming: false,
+            compute: false,
+            vocabulary: false,
+        }),
         dashboard,
         history,
         models: catalogue,

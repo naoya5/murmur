@@ -193,6 +193,7 @@ impl ControllerHandle {
 struct SessionCtx {
     language: Language,
     haas_output: murmur_core::settings::HaasOutput,
+    haas_selected: bool,
     spool_path: PathBuf,
     t_hotkey: Instant,
     t_stop: Option<Instant>,
@@ -476,7 +477,9 @@ impl Controller {
                     Some(raw) => {
                         let model_has_vocabulary = output.custom_vocabulary;
                         let opts = FormatOptions {
-                            remove_fillers: settings.remove_fillers,
+                            // v1.5 has already applied its chosen filler policy.
+                            remove_fillers: settings.remove_fillers
+                                && output.model_id != murmur_core::settings::HAAS_V15_COREML_ID,
                             add_final_punctuation: settings.add_final_punctuation,
                             apply_dictionary: !model_has_vocabulary,
                         };
@@ -776,13 +779,17 @@ impl Controller {
         // An annotation session is transcribed per segment at stop instead; it only warms the
         // model here.
         let annotation = kind == SessionKind::Annotation;
+        let haas_selected = !annotation
+            && language == Language::Ja
+            && settings.haas_v15.dictation_enabled
+            && holder == Holder::Dictation;
         if annotation
             && !busy
             && let Some((model, vad)) = self.services.model_specs(language)
         {
             self.services.inference().warm(model, vad);
         }
-        let specs = (!annotation && !busy)
+        let specs = (!annotation && !busy && !haas_selected)
             .then(|| self.services.model_specs(language))
             .flatten();
         let stream = specs
@@ -810,6 +817,7 @@ impl Controller {
             SessionCtx {
                 language,
                 haas_output: settings.haas_v15.output,
+                haas_selected,
                 spool_path: spool_path.clone(),
                 t_hotkey: Instant::now(),
                 t_stop: None,
@@ -939,6 +947,7 @@ impl Controller {
         let mut audio_rx = ctx.audio_rx.clone();
         let language = ctx.language;
         let haas_output = ctx.haas_output;
+        let haas_selected = ctx.haas_selected;
         let cancel = ctx.cancel.clone();
         let stream = ctx.stream;
         let services = self.services.clone();
@@ -971,10 +980,13 @@ impl Controller {
                 Some(pcm) => {
                     let settings = services.settings();
                     let vocabulary = scoped_vocabulary(&settings, language);
-                    match services.model_specs(language) {
+                    match services.dictation_model_specs(language, haas_selected) {
                         Some((model, vad)) => {
-                            let loading =
-                                services.inference().loaded_model() != Some(model.entry.id);
+                            // A different v1.5 style restarts the helper even when its ID
+                            // is already resident. Also budget Core ML's first graph compilation.
+                            let loading = model.entry.id
+                                == murmur_core::settings::HAAS_V15_COREML_ID
+                                || services.inference().loaded_model() != Some(model.entry.id);
                             if loading {
                                 let _ = tx.send(Msg::Core(Event::ModelLoading { session }));
                             }

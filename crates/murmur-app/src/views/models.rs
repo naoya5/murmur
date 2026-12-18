@@ -119,8 +119,52 @@ pub fn view(main: &Main, t: Tokens) -> El {
         s.models.for_japanese,
         recognition(Language::Ja),
     ));
-    if let Some(capabilities) = selected_haas(main.settings().models.ja.as_str(), snapshot.haas_v15)
-    {
+    let enabled = main.settings().haas_v15.dictation_enabled;
+    if snapshot.haas_ready || enabled {
+        let ja = main.t().locale.tight();
+        let label = |en, jp| if ja { jp } else { en };
+        let helper = label(
+            "Japanese dictation only. Meetings and translation keep your other Japanese model.",
+            "日本語の音声入力のみ。会議と翻訳では今までの日本語モデルを使います。",
+        );
+        let action = if enabled {
+            label("Use other Japanese model", "従来の日本語モデルを使う")
+        } else {
+            label(
+                "Use Haas-ja v1.5 for dictation",
+                "音声入力に Haas-ja v1.5 を使う",
+            )
+        };
+        let mut rows = vec![ui::note_row(t, "haas-dictation-hint", helper.to_owned())];
+        if enabled && !snapshot.haas_ready {
+            rows.push(ui::note_row(
+                t,
+                "haas-dictation-unavailable",
+                label(
+                    "The verified helper or model is unavailable.",
+                    "検証済みエンジンまたはモデルが見つかりません。",
+                )
+                .to_owned(),
+            ));
+        }
+        rows.push(ui::button(
+            t,
+            "haas-dictation-select",
+            action,
+            false,
+            false,
+            move |main: &mut Main| {
+                main.save(move |settings| settings.haas_v15.dictation_enabled = !enabled);
+            },
+        ));
+        sections = sections.child(ui::group(t, Some("Haas-ja v1.5 · Core ML"), rows));
+    }
+    let selected = if enabled {
+        HAAS_V15_COREML_ID
+    } else {
+        main.settings().models.ja.as_str()
+    };
+    if let Some(capabilities) = selected_haas(selected, snapshot.haas_v15) {
         sections = sections.child(haas_settings(main, t, capabilities));
     }
     sections = sections.child(group(
@@ -159,6 +203,7 @@ pub fn view(main: &Main, t: Tokens) -> El {
 pub struct HaasCapabilities {
     pub intended: bool,
     pub streaming: bool,
+    pub compute: bool,
     pub vocabulary: bool,
 }
 
@@ -232,26 +277,28 @@ fn haas_settings(main: &Main, t: Tokens, caps: HaasCapabilities) -> El {
             ));
         }
     }
-    let devices = [
-        HaasCompute::CpuAndGpu,
-        HaasCompute::CpuAndNeuralEngine,
-        HaasCompute::CpuOnly,
-        HaasCompute::All,
-    ];
-    rows.push(haas_choice(
-        t,
-        main,
-        "haas-compute",
-        label("Compute units", "処理デバイス"),
-        vec![
-            "CPU + GPU".into(),
-            "CPU + Neural Engine".into(),
-            label("CPU only", "CPU のみ").into(),
-            label("Automatic", "自動").into(),
-        ],
-        devices.iter().position(|v| *v == cfg.compute).unwrap_or(0),
-        move |cfg, index| cfg.compute = devices[index],
-    ));
+    if caps.compute {
+        let devices = [
+            HaasCompute::CpuAndGpu,
+            HaasCompute::CpuAndNeuralEngine,
+            HaasCompute::CpuOnly,
+            HaasCompute::All,
+        ];
+        rows.push(haas_choice(
+            t,
+            main,
+            "haas-compute",
+            label("Compute units", "処理デバイス"),
+            vec![
+                "CPU + GPU".into(),
+                "CPU + Neural Engine".into(),
+                label("CPU only", "CPU のみ").into(),
+                label("Automatic", "自動").into(),
+            ],
+            devices.iter().position(|v| *v == cfg.compute).unwrap_or(0),
+            move |cfg, index| cfg.compute = devices[index],
+        ));
+    }
     if caps.vocabulary
         && settings
             .dictionary
@@ -311,7 +358,7 @@ fn haas_choice(
                 main.models.haas_menu = None;
                 let update = update.clone();
                 main.save(move |settings| {
-                    if settings.models.ja == HAAS_V15_COREML_ID {
+                    if settings.haas_v15.dictation_enabled {
                         update(&mut settings.haas_v15, index);
                     }
                 });
@@ -328,6 +375,7 @@ mod haas_gate_tests {
         let caps = Some(HaasCapabilities {
             intended: true,
             streaming: true,
+            compute: true,
             vocabulary: true,
         });
         assert_eq!(selected_haas(HAAS_V15_COREML_ID, caps), caps);

@@ -86,6 +86,7 @@ fn support_dir(folder: &str) -> Result<PathBuf, String> {
 }
 
 pub struct App {
+    haas_dictation: OnceLock<Option<PathBuf>>,
     paths: Paths,
     settings: RwLock<Arc<Settings>>,
     pub(crate) settings_update: Mutex<()>,
@@ -127,6 +128,7 @@ impl App {
             annotation: None,
         };
         App {
+            haas_dictation: OnceLock::new(),
             paths,
             settings: RwLock::new(Arc::new(settings)),
             settings_update: Mutex::new(()),
@@ -203,6 +205,63 @@ impl App {
         let model = self.models.spec(settings.models.for_language(language))?;
         let vad = self.models.spec(catalog::VAD_MODEL)?;
         Some((model, vad))
+    }
+
+    /// Readiness for an optional local bundle. Call from a blocking settings
+    /// task or view loader: signature and artifact hashing are not hot-path work.
+    pub fn check_haas_dictation(&self) -> bool {
+        let ready = self.haas_dictation.get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                if crate::platform::macos::meetings_supported() {
+                    use crate::adapters::haas_model;
+                    haas_model::bundled_helper()?;
+                    return haas_model::verified_installed_model(
+                        &self.paths.models.join("haas-coreml"),
+                    )
+                    .ok();
+                }
+            }
+            None
+        });
+        ready.is_some() && self.models.spec(catalog::VAD_MODEL).is_some()
+    }
+
+    /// Dictation does not change the saved legacy model used by other workflows.
+    /// Once v1.5 is selected, a missing artifact does not fall back silently.
+    pub fn dictation_model_specs(
+        &self,
+        language: Language,
+        use_haas: bool,
+    ) -> Option<(ModelSpec, ModelSpec)> {
+        if !use_haas || language != Language::Ja {
+            return self.model_specs(language);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let path = self.haas_dictation.get()?.as_ref()?.clone();
+            let vad = self.models.spec(catalog::VAD_MODEL)?;
+            Some((
+                ModelSpec {
+                    entry: &crate::adapters::haas_engine::EXPERIMENTAL_MODEL,
+                    path,
+                },
+                vad,
+            ))
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    /// Performs startup readiness off the UI thread when this route was selected.
+    pub fn prepare_haas_dictation(&self) {
+        if self.settings().haas_v15.dictation_enabled
+            && self.check_haas_dictation()
+            && let Some((model, vad)) = self.dictation_model_specs(Language::Ja, true)
+            && self.inference.loaded_model() != Some(model.entry.id)
+        {
+            self.inference.preload(model, vad);
+        }
     }
 
     /// Loads the model for `language` in the background if it is installed.
