@@ -1,13 +1,11 @@
 //! Explicit developer probe of the real Core ML adapter; not available in the normal app.
-mod bridge;
-mod engine;
 
 use std::path::Path;
 use std::process::ExitCode;
 
-use engine::{EXPERIMENTAL_MODEL, HaasCoreMlEngine};
 use murmur_core::Language;
 use murmur_core::ports::{CancelToken, ModelSpec, SpeechEngine, TranscribeOptions};
+use murmur_runtime::adapters::haas_engine::{EXPERIMENTAL_MODEL, HaasCoreMlEngine};
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();

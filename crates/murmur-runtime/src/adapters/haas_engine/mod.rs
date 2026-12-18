@@ -1,5 +1,5 @@
-//! Gated SpeechEngine routing for a development probe only. The app does not register this
-//! model until a signed helper and verified directory installer are available.
+//! Exact-ID Core ML engine. The experimental descriptor is not registered in the normal catalog.
+mod bridge;
 
 use std::path::PathBuf;
 
@@ -11,9 +11,10 @@ use murmur_core::ports::{
 };
 use serde_json::json;
 
-use crate::bridge::Bridge;
+use self::bridge::Bridge;
+use crate::adapters::haas_model;
 
-const ID: &str = "haas-ja-v1.5-coreml";
+const ID: &str = murmur_core::settings::HAAS_V15_COREML_ID;
 
 pub const EXPERIMENTAL_MODEL: ModelEntry = ModelEntry {
     id: ID,
@@ -48,6 +49,7 @@ pub struct HaasCoreMlEngine {
     streaming: bool,
     enrollment: bool,
     mode: &'static str,
+    bundled: bool,
 }
 
 impl HaasCoreMlEngine {
@@ -59,7 +61,22 @@ impl HaasCoreMlEngine {
             streaming: false,
             enrollment: false,
             mode,
+            bundled: false,
         }
+    }
+
+    pub(crate) fn bundled() -> Result<Self, EngineError> {
+        if !cfg!(target_arch = "aarch64") || !crate::platform::macos::meetings_supported() {
+            return Err(EngineError::Unsupported(
+                "Haas Core ML requires Apple Silicon and macOS 15+".into(),
+            ));
+        }
+        let helper = haas_model::bundled_helper().ok_or_else(|| {
+            EngineError::Other("verified bundled Haas Core ML helper unavailable".into())
+        })?;
+        let mut engine = Self::new(helper, "verbatim");
+        engine.bundled = true;
+        Ok(engine)
     }
 
     pub fn upstream_extra_capabilities(&self) -> (bool, bool) {
@@ -87,6 +104,17 @@ impl SpeechEngine for HaasCoreMlEngine {
             return Err(EngineError::Unsupported(
                 "not a Haas v1.5 Core ML directory".into(),
             ));
+        }
+        if self.bundled {
+            let root = model.path.parent().ok_or(EngineError::NotLoaded)?;
+            let path = haas_model::verified_installed_model(root).map_err(|_| {
+                EngineError::ModelFile("Haas Core ML artifact failed verification".into())
+            })?;
+            if model.path != path {
+                return Err(EngineError::ModelFile(
+                    "unexpected Haas Core ML artifact path".into(),
+                ));
+            }
         }
         let mut child = Bridge::start(&self.helper)?;
         let reply = child.load(&model.path, "cpuAndGPU", &CancelToken::new())?;
@@ -143,7 +171,8 @@ impl SpeechEngine for HaasCoreMlEngine {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test fixture setup failures should fail the test.
 mod tests {
     use super::*;
     use std::fs;

@@ -58,9 +58,11 @@ the helper alone does not enable the model or install any weights.
 
 ## Remaining app integration
 
-This branch does not make v1.5 selectable in the application. Wire a verified
-bundle manifest/atomic installer and child lifecycle in runtime; only then show
-settings on the v1.5 model row. Test official weights, both output modes on the
+This branch does not make v1.5 selectable in the application. The shared
+inference worker understands the exact model ID, checks the sealed helper and
+pinned artifact, and does not fall back to speech.cpp on a load failure. Meetings
+rejects the experimental ID. The Settings model picker does not produce this
+model spec yet; the draft does not register it in the file-based model catalog. Test official weights, both output modes on the
 same fixture, exact mode/latency propagation, stream cancellation, voiceprint
 deletion, dictionary boost, and regression coverage for the legacy model.
 

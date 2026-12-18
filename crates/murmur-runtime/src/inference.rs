@@ -638,6 +638,11 @@ impl Worker {
         &mut self,
         req: MeetingWindowRequest,
     ) -> Result<Option<MeetingWindowText>, InferenceError> {
+        if req.model.entry.id == murmur_core::settings::HAAS_V15_COREML_ID {
+            return Err(InferenceError::ModelLoad(EngineError::Unsupported(
+                "Haas Core ML is not enabled for Meetings".into(),
+            )));
+        }
         if req.cancel.is_cancelled() {
             return Err(InferenceError::Cancelled);
         }
@@ -746,7 +751,11 @@ impl Worker {
     }
 
     fn ensure_model(&mut self, spec: &ModelSpec) -> Result<(), EngineError> {
-        if self.engine.as_ref().is_some_and(|e| e.id == spec.entry.id) {
+        if self.engine.as_ref().is_some_and(|e| {
+            e.id == spec.entry.id
+                && (e.id != murmur_core::settings::HAAS_V15_COREML_ID
+                    || e.engine.loaded() == Some(e.id))
+        }) {
             return Ok(());
         }
         // Free the old model before loading the new one (memory).
@@ -755,6 +764,14 @@ impl Worker {
         }
         self.set_loaded(None);
         let started = Instant::now();
+        #[cfg(target_os = "macos")]
+        let mut engine: Box<dyn SpeechEngine> =
+            if spec.entry.id == murmur_core::settings::HAAS_V15_COREML_ID {
+                Box::new(crate::adapters::haas_engine::HaasCoreMlEngine::bundled()?)
+            } else {
+                (self.engines)(spec.entry.family)
+            };
+        #[cfg(not(target_os = "macos"))]
         let mut engine = (self.engines)(spec.entry.family);
         engine.load(spec)?;
         let custom_vocabulary = engine.capabilities().custom_vocabulary;
@@ -1475,6 +1492,27 @@ mod tests {
             }
         }
         assert!(inference.wait_idle(Duration::from_secs(10)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn haas_exact_worker_route_refuses_unbundled_helper_without_using_legacy_engine() {
+        let _serial = serial();
+        let inference = Inference::spawn(engines, vads);
+        let loads = LOADS.load(Ordering::SeqCst);
+        let mut req = request(vec![0.5; 16_000], catalog::DEFAULT_JA_MODEL);
+        req.model = ModelSpec {
+            entry: &crate::adapters::haas_engine::EXPERIMENTAL_MODEL,
+            path: PathBuf::from("/nonexistent-haas-weights"),
+        };
+        let result = rt().block_on(inference.transcribe(req));
+        assert!(matches!(result, Err(InferenceError::ModelLoad(_))));
+        assert_eq!(LOADS.load(Ordering::SeqCst), loads);
+        assert_eq!(inference.loaded_model(), None);
+        let normal = request(vec![0.5; 16_000], catalog::DEFAULT_JA_MODEL);
+        let normal = rt().block_on(inference.transcribe(normal)).unwrap();
+        assert_eq!(normal.model_id, catalog::DEFAULT_JA_MODEL);
+        assert_eq!(LOADS.load(Ordering::SeqCst), loads + 1);
     }
 
     #[test]
