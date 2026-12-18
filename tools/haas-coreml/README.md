@@ -117,9 +117,10 @@ comparative latency remain unverified.
    factory should distinguish Core ML from speech.cpp, with immutable
    capability flags read on successful load. In `App::model_specs` preserve
    exact selected identity; an explicit v1.5 selection that cannot load must
-   report that fact, not silently fall back to v1.0. Snapshot model output
-   settings at capture start; waits/cancellations must be bounded and kill and
-   reap only the app-owned helper.
+   report that fact, not silently fall back to v1.0. The controller snapshots the
+   offline output style at capture start, and the inference worker applies it only
+   to the v1.5 engine. Live mode does not use the old segmented streaming path.
+   Extend the remaining settings and validation before enabling the UI.
 3. **Wire real controls:** use the separately staged settings schema, expose
    output style/compute/dictionary boost only for the selected, verified
    engine; route `Stream` and `Draft` through the foreground recorder's

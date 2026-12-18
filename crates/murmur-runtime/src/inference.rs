@@ -38,6 +38,7 @@ pub type EngineFactory = fn(Family) -> Box<dyn SpeechEngine>;
 pub type VadFactory = fn(&ModelSpec) -> Result<Box<dyn VoiceDetector>, EngineError>;
 
 pub struct TranscribeRequest {
+    pub haas_output: murmur_core::settings::HaasOutput,
     pub pcm: Arc<Vec<f32>>,
     pub language: Language,
     pub model: ModelSpec,
@@ -518,6 +519,7 @@ impl Inference {
 }
 
 struct LoadedEngine {
+    haas_output: murmur_core::settings::HaasOutput,
     id: &'static str,
     engine: Box<dyn SpeechEngine>,
     custom_vocabulary: bool,
@@ -751,10 +753,18 @@ impl Worker {
     }
 
     fn ensure_model(&mut self, spec: &ModelSpec) -> Result<(), EngineError> {
+        self.ensure_model_with_output(spec, Default::default())
+    }
+
+    fn ensure_model_with_output(
+        &mut self,
+        spec: &ModelSpec,
+        haas_output: murmur_core::settings::HaasOutput,
+    ) -> Result<(), EngineError> {
         if self.engine.as_ref().is_some_and(|e| {
             e.id == spec.entry.id
                 && (e.id != murmur_core::settings::HAAS_V15_COREML_ID
-                    || e.engine.loaded() == Some(e.id))
+                    || (e.haas_output == haas_output && e.engine.loaded() == Some(e.id)))
         }) {
             return Ok(());
         }
@@ -767,7 +777,9 @@ impl Worker {
         #[cfg(target_os = "macos")]
         let mut engine: Box<dyn SpeechEngine> =
             if spec.entry.id == murmur_core::settings::HAAS_V15_COREML_ID {
-                Box::new(crate::adapters::haas_engine::HaasCoreMlEngine::bundled()?)
+                Box::new(crate::adapters::haas_engine::HaasCoreMlEngine::bundled(
+                    haas_output,
+                )?)
             } else {
                 (self.engines)(spec.entry.family)
             };
@@ -781,6 +793,7 @@ impl Worker {
             "model loaded"
         );
         self.engine = Some(LoadedEngine {
+            haas_output,
             id: spec.entry.id,
             engine,
             custom_vocabulary,
@@ -878,7 +891,7 @@ impl Worker {
         if req.cancel.is_cancelled() {
             return Err(InferenceError::Cancelled);
         }
-        self.ensure_model(&req.model)
+        self.ensure_model_with_output(&req.model, req.haas_output)
             .map_err(InferenceError::ModelLoad)?;
         if req.cancel.is_cancelled() {
             return Err(InferenceError::Cancelled);
@@ -1447,6 +1460,7 @@ mod tests {
 
     fn request(pcm: Vec<f32>, model: &str) -> TranscribeRequest {
         TranscribeRequest {
+            haas_output: Default::default(),
             pcm: Arc::new(pcm),
             language: Language::Ja,
             model: spec(model),

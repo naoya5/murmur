@@ -192,6 +192,7 @@ impl ControllerHandle {
 /// Per-session data that the pure machine does not hold.
 struct SessionCtx {
     language: Language,
+    haas_output: murmur_core::settings::HaasOutput,
     spool_path: PathBuf,
     t_hotkey: Instant,
     t_stop: Option<Instant>,
@@ -784,28 +785,31 @@ impl Controller {
         let specs = (!annotation && !busy)
             .then(|| self.services.model_specs(language))
             .flatten();
-        let stream = specs.map(|(model, vad)| {
-            // Warm before the stream starts, overlapping the cold engine work with the user's speech.
-            self.services.inference().warm(model.clone(), vad.clone());
-            let id = StreamId(session.0);
-            let vocabulary = scoped_vocabulary(&settings, language);
-            self.services.inference().stream_start(
-                id,
-                StreamRequest {
-                    language,
-                    model,
-                    vad,
-                    vocabulary,
-                    cancel: cancel.clone(),
-                },
-            );
-            id
-        });
+        let stream = specs
+            .filter(|(model, _)| model.entry.id != murmur_core::settings::HAAS_V15_COREML_ID)
+            .map(|(model, vad)| {
+                // Warm before the stream starts, overlapping the cold engine work with the user's speech.
+                self.services.inference().warm(model.clone(), vad.clone());
+                let id = StreamId(session.0);
+                let vocabulary = scoped_vocabulary(&settings, language);
+                self.services.inference().stream_start(
+                    id,
+                    StreamRequest {
+                        language,
+                        model,
+                        vad,
+                        vocabulary,
+                        cancel: cancel.clone(),
+                    },
+                );
+                id
+            });
         let tap = stream.map(|id| self.services.inference().stream_tap(id));
         self.sessions.insert(
             session,
             SessionCtx {
                 language,
+                haas_output: settings.haas_v15.output,
                 spool_path: spool_path.clone(),
                 t_hotkey: Instant::now(),
                 t_stop: None,
@@ -934,6 +938,7 @@ impl Controller {
         };
         let mut audio_rx = ctx.audio_rx.clone();
         let language = ctx.language;
+        let haas_output = ctx.haas_output;
         let cancel = ctx.cancel.clone();
         let stream = ctx.stream;
         let services = self.services.clone();
@@ -975,6 +980,7 @@ impl Controller {
                             }
                             let budget = backstop_timeout(pcm.len(), loading);
                             let request = TranscribeRequest {
+                                haas_output,
                                 pcm,
                                 language,
                                 model,

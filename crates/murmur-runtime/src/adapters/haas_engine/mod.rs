@@ -65,7 +65,7 @@ impl HaasCoreMlEngine {
         }
     }
 
-    pub(crate) fn bundled() -> Result<Self, EngineError> {
+    pub(crate) fn bundled(output: murmur_core::settings::HaasOutput) -> Result<Self, EngineError> {
         if !cfg!(target_arch = "aarch64") || !crate::platform::macos::meetings_supported() {
             return Err(EngineError::Unsupported(
                 "Haas Core ML requires Apple Silicon and macOS 15+".into(),
@@ -74,13 +74,21 @@ impl HaasCoreMlEngine {
         let helper = haas_model::bundled_helper().ok_or_else(|| {
             EngineError::Other("verified bundled Haas Core ML helper unavailable".into())
         })?;
-        let mut engine = Self::new(helper, "verbatim");
+        let mut engine = Self::new(helper, mode_name(output));
         engine.bundled = true;
         Ok(engine)
     }
 
     pub fn upstream_extra_capabilities(&self) -> (bool, bool) {
         (self.streaming, self.enrollment)
+    }
+}
+
+fn mode_name(output: murmur_core::settings::HaasOutput) -> &'static str {
+    use murmur_core::settings::HaasOutput;
+    match output {
+        HaasOutput::Verbatim => "verbatim",
+        HaasOutput::Intended => "intended",
     }
 }
 
@@ -214,7 +222,10 @@ done
     #[test]
     fn exact_model_route_propagates_intended_mode_and_never_falls_back() {
         let fixture = Fixture::new();
-        let mut engine = HaasCoreMlEngine::new(fixture.0.join("helper"), "intended");
+        let mut engine = HaasCoreMlEngine::new(
+            fixture.0.join("helper"),
+            mode_name(murmur_core::settings::HaasOutput::Intended),
+        );
         let spec = ModelSpec {
             entry: &EXPERIMENTAL_MODEL,
             path: fixture.0.clone(),
