@@ -51,10 +51,11 @@ pub(super) fn canvas(
     let labels = &s.meetings;
     let elapsed = clock(snapshot.elapsed_ms);
     let active = &main.active_meeting;
-    let matching = snapshot
+    let draft_id = snapshot
         .capture_id
-        .as_ref()
-        .is_some_and(|id| active.belongs_to(id));
+        .as_deref()
+        .filter(|id| active.belongs_to(id));
+    let stop_id = snapshot.capture_id.clone();
     let header = row()
         .key("meetings-recording-toolbar")
         .w_full()
@@ -94,8 +95,12 @@ pub(super) fn canvas(
             "meetings-stop",
             labels.stop,
             true,
-            false,
-            Main::confirm_meeting_stop,
+            stop_id.is_none(),
+            move |main: &mut Main| {
+                if let Some(id) = &stop_id {
+                    main.confirm_meeting_stop(id);
+                }
+            },
         ));
 
     let tabs = row()
@@ -146,12 +151,9 @@ pub(super) fn canvas(
             Main::hide_meeting_window,
         ));
 
-    let memo = || {
-        if matching {
-            memo_panel(main, t, &active.memo, false)
-        } else {
-            pane(t, "meetings-memo-panel")
-        }
+    let memo = || match draft_id {
+        Some(id) => memo_panel(main, t, id, false),
+        None => pane(t, "meetings-memo-panel"),
     };
     let transcript = || transcript_panel(main, t, preview, snapshot.capture_id.clone());
     let panels = if active.expanded && active.pane != Pane::Summary {
@@ -338,26 +340,28 @@ fn transcript_panel(
         })
 }
 
-fn copy_memo(main: &mut Main) {
-    if !main.active_meeting.memo.text.is_empty() {
-        let body = main.active_meeting.memo.text.clone();
-        main.copy(&body);
-    }
-}
-
-fn memo_panel(main: &Main, t: Tokens, memo: &TextEdit, review: bool) -> El {
+fn memo_panel(main: &Main, t: Tokens, id: &str, review: bool) -> El {
     let s = main.t();
+    let memo = &main.active_meeting.memo;
+    let copy_id = id.to_owned();
+    let enter_id = id.to_owned();
     let box_ = TextArea::new(memo)
         .width(None)
-        .rows(3)
-        .max_height(if review { 180.0 } else { 142.0 })
+        .rows(6)
+        .max_height(180.0)
         .scroll_bar(true)
         .label(s.meetings.active_memo)
         .description(s.meetings.active_memo_local)
         .placeholder(s.meetings.active_memo_hint)
         .on_edit(|main: &mut Main| &mut main.active_meeting.memo)
+        .on_submit(move |main: &mut Main, _| {
+            if main.active_meeting.belongs_to(&enter_id) {
+                main.active_meeting.memo.insert("\n");
+            }
+        })
         .build(&ui::kit(t))
-        .key("meetings-memo-editor");
+        .key(format!("meeting-memo-{id}"));
+    let box_ = col().key("meetings-memo-editor").w_full().child(box_);
     let header = row()
         .w_full()
         .gap(space::S1)
@@ -375,7 +379,14 @@ fn memo_panel(main: &Main, t: Tokens, memo: &TextEdit, review: bool) -> El {
             s.common.copy,
             false,
             memo.text.is_empty(),
-            copy_memo,
+            move |main: &mut Main| {
+                if main.active_meeting.belongs_to(&copy_id)
+                    && !main.active_meeting.memo.text.is_empty()
+                {
+                    let body = main.active_meeting.memo.text.clone();
+                    main.copy(&body);
+                }
+            },
         ));
     let body = text(s.meetings.active_memo_local)
         .font(type_::CAPTION)
@@ -399,7 +410,7 @@ fn memo_panel(main: &Main, t: Tokens, memo: &TextEdit, review: bool) -> El {
 pub(super) fn review_memo(main: &Main, t: Tokens, id: &str) -> El {
     let memo = &main.active_meeting.memo;
     if main.active_meeting.belongs_to(id) && !memo.text.is_empty() {
-        memo_panel(main, t, memo, true)
+        memo_panel(main, t, id, true)
     } else {
         el().a11y_hidden()
     }

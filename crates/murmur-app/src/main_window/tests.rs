@@ -1344,7 +1344,7 @@ fn meeting_memo_survives_switching_panes_but_only_appears_in_its_own_record() {
     screen.press("tab-文字起こし");
     screen.press("meetings-layout");
     assert!(screen.has("meetings-memo-editor"));
-    assert!(screen.text().contains("議題を共有する"));
+    assert!(screen.text().contains("来週レビュー\n議題を共有する"));
     screen.press("meetings-hide");
     // Headless has no window handle. Reopening the private view exercises the same
     // state-preserving path as the edge after its separate live-generation guard.
@@ -1393,4 +1393,56 @@ fn render_meeting_02b_preview() {
             screen.press("meetings-layout");
         }
     }
+}
+
+#[test]
+fn summary_citation_reveals_its_final_transcript_turn() {
+    use murmur_core::meeting_notes::{Citation, Kind};
+    use murmur_runtime::meetings::notes::Status;
+
+    let mut screen = meetings_screen("meetings-02b-citation", true, false, SIZE);
+    let id = seed_meeting(&screen, 5);
+    screen.press("nav-meetings");
+    screen.update(move |main| {
+        main.meetings_select(Some(id));
+        let detail = main
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .meetings
+            .as_mut()
+            .unwrap()
+            .detail
+            .as_mut()
+            .unwrap();
+        let template = detail.turns[0].clone();
+        detail.turns = (0..19)
+            .map(|i| {
+                let mut turn = template.clone();
+                turn.start_frame = i * 32000;
+                turn.end_frame = turn.start_frame + 16000;
+                turn
+            })
+            .collect();
+        let decision = "We decided to ship.";
+        detail.turns[18].text = decision.to_owned();
+        detail.notes = Status::Ready(vec![Citation {
+            kind: Kind::Decision,
+            turn: 18,
+            bytes: 0..decision.len(),
+        }]);
+    });
+    screen.settle();
+    let visible_height = |screen: &Screen| {
+        screen
+            .rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("meetings-turn-18"))
+            .unwrap()
+            .visible[3]
+    };
+    assert_eq!(visible_height(&screen), 0.0);
+    screen.press("notes-at-18-0");
+    assert!(visible_height(&screen) > 0.0);
 }

@@ -463,6 +463,19 @@ impl Meetings {
         }
     }
 
+    /// Bind a Stop sheet to the exact recording drawn by the window. The generation
+    /// is read under the same lock as the live ID to fence a delayed click.
+    pub fn recording_generation_for(&self, id: &str) -> Option<Generation> {
+        let inner = self.lock();
+        (inner.enabled
+            && inner.machine.state() == State::Recording
+            && inner
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == id))
+        .then(|| inner.machine.generation())
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let inner = self.lock();
         let state = inner.machine.state();

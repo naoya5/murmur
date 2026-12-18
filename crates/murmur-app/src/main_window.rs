@@ -629,10 +629,10 @@ impl Main {
         }
     }
 
-    pub(crate) fn confirm_meeting_stop(&mut self) {
-        use murmur_runtime::meetings::Activity;
-        let Some(Activity::Recording { generation, .. }) =
-            self.meetings().and_then(|meetings| meetings.activity())
+    pub(crate) fn confirm_meeting_stop(&mut self, id: &str) {
+        let Some(generation) = self
+            .meetings()
+            .and_then(|meetings| meetings.recording_generation_for(id))
         else {
             return;
         };

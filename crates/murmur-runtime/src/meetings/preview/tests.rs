@@ -168,6 +168,8 @@ fn preview_toggle_is_recording_only_and_failure_leaves_the_capture_alone() {
         });
     }
     assert!(owner.preview(&id).is_none());
+    assert!(owner.recording_generation_for(&id).is_some());
+    assert!(owner.recording_generation_for("stale-capture").is_none());
     owner.set_preview("stale-capture", true);
     assert!(owner.preview(&id).is_none());
     owner.set_preview(&id, true);
