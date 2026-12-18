@@ -1047,6 +1047,79 @@ fn meetings_require_confirmation_and_a_busy_microphone_never_opens_a_second_stre
 }
 
 #[test]
+fn meetings_save_folder_is_only_a_hint_and_can_be_forgotten() {
+    let mut screen = meetings_screen("meetings-export-folder", true, false, (980.0, 1_300.0));
+    let id = seed_meeting(&screen, 5);
+    let favorite = screen._scratch.path().join("議事録");
+    let elsewhere = screen._scratch.path().join("elsewhere.md");
+    std::fs::create_dir(&favorite).unwrap();
+
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("settings-meetings-export-choose");
+    let (kind, options) = screen.rt.file_dialog().expect("folder chooser");
+    assert_eq!(kind, rune::FileDialogKind::Folder);
+    assert!(options.directory.is_none());
+    screen.rt.resolve_file_dialog(None).unwrap();
+    screen.settle();
+    assert!(screen.services.settings().meetings_export_folder.is_none());
+
+    screen.press("settings-meetings-export-choose");
+    screen
+        .rt
+        .resolve_file_dialog(Some(favorite.clone()))
+        .unwrap();
+    screen.settle();
+    assert_eq!(
+        screen.services.settings().meetings_export_folder.as_deref(),
+        favorite.to_str()
+    );
+    let json = std::fs::read_to_string(&screen.services.paths().settings).unwrap();
+    assert_eq!(
+        Settings::migrate(&json)
+            .unwrap()
+            .meetings_export_folder
+            .as_deref(),
+        favorite.to_str()
+    );
+    assert_eq!(std::fs::read_dir(&favorite).unwrap().count(), 0);
+
+    screen.press("nav-meetings");
+    screen.update(move |main| main.meetings_select(Some(id.clone())));
+    screen.press("meetings-export");
+    let (kind, options) = screen.rt.file_dialog().expect("manual Save dialog");
+    assert_eq!(kind, rune::FileDialogKind::Save);
+    assert_eq!(options.directory.as_ref(), Some(&favorite));
+    screen.rt.resolve_file_dialog(None).unwrap();
+    screen.settle();
+    assert_eq!(std::fs::read_dir(&favorite).unwrap().count(), 0);
+    screen.press("meetings-export");
+    screen
+        .rt
+        .resolve_file_dialog(Some(elsewhere.clone()))
+        .unwrap();
+    screen.settle();
+    assert!(
+        elsewhere.is_file(),
+        "save goes only to the destination confirmed"
+    );
+    assert_eq!(std::fs::read_dir(&favorite).unwrap().count(), 0);
+
+    screen.press("nav-settings");
+    screen.press("settings-meetings-export-forget");
+    assert!(screen.services.settings().meetings_export_folder.is_none());
+    screen.press("settings-meetings-export-choose");
+    screen.rt.resolve_file_dialog(Some(favorite)).unwrap();
+    screen.settle();
+    screen.press("settings-meetings");
+    assert!(screen.services.settings().meetings_export_folder.is_none());
+    assert!(
+        elsewhere.exists(),
+        "forgetting never deletes exported copies"
+    );
+}
+
+#[test]
 fn meetings_search_uses_the_ime_and_saves_only_after_the_dialog() {
     let mut screen = meetings_screen("library", true, true, SIZE);
     let id = seed_meeting(&screen, 5);

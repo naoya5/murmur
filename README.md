@@ -135,6 +135,11 @@ erase your recordings.
 The language models of cleanup and translation run in a separate helper process (llama.cpp),
 which stops after 5 minutes without use.
 
+In **Settings > Recording > Meetings**, choose a **Markdown save folder** to start the manual
+Save dialog there. Choose the final location each time; the preference never saves automatically.
+Forgetting the folder or disabling Meetings clears the preference, not existing exports.
+Exported copies can sync with the destination and do not expire with the local transcript.
+
 With Meetings on, a separate **Allow CLI and MCP access** switch lets local tools read all
 saved meeting transcripts. A connected agent may send them off this Mac. See the
 [read-only CLI and MCP guide](docs/meetings-cli.md) before enabling it.

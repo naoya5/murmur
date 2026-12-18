@@ -19,10 +19,11 @@ use murmur_core::Language;
 use murmur_core::catalog::CATALOG;
 use murmur_core::settings::{
     ANNOTATIONS_RETENTION_DAYS_RANGE, HistoryRetention, RecordMode, Settings, UiLanguage,
+    valid_meetings_export_folder,
 };
 use murmur_runtime::adapters::audio::{self, InputDevice};
 use murmur_runtime::platform::macos::{Permission, PrivacyPane};
-use rune::{El, Tx, col, row, text};
+use rune::{El, FileDialogOptions, Tx, col, row, text};
 
 use crate::format::{format_attribution, format_bytes};
 use crate::main_window::{ConfirmAction, Main, Tab};
@@ -749,6 +750,79 @@ fn experimental_groups(main: &Main, t: Tokens) -> Vec<El> {
     vec![ann_group, refine_group, translate_group]
 }
 
+fn meetings_export_folder_row(main: &Main, t: Tokens) -> El {
+    let words = main.t().meetings;
+    let chosen = main.settings().meetings_export_folder.as_deref();
+    let mut buttons = row().gap(space::S2).flex_wrap().child(ui::button_tx(
+        t,
+        "settings-meetings-export-choose",
+        words.export_folder_choose,
+        false,
+        false,
+        move |main: &mut Main, tx| {
+            tx.open_folder(
+                FileDialogOptions {
+                    title: words.export_folder.to_owned(),
+                    directory: main
+                        .settings()
+                        .meetings_export_folder
+                        .as_deref()
+                        .map(Into::into),
+                    ..Default::default()
+                },
+                move |main: &mut Main, answer, _| {
+                    if !main.settings().meetings_enabled {
+                        return;
+                    }
+                    match answer {
+                        Ok(Some(path)) => match path.into_os_string().into_string() {
+                            Ok(folder) if valid_meetings_export_folder(&folder) => {
+                                main.save(move |s| s.meetings_export_folder = Some(folder));
+                            }
+                            _ => main.toast(words.export_error),
+                        },
+                        Ok(None) => {}
+                        Err(_) => main.toast(words.export_error),
+                    }
+                },
+            );
+        },
+    ));
+    if chosen.is_some() {
+        buttons = buttons.child(ui::button(
+            t,
+            "settings-meetings-export-forget",
+            words.export_folder_forget,
+            false,
+            false,
+            |main: &mut Main| main.save(|s| s.meetings_export_folder = None),
+        ));
+    }
+    col()
+        .key("settings-meetings-export-folder")
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S2)
+        .child(
+            text(words.export_folder)
+                .font(type_::BODY_STRONG)
+                .color(t.ink),
+        )
+        .child(
+            text(chosen.unwrap_or(words.export_folder_default))
+                .font(type_::SMALL)
+                .color(t.ink)
+                .wrap(),
+        )
+        .child(
+            text(words.export_folder_help)
+                .font(type_::SMALL)
+                .color(t.ink2)
+                .wrap(),
+        )
+        .child(buttons)
+}
+
 /// The Meetings experiment's switch. Turning it off while a capture or a transcription runs asks
 /// first, because the sheet names what happens to the audio that is already captured.
 fn meetings_group(main: &Main, t: Tokens) -> El {
@@ -786,6 +860,7 @@ fn meetings_group(main: &Main, t: Tokens) -> El {
                 })
             }),
         ));
+        rows.push(meetings_export_folder_row(main, t));
     }
     rows.push(ui::note_row(
         t,
