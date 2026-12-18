@@ -269,7 +269,7 @@ fn general(main: &Main, t: Tokens) -> El {
         UiLanguage::En => 1,
         UiLanguage::Ja => 2,
     };
-    let mut rows = vec![row_plain(
+    let language = row_plain(
         t,
         Some(ui::Icon::Globe),
         "settings-ui-language",
@@ -291,8 +291,8 @@ fn general(main: &Main, t: Tokens) -> El {
                 main.save(move |settings| settings.ui_language = language);
             },
         ),
-    )];
-    rows.push(switch_row(
+    );
+    let mut rows = vec![switch_row(
         t,
         Some(ui::Icon::Power),
         "settings-launch-at-login",
@@ -300,7 +300,7 @@ fn general(main: &Main, t: Tokens) -> El {
         None,
         settings.launch_at_login,
         |settings, on| settings.launch_at_login = on,
-    ));
+    )];
     rows.push(switch_row(
         t,
         Some(ui::Icon::RefreshCw),
@@ -388,7 +388,12 @@ fn general(main: &Main, t: Tokens) -> El {
         .min_h(0.0)
         .gap(space::S4)
         .scroll(rune::ScrollSpec::default())
-        .child(ui::group(t, None, rows))
+        .child(ui::group(
+            t,
+            Some(s.desktop().general_interface),
+            vec![language],
+        ))
+        .child(ui::group(t, Some(s.desktop().general_behavior), rows))
         .child(ui::group(t, Some(s.settings.stats), stats))
 }
 
