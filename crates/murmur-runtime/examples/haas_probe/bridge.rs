@@ -48,8 +48,12 @@ impl Bridge {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| unavailable())?;
-        let mut stdin = process.stdin.take().expect("piped child stdin");
-        let mut stdout = BufReader::new(process.stdout.take().expect("piped child stdout"));
+        let (Some(mut stdin), Some(stdout)) = (process.stdin.take(), process.stdout.take()) else {
+            let _ = process.kill();
+            let _ = process.wait();
+            return Err(unavailable());
+        };
+        let mut stdout = BufReader::new(stdout);
         let (sender, incoming) = mpsc::sync_channel::<Vec<u8>>(1);
         let (outgoing, replies) = mpsc::channel();
         let worker = thread::spawn(move || {

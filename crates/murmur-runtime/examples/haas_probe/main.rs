@@ -24,8 +24,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("invalid synthetic fixture".into());
     }
     let audio: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|x| f32::from_le_bytes(x.try_into().expect("four bytes")))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
         .collect();
     let spec = ModelSpec {
         entry: &EXPERIMENTAL_MODEL,
