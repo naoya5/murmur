@@ -120,14 +120,6 @@ impl RuneHost {
         }
     }
 
-    /// Route the global shortcut to the window. The window opens only after the privacy gate.
-    pub fn open_quick_history(&self) {
-        let main = self.main.lock().ok().and_then(|slot| slot.clone());
-        if let Some(main) = main {
-            main.update(|state, _tx| state.toggle_quick_history());
-        }
-    }
-
     /// The services, for the shell's own wiring (the tray's actions, the hotkeys).
     pub fn services(&self) -> &Arc<App> {
         &self.services
@@ -329,6 +321,13 @@ impl RuntimeHost for RuneHost {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
             main.open();
+        }
+    }
+
+    fn show_quick_history(&self) {
+        let main = self.main.lock().ok().and_then(|slot| slot.clone());
+        if let Some(main) = main {
+            main.update(|state, _tx| state.open_quick_history());
         }
     }
 

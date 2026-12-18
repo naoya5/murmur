@@ -475,12 +475,8 @@ impl Main {
         }
     }
 
-    pub(crate) fn toggle_quick_history(&mut self) {
-        if self.quick_history.open {
-            self.close_quick_history();
-            return;
-        }
-        if murmur_runtime::platform::macos::secure_input_enabled() {
+    pub(crate) fn open_quick_history(&mut self) {
+        if self.quick_history.open || murmur_runtime::platform::macos::secure_input_enabled() {
             return;
         }
         self.load_quick_history();
@@ -491,7 +487,14 @@ impl Main {
             return;
         };
         let settings = services.settings();
-        if !settings.quick_history_enabled || !settings.onboarding_completed {
+        use murmur_core::session::PillView;
+        if !settings.quick_history_enabled
+            || !settings.onboarding_completed
+            || !matches!(
+                services.pill_state().view,
+                PillView::Hidden | PillView::Notice { .. }
+            )
+        {
             return;
         }
         self.confirm = None;

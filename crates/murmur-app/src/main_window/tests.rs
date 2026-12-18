@@ -1251,6 +1251,16 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
     };
     screen.services.replace_settings(enabled.clone());
     screen.update(|main| main.settings_changed(&enabled));
+    let mut pill = screen.services.pill_state();
+    let idle = pill.clone();
+    pill.view = murmur_core::session::PillView::Delivering;
+    screen.services.set_pill_state(pill);
+    screen.update(Main::load_quick_history);
+    assert!(
+        !screen.has("quick-history-picker"),
+        "do not divert an in-flight paste"
+    );
+    screen.services.set_pill_state(idle);
     screen.update(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.has("nav-history"), "do not expose the prior screen");

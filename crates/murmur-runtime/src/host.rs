@@ -88,6 +88,8 @@ pub trait RuntimeHost: Send + Sync + 'static {
     fn set_pill_visible(&self, visible: bool);
     /// Brings the main window to the front.
     fn show_main(&self);
+    /// Opens the opt-in, copy-only dictation history; headless hosts have no window.
+    fn show_quick_history(&self) {}
     /// Creates the annotations drawing layer (the feature just went on).
     fn create_overlay(&self) -> Result<(), String>;
     /// Destroys the annotations drawing layer (the feature was turned off).
