@@ -127,15 +127,12 @@ fn deliver_blocking(text: &str, opts: DeliverOptions, target: Option<i32>) -> De
     if let Some(reason) = skip_reason {
         return DeliveryOutcome::Copied { reason };
     }
-    if !still_targeted(target, crate::adapters::frontmost::active_pid) {
-        return DeliveryOutcome::Copied {
-            reason: CopyReason::TargetNotInFront,
-        };
-    }
-    if post_cmd_v().is_err() {
-        return DeliveryOutcome::Copied {
-            reason: CopyReason::PasteFailed,
-        };
+    let posted = match target {
+        Some(pid) => post_profiled_cmd_v(pid),
+        None => post_cmd_v().map_err(|_| CopyReason::PasteFailed),
+    };
+    if let Err(reason) = posted {
+        return DeliveryOutcome::Copied { reason };
     }
     if let Some(previous) = previous {
         schedule_restore(text.to_owned(), previous);
@@ -311,6 +308,34 @@ fn schedule_restore(ours: String, previous: String) {
                 let _ = copy_text(&previous);
             }
         });
+}
+
+/// Do not route a profile's paste through the global HID stream. Even a focus change
+/// between the final check and the event post cannot redirect these events to a new app.
+fn post_profiled_cmd_v(pid: i32) -> Result<(), CopyReason> {
+    use core_graphics::event::{CGEvent, CGEventFlags};
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|()| CopyReason::PasteFailed)?;
+    let down = CGEvent::new_keyboard_event(source.clone(), KEY_V, true)
+        .map_err(|()| CopyReason::PasteFailed)?;
+    let up =
+        CGEvent::new_keyboard_event(source, KEY_V, false).map_err(|()| CopyReason::PasteFailed)?;
+    if !still_targeted(Some(pid), crate::adapters::frontmost::active_pid) {
+        return Err(CopyReason::TargetNotInFront);
+    }
+    if !macos::accessibility_trusted() {
+        return Err(CopyReason::NoAccessibility);
+    }
+    if macos::secure_input_enabled() {
+        return Err(CopyReason::SecureInput);
+    }
+    for event in [down, up] {
+        event.set_flags(CGEventFlags::CGEventFlagCommand);
+        event.post_to_pid(pid);
+    }
+    Ok(())
 }
 
 /// Post Cmd+V (key down, key up) to the HID event stream. CGEventPost is thread-safe.
