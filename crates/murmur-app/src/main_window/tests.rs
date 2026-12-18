@@ -1291,6 +1291,7 @@ fn recording_canvas_keeps_stop_and_sources_visible_in_both_layouts() {
             assert!(screen.has("meetings-live-split"));
             for key in [
                 "meetings-stop",
+                "meetings-mark",
                 "meetings-hide",
                 "meetings-toggle-captions",
                 "meetings-memo-editor",
@@ -1445,4 +1446,63 @@ fn summary_citation_reveals_its_final_transcript_turn() {
     assert_eq!(visible_height(&screen), 0.0);
     screen.press("notes-at-18-0");
     assert!(visible_height(&screen) > 0.0);
+}
+
+#[test]
+fn a_marker_reveals_the_correct_transcript_turn_even_with_search_filtering() {
+    use murmur_core::meetings::{Source, frame_at};
+    use murmur_runtime::adapters::store::TurnRow;
+    let mut screen = meetings_screen("meetings-markers", true, true, SIZE);
+    let id = seed_meeting(&screen, 5);
+    let store = screen.services.store();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let turns: Vec<_> = (0..24)
+        .map(|i| TurnRow {
+            source: Source::MacAudio,
+            start_frame: frame_at(i * 2200),
+            end_frame: frame_at(i * 2200 + 1500),
+            text: if i == 0 {
+                "開発の予定".into()
+            } else {
+                format!("発言 {i} のテスト")
+            },
+        })
+        .collect();
+    store.complete_meeting(&row, &turns).unwrap();
+    screen.press("nav-meetings");
+    screen.press("meetings-search");
+    screen.rt.ime(Ime::Commit("開発".into()));
+    screen.key(Key::Enter);
+    screen.settle();
+    screen.press("meetings-row-0");
+    screen.update(|main| {
+        let detail = main
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .meetings
+            .as_mut()
+            .unwrap()
+            .detail
+            .as_mut()
+            .unwrap();
+        detail.markers = vec![42_000, 59_900];
+    });
+    screen.settle();
+    assert!(!screen.has("meetings-turn-19"));
+    assert!(screen.has("meetings-marker-0"));
+    assert!(screen.text().contains("近くに発言がありません"));
+    screen.press("meetings-marker-0");
+    assert!(screen.rt.state.library.full);
+    let visible = screen
+        .rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("meetings-turn-19"))
+        .expect("the marker reveals its target")
+        .visible;
+    assert!(visible[2] > 0.0 && visible[3] > 0.0, "{visible:?}");
+    screen.update(|main| main.meeting_records_hidden = true);
+    screen.settle();
+    assert!(!screen.has("meetings-marker-0"));
 }

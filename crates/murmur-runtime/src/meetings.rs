@@ -20,6 +20,7 @@
 //! `meeting_scratch.rs`.
 
 mod library;
+pub use crate::meeting_scratch::MAX_MARKERS;
 pub use library::{ExportError, SearchHit};
 pub mod notes;
 
@@ -41,7 +42,7 @@ use murmur_core::text::FormatOptions;
 use crate::adapters::audio::{MeetingMic, MeetingMicConfig, open_meeting_microphone};
 use crate::adapters::store::{MeetingRow, Store, StoreError, TurnRow};
 use crate::adapters::system_audio::{self, SystemAudio};
-use crate::adapters::track::TrackStats;
+use crate::adapters::track::{TrackStats, host_now_ns};
 use crate::app::App;
 use crate::host::Host;
 use crate::inference::{Inference, InferenceError, MeetingWindowRequest};
@@ -137,6 +138,8 @@ pub struct Snapshot {
     pub started_at_epoch_ms: i64,
     /// Monotonic length of the live capture.
     pub elapsed_ms: u64,
+    /// Number of bookmarks in this recording. An idle snapshot has none.
+    pub marker_count: usize,
     /// One level per [`Source::ALL`] entry.
     pub levels: [f32; 2],
     /// Completed recognition windows and the total for this run.
@@ -155,6 +158,7 @@ pub struct Snapshot {
 pub struct Detail {
     pub summary: Summary,
     pub turns: Vec<TurnRow>,
+    pub markers: Vec<u64>,
     pub notes: notes::Status,
 }
 
@@ -499,6 +503,11 @@ impl Meetings {
             capture_id: inner.session.as_ref().map(|session| session.id.clone()),
             started_at_epoch_ms: inner.started_at_epoch_ms,
             elapsed_ms,
+            marker_count: inner
+                .session
+                .as_ref()
+                .filter(|_| state == State::Recording)
+                .map_or(0, |session| session.manifest.marker_count()),
             levels: inner.levels,
             progress: inner.progress,
             error: inner.machine.error(),
@@ -522,8 +531,30 @@ impl Meetings {
         Ok(Some(Detail {
             summary: summary(&row),
             notes: self.notes_status(id, &turns),
+            markers: self.store.meeting_markers(id)?,
             turns,
         }))
+    }
+
+    /// Bookmark the current moment; a delayed click from another recording is a no-op.
+    pub fn mark_moment(&self, expected_id: &str) -> bool {
+        let mut inner = self.lock();
+        if !inner.enabled || inner.machine.state() != State::Recording {
+            return false;
+        }
+        let Some(session) = inner
+            .session
+            .as_mut()
+            .filter(|session| session.id == expected_id)
+        else {
+            return false;
+        };
+        let marked = session.manifest.mark(host_now_ns());
+        drop(inner);
+        if marked {
+            self.notify();
+        }
+        marked
     }
 
     /// The Markdown the copy button puts on the clipboard.
@@ -873,6 +904,7 @@ impl Meetings {
             .name("murmur-meeting-tick".into())
             .spawn(move || {
                 let mut last_health = Instant::now();
+                let mut markers_written = 0;
                 while !ticking.load(Ordering::Acquire) {
                     std::thread::sleep(TICK);
                     let state = arc.lock().machine.state();
@@ -881,7 +913,7 @@ impl Meetings {
                     }
                     if last_health.elapsed() >= HEALTH_EVERY {
                         last_health = Instant::now();
-                        if arc.check_sources(&id) {
+                        if arc.check_sources(&id, &mut markers_written) {
                             // Neither source is delivering. Keep the usable prefix as a draft.
                             arc.stop_with(Some(ErrorCode::SourceLost), false);
                             break;
@@ -920,7 +952,7 @@ impl Meetings {
     /// Record the common clock as soon as both callbacks have arrived, and persist the
     /// first loss of each source. Silence is not a failure; a stalled callback stream is.
     /// Returns true when both sources have failed.
-    fn check_sources(&self, id: &str) -> bool {
+    fn check_sources(&self, id: &str, markers_written: &mut usize) -> bool {
         let (checkpoint, both_lost) = {
             let mut inner = self.lock();
             if inner.machine.state() != State::Recording {
@@ -941,7 +973,7 @@ impl Meetings {
                 mic.is_some_and(|m| m.lost() || m.stalled(elapsed)),
                 mac.is_some_and(|m| !m.alive() || m.stalled(elapsed)),
             ];
-            let mut changed = false;
+            let mut changed = *markers_written != session.manifest.marker_count();
             for (source, first) in Source::ALL.into_iter().zip(clocks) {
                 let mut track = session.manifest.track(source);
                 if first != 0 && track.first_host_ns == 0 {
@@ -973,6 +1005,8 @@ impl Meetings {
         };
         if let Err(error) = self.scratch.write_manifest(&checkpoint) {
             tracing::warn!(%error, "the capture checkpoint could not be saved");
+        } else {
+            *markers_written = checkpoint.marker_count();
         }
         both_lost
     }
@@ -1098,7 +1132,10 @@ impl Meetings {
                     // Serialize the final write with delete. A failed retry must never recreate
                     // a record the user removed after seeing Interrupted.
                     let row = draft_row(&manifest, Some(code));
-                    if let Err(error) = self.store.complete_meeting(&row, &[]) {
+                    if let Err(error) =
+                        self.store
+                            .write_meeting(&row, &[], &manifest.marker_offsets_ms(), true)
+                    {
                         tracing::warn!(%error, "the interrupted record could not be stored");
                     }
                     inner.notice = Some(Notice::Interrupted);
@@ -1204,11 +1241,8 @@ impl Meetings {
                         let warnings = manifest_warnings(&manifest);
                         let state = record_state(&warnings);
                         let row = finished_row(&manifest, state, &warnings, None);
-                        let commit = if retry {
-                            store.complete_meeting(&row, &turns)
-                        } else {
-                            store.insert_meeting(&row, &turns)
-                        };
+                        let commit =
+                            store.write_meeting(&row, &turns, &manifest.marker_offsets_ms(), retry);
                         match commit {
                             Ok(()) => {
                                 // Only after the commit: the audio is no longer needed.
@@ -1286,7 +1320,10 @@ impl Meetings {
             // a record the user removed after seeing Interrupted.
             // Keep the draft row's reason current so the details pane can explain the retry.
             let row = draft_row(manifest, Some(code));
-            if let Err(error) = self.store.complete_meeting(&row, &[]) {
+            if let Err(error) =
+                self.store
+                    .write_meeting(&row, &[], &manifest.marker_offsets_ms(), true)
+            {
                 tracing::warn!(%error, "the interrupted record could not be updated");
             }
             let _ = inner
@@ -1662,7 +1699,10 @@ fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) {
             continue;
         }
         let row = draft_row(&manifest, Some(ErrorCode::Shutdown));
-        if store.insert_meeting(&row, &[]).is_ok() {
+        if store
+            .write_meeting(&row, &[], &manifest.marker_offsets_ms(), false)
+            .is_ok()
+        {
             tracing::info!(meeting = %manifest.id, "a draft was kept as interrupted");
         }
     }
