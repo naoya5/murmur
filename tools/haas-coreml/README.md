@@ -52,7 +52,9 @@ deletion, dictionary boost, and regression coverage for the legacy model.
 
 With the verified official int8 bundle installed locally for a developer test
 and a **synthetic** 16 kHz mono float32le PCM fixture, exercise both the Swift
-protocol and the Rust client directly:
+protocol and the Rust client directly. The Rust probe checks source asset sizes
+and SHA-256 before starting the developer helper. This preflight is not an
+installer; run it only against a stable, developer-owned fixture directory.
 
 ```sh
 python3 tools/haas-coreml/model_smoke.py /tmp/murmur-haas-coreml /absolute/model /absolute/synthetic.f32le
