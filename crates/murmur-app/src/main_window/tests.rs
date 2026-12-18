@@ -1906,3 +1906,21 @@ fn quick_history_copy_resolves_current_row_and_checks_secure_input_again() {
     assert!(f("missing-or-deleted", Version::Original).is_err());
     assert_eq!(*clipboard.borrow(), "processed fixture");
 }
+
+#[test]
+fn private_meeting_return_supersedes_the_quick_history_picker() {
+    let mut screen = meetings_screen("integrated-meeting-return", true, false, SIZE);
+    let mut settings = screen.services.settings().as_ref().clone();
+    settings.quick_history_enabled = true;
+    screen.services.replace_settings(settings.clone());
+    screen.update(|main| main.settings_changed(&settings));
+    screen.press("nav-meetings");
+    assert!(screen.rt.state.showing_meetings());
+    screen.update(Main::load_quick_history);
+    assert!(screen.has("quick-history-picker"));
+    assert!(!screen.rt.state.showing_meetings());
+    screen.update(Main::open_private_meetings);
+    assert!(screen.rt.state.showing_meetings());
+    assert!(!screen.has("quick-history-picker"));
+    assert!(screen.rt.state.meeting_records_hidden);
+}

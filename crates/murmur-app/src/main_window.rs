@@ -477,11 +477,16 @@ impl Main {
     }
 
     pub(crate) fn close_quick_history(&mut self) {
-        let hide = self.quick_history.open && self.quick_history.return_to_other_app;
+        if !self.quick_history.open {
+            return;
+        }
+        let hide = self.quick_history.return_to_other_app;
         self.quick_history.close();
         if hide && let Some(handle) = self.handle() {
+            self.meeting_edge.set_focused(false);
             handle.hide();
         }
+        self.sync_meeting_edge();
     }
 
     pub(crate) fn quick_history_focus(&mut self, focused: bool, _: &mut rune::Tx) {
@@ -517,6 +522,7 @@ impl Main {
         self.toasts.clear();
         let ticket = self.quick_history.begin();
         self.quick_history.return_to_other_app = !self.main_window_focused;
+        self.sync_meeting_edge();
         if let Some(handle) = self.handle() {
             handle.open();
         }
@@ -672,6 +678,10 @@ impl Main {
         self.sync_meeting_edge();
     }
 
+    fn showing_meetings(&self) -> bool {
+        self.tab() == Tab::Meetings && !self.quick_history.open
+    }
+
     fn sync_meeting_edge(&mut self) {
         let activity = self
             .settings
@@ -679,7 +689,7 @@ impl Main {
             .then(|| self.meetings().and_then(|m| m.activity()))
             .flatten();
         let handle = self.handle();
-        let meetings_tab = self.tab() == Tab::Meetings;
+        let meetings_tab = self.showing_meetings();
         self.meeting_edge
             .sync(handle, activity, meetings_tab, self.strings);
     }
@@ -698,6 +708,9 @@ impl Main {
         if !self.settings.meetings_enabled {
             return;
         }
+        // A deliberate live-meeting return takes precedence over this transient picker.
+        // Unlike Escape, this replaces the contents without hiding the window.
+        self.quick_history.close();
         self.dismiss();
         self.toasts.clear();
         self.set_tab(Tab::Meetings);
