@@ -58,12 +58,13 @@ impl Drop for Preview {
 
 impl Meetings {
     /// Live text never rides along on an asynchronous recording-library snapshot.
-    pub fn preview(&self) -> Option<PreviewSnapshot> {
+    pub fn preview(&self, id: &str) -> Option<PreviewSnapshot> {
         let inner = self.lock();
         if !inner.enabled || inner.machine.state() != State::Recording {
             return None;
         }
-        let preview = inner.session.as_ref()?.preview.as_ref()?;
+        let session = inner.session.as_ref().filter(|session| session.id == id)?;
+        let preview = session.preview.as_ref()?;
         Some(
             preview
                 .display
@@ -75,12 +76,12 @@ impl Meetings {
 
     /// The screen alone opts in for this capture. Turning captions off neither pauses
     /// recording nor switches off the post-stop transcription.
-    pub fn set_preview(self: &Arc<Self>, enabled: bool) {
+    pub fn set_preview(self: &Arc<Self>, id: &str, enabled: bool) {
         let mut inner = self.lock();
         if !inner.enabled || inner.machine.state() != State::Recording {
             return;
         }
-        let Some(session) = inner.session.as_mut() else {
+        let Some(session) = inner.session.as_mut().filter(|session| session.id == id) else {
             return;
         };
         if !enabled {

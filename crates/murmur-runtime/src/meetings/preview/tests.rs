@@ -130,10 +130,10 @@ fn an_uncooperative_result_cannot_outlive_its_preview_and_rows_are_bounded() {
 fn preview_toggle_is_recording_only_and_failure_leaves_the_capture_alone() {
     let root = temp_root("preview-state");
     let (owner, store) = coordinator(&root, true);
-    owner.set_preview(true);
-    assert!(owner.preview().is_none());
-    owner.set_enabled(true);
     let id = uuid::Uuid::new_v4().to_string();
+    owner.set_preview(&id, true);
+    assert!(owner.preview(&id).is_none());
+    owner.set_enabled(true);
     let manifest = draft(&owner.scratch, &id, 1_000, 0);
     {
         let mut inner = owner.lock();
@@ -156,7 +156,7 @@ fn preview_toggle_is_recording_only_and_failure_leaves_the_capture_alone() {
                 .unwrap();
         }
         inner.session = Some(Session {
-            id,
+            id: id.clone(),
             mic: None,
             mac: None,
             manifest,
@@ -167,16 +167,19 @@ fn preview_toggle_is_recording_only_and_failure_leaves_the_capture_alone() {
             preview: None,
         });
     }
-    assert!(owner.preview().is_none());
-    owner.set_preview(true);
+    assert!(owner.preview(&id).is_none());
+    owner.set_preview("stale-capture", true);
+    assert!(owner.preview(&id).is_none());
+    owner.set_preview(&id, true);
+    assert!(owner.preview("stale-capture").is_none());
     // No App/model in this fixture. The user still gets Stop and no early DB row.
-    assert!(owner.preview().unwrap().unavailable);
-    owner.set_preview(false);
+    assert!(owner.preview(&id).unwrap().unavailable);
+    owner.set_preview(&id, false);
     assert_eq!(owner.snapshot().state, State::Recording);
-    assert!(owner.preview().is_none());
-    owner.set_preview(true);
+    assert!(owner.preview(&id).is_none());
+    owner.set_preview(&id, true);
     owner.stop_with(None, true);
-    assert!(owner.preview().is_none());
+    assert!(owner.preview(&id).is_none());
     assert!(store.list_meetings(10).unwrap().is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }

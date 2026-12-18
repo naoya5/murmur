@@ -131,6 +131,8 @@ pub struct Snapshot {
     pub supported: bool,
     pub enabled: bool,
     pub state: State,
+    /// Opaque identity of the live capture; used to isolate live UI drafts.
+    pub capture_id: Option<String>,
     /// UTC epoch milliseconds of the live or last capture's start.
     pub started_at_epoch_ms: i64,
     /// Monotonic length of the live capture.
@@ -451,6 +453,16 @@ impl Meetings {
             .is_some()
     }
 
+    /// Reads only the identity of the current recording, never library rows or text.
+    pub fn recording_id(&self) -> Option<String> {
+        let inner = self.lock();
+        if inner.enabled && inner.machine.state() == State::Recording {
+            inner.session.as_ref().map(|session| session.id.clone())
+        } else {
+            None
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let inner = self.lock();
         let state = inner.machine.state();
@@ -471,6 +483,7 @@ impl Meetings {
             supported: inner.supported,
             enabled: inner.enabled,
             state,
+            capture_id: inner.session.as_ref().map(|session| session.id.clone()),
             started_at_epoch_ms: inner.started_at_epoch_ms,
             elapsed_ms,
             levels: inner.levels,

@@ -10,6 +10,7 @@
 //! transcript on the right, each in its own scroll area, so 980x660 keeps Stop and Copy reachable.
 
 mod active;
+pub(crate) use active::Active;
 mod library;
 pub use library::Library;
 mod notes;
@@ -42,8 +43,11 @@ pub fn view(main: &Main, t: Tokens) -> El {
     };
     let snapshot = &view.snapshot;
     // Read only at draw time: a slow library refresh must not bring old captions back.
-    let preview = main.meetings().and_then(|meetings| meetings.preview());
     if snapshot.enabled && snapshot.supported && snapshot.state == State::Recording {
+        let preview = snapshot
+            .capture_id
+            .as_deref()
+            .and_then(|id| main.meetings()?.preview(id));
         return active::canvas(main, t, snapshot, preview.as_ref());
     }
     let mut screen = col()
@@ -596,7 +600,7 @@ fn detail_pane(
             |main: &mut Main| main.library.full = !main.library.full,
         ));
     }
-    for turn in &detail.turns {
+    for (index, turn) in detail.turns.iter().enumerate() {
         if !main.library.full
             && query
                 .as_ref()
@@ -606,7 +610,7 @@ fn detail_pane(
         }
         turns = turns.child(
             col()
-                .key("meetings-turn")
+                .key(format!("meetings-turn-{index}"))
                 .w_full()
                 .gap(2.0)
                 .child(
@@ -769,6 +773,7 @@ fn detail_pane(
                         )),
                 )
                 .child(actions)
+                .child(active::review_memo(main, t, &id))
                 .child(if main.library.active() {
                     col()
                         .child(turns)
