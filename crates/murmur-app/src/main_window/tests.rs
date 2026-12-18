@@ -783,6 +783,84 @@ fn seed_meeting(screen: &Screen, minutes: i64) -> String {
 }
 
 #[test]
+fn meeting_handoff_reviews_one_time_slice_and_never_copies_a_changed_excerpt() {
+    for japanese in [false, true] {
+        let mut screen = meetings_screen("handoff", true, japanese, (980.0, 900.0));
+        let first = seed_meeting(&screen, 6);
+        let second = seed_meeting(&screen, 3);
+        let store = Arc::clone(screen.services.store());
+        let record = store.meeting(&first).unwrap().unwrap();
+        let mut turns = store.meeting_turns(&first).unwrap();
+        turns[1].text = "確認用の発言".into();
+        store.complete_meeting(&record, &turns).unwrap();
+        screen.press("nav-meetings");
+        screen.press("meetings-row-1");
+        screen.press("meetings-handoff-open");
+        assert!(!screen.has("meetings-handoff-copy"));
+        for (key, value) in [
+            ("meetings-handoff-from", "0:02"),
+            ("meetings-handoff-to", "0:03"),
+        ] {
+            screen.press(key);
+            screen.rt.key(KeyEvent {
+                key: Key::Command('a'),
+                mods: rune::Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            });
+            screen.rt.ime(Ime::Commit(value.into()));
+            screen.settle();
+        }
+        screen.press("meetings-handoff-preview");
+        assert!(
+            screen.has("meetings-handoff-copy"),
+            "fixture preview absent: {}",
+            screen.text()
+        );
+        let excerpt = screen
+            .rt
+            .elements()
+            .into_iter()
+            .filter(|element| element.key.as_deref() == Some("meetings-handoff-quote"))
+            .find_map(|element| element.text)
+            .unwrap();
+        assert!(excerpt.contains("確認用の発言"));
+        assert!(!excerpt.contains("the local side"));
+        assert!(!excerpt.contains("the remote side"));
+        turns[1].text = "更新後の発言".into();
+        store.complete_meeting(&record, &turns).unwrap();
+        screen.press("meetings-handoff-copy");
+        assert!(!screen.has("meetings-handoff-copy"));
+        assert!(
+            screen
+                .text()
+                .contains(screen.rt.state.t().meeting_handoff().changed)
+        );
+
+        screen.press("meetings-handoff-preview");
+        assert!(screen.has("meetings-handoff-copy"));
+        screen.update(move |main| main.meetings_select(Some(second)));
+        assert!(!screen.has("meetings-handoff-excerpt"));
+        assert!(!screen.has("meetings-handoff-copy"));
+
+        screen.press("meetings-handoff-open");
+        screen.press("meetings-handoff-preview");
+        assert!(screen.has("meetings-handoff-copy"));
+        screen.update(|main| {
+            let mut settings = main.settings().clone();
+            settings.meeting_app_suggestions = true;
+            main.settings_changed(&settings);
+            main.open_meeting_suggestion();
+        });
+        assert!(!screen.has("meetings-handoff-open"));
+        assert!(!screen.has("meetings-handoff-copy"));
+        screen.press("meeting-show-recordings");
+        assert!(!screen.has("meetings-handoff-excerpt"));
+    }
+}
+
+#[test]
 fn the_sidebar_hides_meetings_while_the_experiment_is_off() {
     let mut screen = Screen::sized(
         "meetings-off",

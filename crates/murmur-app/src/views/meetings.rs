@@ -13,6 +13,8 @@ mod library;
 pub use library::Library;
 mod notes;
 
+mod handoff;
+
 use murmur_core::meetings::Summary;
 use murmur_core::meetings::{self as core_meetings, RecordState, State};
 use murmur_runtime::meetings::Snapshot;
@@ -796,6 +798,7 @@ fn detail_pane(
                             },
                         )),
                 )
+                .child(handoff::panel(main, t, summary, snapshot.state))
                 .child(actions)
                 .child(if main.library.active() {
                     col()

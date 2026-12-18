@@ -17,6 +17,7 @@ pub struct Library {
     generation: u64,
     results: Results,
     pub full: bool,
+    pub(super) handoff: super::handoff::Handoff,
 }
 
 #[derive(Default)]
@@ -33,7 +34,12 @@ impl Library {
         !matches!(self.results, Results::Recent)
     }
 
+    pub fn clear_handoff(&mut self) {
+        self.handoff.clear();
+    }
+
     fn invalidate(&mut self) {
+        self.clear_handoff();
         self.generation = self.generation.wrapping_add(1);
         self.results = Results::Recent;
         self.full = false;

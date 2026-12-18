@@ -139,6 +139,13 @@ With Meetings on, a separate **Allow CLI and MCP access** switch lets local tool
 saved meeting transcripts. A connected agent may send them off this Mac. See the
 [read-only CLI and MCP guide](docs/meetings-cli.md) before enabling it.
 
+To hand off only a relevant part, select a saved meeting and choose **Share excerpt**.
+Enter start and end times up to five minutes apart, review the quoted turns, then choose
+**Copy this excerpt**. A turn that crosses a boundary is omitted, not clipped. The excerpt
+contains no title, notes, audio, or other meetings. No destination is opened or sent anything
+by Murmur. This uses the system clipboard, which clipboard tools may retain; review the words
+and your destination before pasting. CLI and MCP can stay off.
+
 ## Privacy
 
 Murmur makes exactly two kinds of network request:

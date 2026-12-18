@@ -450,6 +450,15 @@ impl Meetings {
         }
     }
 
+    /// A deliberate share action must still target the selected, finished recording.
+    /// This reads only the live selection and state, never meeting rows or text.
+    pub fn permits_selected_excerpt(&self, id: &str) -> bool {
+        let inner = self.lock();
+        inner.enabled
+            && inner.machine.state().accepts_start()
+            && inner.selected.as_deref() == Some(id)
+    }
+
     /// One record's turns. The shell calls this on a blocking thread when the selection changes.
     pub fn detail(&self, id: &str) -> Result<Option<Detail>, StoreError> {
         let Some(row) = self.store.meeting(id)? else {
