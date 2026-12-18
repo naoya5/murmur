@@ -1760,6 +1760,7 @@ fn a_marker_reveals_the_correct_transcript_turn_even_with_search_filtering() {
     screen.press("nav-meetings");
     screen.press("meetings-search");
     screen.rt.ime(Ime::Commit("開発".into()));
+    screen.key(Key::Enter);
     screen.settle();
     screen.press("meetings-row-0");
     screen.update(|main| {

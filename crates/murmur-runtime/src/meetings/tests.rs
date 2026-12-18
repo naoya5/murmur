@@ -1115,7 +1115,7 @@ fn markers_only_accept_the_active_capture_and_never_start_a_device() {
                 generation,
                 meetings::Event::Start {
                     id: MeetingId(1),
-                    now_ms: wall_now_ms(),
+                    now_ms: 1_000,
                 },
             )
             .unwrap();
