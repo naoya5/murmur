@@ -5,74 +5,62 @@
     {
       "path": "config.json",
       "bytes": 916,
-      "sha256": null,
-      "git_blob": "c895c2b7e8df1c76a36fad968f4b5fbe91de1b8e"
+      "sha256": "22737bb36eca13f11ef4b123a3c15fe663ce24e397ae503cb0600ccbc7044013"
     },
     {
       "path": "decoder.bin",
       "bytes": 25019004,
-      "sha256": "204b6001f3b2e7b7bd0e1092f74b2ce65eac72ba6fb7016ea93a9c59aa74a02a",
-      "git_blob": null
+      "sha256": "204b6001f3b2e7b7bd0e1092f74b2ce65eac72ba6fb7016ea93a9c59aa74a02a"
     },
     {
       "path": "encoder.mlpackage/Data/com.apple.CoreML/model.mlmodel",
       "bytes": 4522092,
-      "sha256": "05536687edd6169dc6dc263e6e1ec9db129a6dc62a6e07a5e4c35a4f29c00c52",
-      "git_blob": null
+      "sha256": "05536687edd6169dc6dc263e6e1ec9db129a6dc62a6e07a5e4c35a4f29c00c52"
     },
     {
       "path": "encoder.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
       "bytes": 635690510,
-      "sha256": "b45ac06e13e2e069ece599b3d7843116289e23652cb005340ef5b84886963420",
-      "git_blob": null
+      "sha256": "b45ac06e13e2e069ece599b3d7843116289e23652cb005340ef5b84886963420"
     },
     {
       "path": "encoder.mlpackage/Manifest.json",
       "bytes": 617,
-      "sha256": null,
-      "git_blob": "0d4ba8d41ce5ba7eae6b3f9c5c4c164b7494f210"
+      "sha256": "1c975d88700f7a8e5c8da44ff991174a18965684f75346c3c2a593cc8b8aa7b6"
     },
     {
       "path": "mel_filterbank.f32",
       "bytes": 131584,
-      "sha256": "eb5cf9eb93b8038062ebc849b14ec85098abe1c915bc22262be8ad336bcf563a",
-      "git_blob": null
+      "sha256": "eb5cf9eb93b8038062ebc849b14ec85098abe1c915bc22262be8ad336bcf563a"
     },
     {
       "path": "mel_window.f32",
       "bytes": 1600,
-      "sha256": null,
-      "git_blob": "a8d8172ffa08872772c28daae7960ceeab0e6a08"
+      "sha256": "6a66c2c694505b41b8987c4885a618e1a32612b43a4935a208a3c9c956b22d02"
     },
     {
       "path": "speaker.mlpackage/Data/com.apple.CoreML/model.mlmodel",
       "bytes": 439541,
-      "sha256": "a7dcf44e354f716258b2173b34988292e579df5144d865e7123b7ba75e202b00",
-      "git_blob": null
+      "sha256": "a7dcf44e354f716258b2173b34988292e579df5144d865e7123b7ba75e202b00"
     },
     {
       "path": "speaker.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
       "bytes": 50800064,
-      "sha256": "13a78a7d6f35498948a22c42b857093723566f12e0dbc90566a7abb5ec9c2fe8",
-      "git_blob": null
+      "sha256": "13a78a7d6f35498948a22c42b857093723566f12e0dbc90566a7abb5ec9c2fe8"
     },
     {
       "path": "speaker.mlpackage/Manifest.json",
       "bytes": 617,
-      "sha256": null,
-      "git_blob": "3883cdbf6795ed64da37abd7cfc41b29b099a998"
+      "sha256": "395a8d90764c2cdd295ed10062abe1e2e4c34d3991db6a55884a19a176651a80"
     },
     {
       "path": "tokenizer.json",
       "bytes": 405686,
-      "sha256": null,
-      "git_blob": "10054aabdd1e04ac2dac3785579b00f4a7ce5533"
+      "sha256": "84b89b105a1fad5df41331da14326f3edb80ecb9970a9bda5f1892b5c278a832"
     },
     {
       "path": "vocab.json",
       "bytes": 23661,
-      "sha256": null,
-      "git_blob": "099e9e84cdb6981963a96d12198e277d8310e20e"
+      "sha256": "156c91933e9297a962ace483cf6a82af744e973c68ed6087b9b283ea0ed5c0d0"
     }
   ]
 }

@@ -65,3 +65,39 @@ Core ML models). First inference was stopped when the test Mac ran out of spare
 disk space; the supplied model smoke is not claimed to pass. A production
 installer must verify all bundle files (see the checked-in manifest), not just
 an encoder weight, and install atomically into a dedicated app-owned directory.
+
+### Production handoff
+
+1. **Bundle and install:** extend `scripts/bundle-macos.sh` to embed and sign an
+   optional helper beside the existing sidecars. Never search `PATH` in a
+   release; accept only the expected bundled location. Extend
+   `murmur-runtime::adapters::models` for this directory-shaped artifact: check
+   space for source + compile + first-use storage, verify every manifest file by
+   size and SHA-256, write into mode-0700 staging, then atomically publish
+   without replacing an in-use directory. A staging failure must not affect the
+   installed v1.0 files. Keep only app-owned compiled Core ML caches; the
+   upstream shared cache scavenger is not appropriate inside a production
+   Murmur helper.
+2. **Select and route:** define a separate Japanese-only
+   `haas-ja-v1.5-coreml` ID. Keep v1.0 the default and selectable. The engine
+   factory should distinguish Core ML from speech.cpp, with immutable
+   capability flags read on successful load. In `App::model_specs` preserve
+   exact selected identity; an explicit v1.5 selection that cannot load must
+   report that fact, not silently fall back to v1.0. Snapshot model output
+   settings at capture start; waits/cancellations must be bounded and kill and
+   reap only the app-owned helper.
+3. **Wire real controls:** use the separately staged settings schema, expose
+   output style/compute/dictionary boost only for the selected, verified
+   engine; route `Stream` and `Draft` through the foreground recorder's
+   start/chunk/finish/cancel flow, not a finished-file approximation. Treat
+   focus enroll and deletion as explicit operations scoped to a consented
+   one-speaker clip. A voiceprint is sensitive: it needs private atomic local
+   persistence, no transcript/export/log/telemetry, and a verifiable Delete.
+   Do not enable voice focus for Meetings by default, and do not present it as
+   speaker separation.
+4. **Test before enabling:** a fresh install then same synthetic Japanese
+   fixture in legacy and both v1.5 output styles, native streaming ticks,
+   interrupted capture, local enrollment/forget, restart/retention, unsupported
+   platform and missing/corrupt model behavior, and cold vs warm resource
+   measurements on the actual Mac. The public card describes noise robustness,
+   not a noise-suppression control, so no toggle belongs in the UI.
