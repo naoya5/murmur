@@ -557,6 +557,37 @@ fn haas_loaded_fixture_shows_only_offline_style_and_saves_the_choice() {
 }
 
 #[test]
+fn haas_verified_compute_control_saves_cpu_only() {
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    settings.haas_v15.dictation_enabled = true;
+    let mut screen = Screen::sized("haas-devices", settings, &[], (1100.0, 1450.0));
+    screen.press("nav-models");
+    screen.update(|main| {
+        let snapshot = main.snapshot.as_mut().expect("models snapshot");
+        snapshot.haas_ready = true;
+        snapshot.haas_v15 = Some(views::models::HaasCapabilities {
+            intended: true,
+            streaming: false,
+            compute: true,
+            vocabulary: false,
+        });
+    });
+    screen.press("haas-compute-select-trigger");
+    assert_eq!(
+        screen.has("option-2"),
+        murmur_core::settings::HaasCompute::VERIFIED.len() > 2,
+    );
+    screen.press("option-1");
+    assert_eq!(
+        screen.services.settings().haas_v15.compute,
+        murmur_core::settings::HaasCompute::CpuOnly
+    );
+}
+
+#[test]
 fn haas_boost_needs_reported_support_and_japanese_dictionary() {
     let mut settings = Settings {
         onboarding_completed: true,

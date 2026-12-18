@@ -416,23 +416,31 @@ fn haas_settings(main: &Main, t: Tokens, caps: HaasCapabilities) -> El {
         }
     }
     if caps.compute {
-        let devices = [
-            HaasCompute::CpuAndGpu,
-            HaasCompute::CpuAndNeuralEngine,
-            HaasCompute::CpuOnly,
-            HaasCompute::All,
-        ];
+        rows.push(ui::note_row(
+            t,
+            "haas-compute-hint",
+            label(
+                "Core ML chooses the actual units within this preference.",
+                "実際に使うデバイスは、この指定の範囲内でCore MLが決めます。",
+            )
+            .to_owned(),
+        ));
+        let devices = HaasCompute::VERIFIED;
+        let names = devices
+            .iter()
+            .map(|device| match device {
+                HaasCompute::CpuAndGpu => "CPU + GPU".into(),
+                HaasCompute::CpuAndNeuralEngine => "CPU + Neural Engine".into(),
+                HaasCompute::CpuOnly => label("CPU only", "CPUのみ").into(),
+                HaasCompute::All => label("Automatic", "自動").into(),
+            })
+            .collect();
         rows.push(haas_choice(
             t,
             main,
             "haas-compute",
             label("Compute units", "処理デバイス"),
-            vec![
-                "CPU + GPU".into(),
-                "CPU + Neural Engine".into(),
-                label("CPU only", "CPU のみ").into(),
-                label("Automatic", "自動").into(),
-            ],
+            names,
             devices.iter().position(|v| *v == cfg.compute).unwrap_or(0),
             move |cfg, index| cfg.compute = devices[index],
         ));

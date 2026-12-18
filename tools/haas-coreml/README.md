@@ -75,9 +75,8 @@ Japanese-dictionary strength (automatic or 0.25–5.00) appears when the loaded
 helper reports vocabulary capability and the app has Japanese dictionary
 entries. It changes bias, not a forced substitution. Native Stream and Draft are also exposed only after the loaded helper reports
 support. They process during recording but deliver text only on Stop; they do
-not show a preview. Compute-device controls remain hidden. Test official weights, both output modes on the
-same fixture, exact mode/latency propagation, stream cancellation, voiceprint
-deletion, dictionary boost, and regression coverage for the legacy model.
+not show a preview. The processing options use Core ML's allowed compute
+units; they do not prove which accelerator ran a given operation.
 
 With the verified official int8 bundle installed locally for a developer test
 and a **synthetic** 16 kHz mono float32le PCM fixture, exercise both the Swift
@@ -155,6 +154,17 @@ stage). These are one synthetic sequence and not real-time latency or
 comparative speed claims. Disk free remained above 3.98 GiB; all scratch
 weights and generated audio were cleaned. No microphone or live Rune window
 was used for this acceptance.
+
+### Core ML device preferences
+
+The exact official int8 bundle, checked against all 12 pinned sizes and SHA-256
+digests, produced the expected Intended text with CPU + GPU, CPU only,
+CPU + Neural Engine, and Automatic on the Apple Silicon development Mac.
+The separately supervised CPU-only, CPU + Neural Engine, and Automatic
+sequences (load, one short synthetic utterance, reset) took 9.93 s, 22.34 s,
+and 24.04 s respectively. These are isolated smoke observations, not a speed
+ranking: OS cache state was not controlled. No user audio or profile was
+used. The UI offers these preferences only after the exact helper loads.
 
 ### Local speaker focus
 

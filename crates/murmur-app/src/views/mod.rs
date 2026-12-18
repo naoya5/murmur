@@ -219,7 +219,7 @@ pub fn load(services: &Arc<App>, page: &PageRequest) -> Snapshot {
         haas_v15: (haas_ready && haas_loaded).then_some(models::HaasCapabilities {
             intended: true,
             streaming: services.inference().loaded_haas_live(),
-            compute: false,
+            compute: murmur_core::settings::HaasCompute::VERIFIED.len() > 1,
             vocabulary: services.inference().loaded_haas_vocabulary(),
         }),
         dashboard,

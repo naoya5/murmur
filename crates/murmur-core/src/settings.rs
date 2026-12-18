@@ -144,6 +144,24 @@ pub enum HaasCompute {
     All,
 }
 
+impl HaasCompute {
+    /// Modes that have completed the official v1.5 fixture on Apple Silicon.
+    pub const VERIFIED: &'static [Self] = &[
+        Self::CpuAndGpu,
+        Self::CpuOnly,
+        Self::CpuAndNeuralEngine,
+        Self::All,
+    ];
+
+    fn verified_or_default(self) -> Self {
+        if Self::VERIFIED.contains(&self) {
+            self
+        } else {
+            Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HaasV15Settings {
@@ -178,7 +196,7 @@ impl HaasV15Settings {
     pub fn offline(self) -> HaasOffline {
         HaasOffline {
             output: self.output,
-            compute: self.compute,
+            compute: self.compute.verified_or_default(),
             boost_quarters: self.vocabulary_boost_quarters,
         }
     }
@@ -1291,6 +1309,28 @@ mod tests {
 #[cfg(test)]
 mod haas_v15_tests {
     use super::*;
+
+    #[test]
+    fn only_device_modes_with_verified_inference_are_useable_in_offline_requests() {
+        for requested in [
+            HaasCompute::CpuAndGpu,
+            HaasCompute::CpuOnly,
+            HaasCompute::CpuAndNeuralEngine,
+            HaasCompute::All,
+        ] {
+            let offline = HaasV15Settings {
+                compute: requested,
+                ..Default::default()
+            }
+            .offline();
+            let expected = if HaasCompute::VERIFIED.contains(&requested) {
+                requested
+            } else {
+                HaasCompute::CpuAndGpu
+            };
+            assert_eq!(offline.compute, expected);
+        }
+    }
 
     #[test]
     fn settings_round_trip_and_validate_boost_range() {
