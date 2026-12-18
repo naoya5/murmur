@@ -99,6 +99,28 @@ from the private scratch directory after the test. Voice conditioning,
 dictionary boost, cancellation with loaded weights, native UI wiring and
 comparative latency remain unverified.
 
+### Production worker acceptance
+
+The Mac additionally ran `Inference::transcribe` through the actual runtime
+adapter, packaged in a signed scratch app with the Swift helper. With the
+same hash-verified official artifacts and synthesized sentence, the exact
+v1.5 model ID was both loaded and returned and Intended preserved the
+meeting time but removed both fillers. The first request in the test
+process took 18.01 seconds total (15,126 ms inside the ASR body), with
+4.60 GiB as the minimum free space. The OS Core ML cache may have been warm.
+The test deliberately used the documented VAD-unavailable whole-audio
+fallback and used no microphone, real app profile, or Rune window.
+
+To build the test driver, run
+`cargo build -p murmur-runtime --example haas_runtime_smoke`. In a private
+scratch fixture app with an Info.plist, place that driver at
+`Contents/MacOS/murmur-app` and the reviewed helper at
+`Contents/MacOS/murmur-haas-coreml`; sign the helper and then sign the
+outer app. Pass the driver the absolute pinned asset directory under a
+mode-0700 owned parent, then the synthesized Japanese fixture in 16 kHz
+mono float32le. The example checks the specific sentence documented above
+and is not an interactive transcription tool.
+
 ### Production handoff
 
 1. **Discover and install:** optional signed helper packaging is in place.
