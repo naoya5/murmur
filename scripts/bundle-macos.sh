@@ -5,6 +5,7 @@
 # What it produces: target/bundle/Murmur.app, with
 #   Contents/MacOS/murmur-app            the Rune shell
 #   Contents/MacOS/murmur                the read-only Meetings CLI and stdio server
+#   Contents/MacOS/murmur-haas-coreml   optional experimental Core ML helper (macOS 15+)
 #   Contents/MacOS/murmur-llm            the LLM sidecar (refiner.rs looks for it beside the shell)
 #   Contents/Resources/default.metallib  the precompiled Metal libraries the sidecar requires
 #   Contents/Resources/ggml-tensor.metallib
@@ -16,12 +17,13 @@
 # whole release packaging path: it replaces the Tauri CLI's bundler for the Rune shell.
 #
 # Usage:
-#   bash scripts/bundle-macos.sh [--dmg] [--updater-tarball] [--skip-build] [--help]
+#   bash scripts/bundle-macos.sh [--dmg] [--updater-tarball] [--skip-build] [--with-haas-coreml] [--help]
 #
 #   --dmg             also write target/bundle/Murmur_<version>_aarch64.dmg
 #   --updater-tarball also write target/bundle/Murmur_<version>_aarch64.app.tar.gz, the artifact the
 #                     in-app updater downloads (sign it with the release runbook, step 6)
 #   --skip-build      use the app and CLI executables already in target/release
+#   --with-haas-coreml include the staged experimental helper and upstream license
 #   --help            print this text
 #
 # Environment:
@@ -40,6 +42,7 @@ APP_NAME="Murmur"
 BUNDLE_ID="io.github.naoya5.murmur"
 EXECUTABLE="murmur-app"
 SIDECAR="murmur-llm"
+HAAS="murmur-haas-coreml"
 METAL_LIBRARIES="default.metallib ggml-tensor.metallib"
 MINIMUM_MACOS="14.0"
 # The microphone prompt covers both dictation and explicitly started meetings.
@@ -55,6 +58,7 @@ SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 WANT_DMG=0
 WANT_TARBALL=0
 SKIP_BUILD=0
+WITH_HAAS=0
 
 usage() {
   # The header comment, from the line after the shebang up to the `set` line.
@@ -66,6 +70,7 @@ while [ "$#" -gt 0 ]; do
     --dmg) WANT_DMG=1 ;;
     --updater-tarball) WANT_TARBALL=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
+    --with-haas-coreml) WITH_HAAS=1 ;;
     --help|-h)
       usage
       exit 0
@@ -93,6 +98,7 @@ staged="$root/target/sidecar"
 binary="$root/target/$PROFILE/$EXECUTABLE"
 cli="$root/target/$PROFILE/murmur"
 sidecar_source="$staged/$SIDECAR"
+haas_source="$staged/$HAAS"
 icon_source="$root/crates/murmur-app/assets/icon.icns"
 entitlements="$root/crates/murmur-app/assets/Entitlements.plist"
 
@@ -124,6 +130,13 @@ if [ ! -x "$binary" ]; then
   exit 1
 fi
 
+if [ "$WITH_HAAS" -eq 1 ]; then
+  if [ ! -f "$haas_source" ] || [ ! -x "$haas_source" ] || [ ! -s "$haas_source.Haas-ASR-LICENSE" ]; then
+    printf 'Missing staged Haas executable or license. Run tools/haas-coreml/build.sh target/sidecar/%s\n' "$HAAS" >&2
+    exit 1
+  fi
+fi
+
 # A fresh bundle every time: a stale file from an older layout must never ship.
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -131,6 +144,10 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$binary" "$app/Contents/MacOS/$EXECUTABLE"
 install -m 755 "$cli" "$app/Contents/MacOS/murmur"
 install -m 755 "$sidecar_source" "$app/Contents/MacOS/$SIDECAR"
+if [ "$WITH_HAAS" -eq 1 ]; then
+  install -m 755 "$haas_source" "$app/Contents/MacOS/$HAAS"
+  install -m 644 "$haas_source.Haas-ASR-LICENSE" "$app/Contents/Resources/Haas-ASR-LICENSE"
+fi
 for library in $METAL_LIBRARIES; do
   install -m 644 "$staged/$library" "$app/Contents/Resources/$library"
 done
@@ -200,6 +217,15 @@ else
 fi
 sign "$app/Contents/MacOS/murmur"
 sign "$app/Contents/MacOS/$SIDECAR"
+if [ "$WITH_HAAS" -eq 1 ]; then
+  # This helper reads stdin and approved local model assets, never microphone or screen.
+  # Do not inherit the main app's entitlements.
+  if [ -n "$SIGN_IDENTITY" ]; then
+    codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" "$app/Contents/MacOS/$HAAS"
+  else
+    codesign --force --sign - "$app/Contents/MacOS/$HAAS"
+  fi
+fi
 sign "$app"
 codesign --verify --deep --strict "$app"
 printf 'Bundled %s %s at %s\n' "$APP_NAME" "$version" "${app#"$root/"}"

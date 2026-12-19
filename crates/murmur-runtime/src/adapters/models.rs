@@ -10,6 +10,8 @@ use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -71,6 +73,61 @@ pub enum ModelError {
 
 fn io_err(e: std::io::Error) -> ModelError {
     ModelError::Io(e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn haas_io_err(error: std::io::Error) -> ModelError {
+    if error.raw_os_error() == Some(libc::ENOSPC) {
+        ModelError::DiskFull
+    } else {
+        io_err(error)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn haas_download_host(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|host| {
+            host == "huggingface.co"
+                || host.ends_with(".huggingface.co")
+                || host.ends_with(".hf.co")
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn haas_download_url(
+    manifest: &crate::adapters::haas_model::Manifest,
+    asset: &crate::adapters::haas_model::Asset,
+) -> Result<reqwest::Url, ModelError> {
+    let mut url = reqwest::Url::parse(
+        "https://huggingface.co/third-intelligence/Haas-ja-v1.5-CoreML/resolve",
+    )
+    .map_err(|_| ModelError::Io("invalid pinned Haas origin".into()))?;
+    url.path_segments_mut()
+        .map_err(|_| ModelError::Io("invalid pinned Haas origin".into()))?
+        .extend([manifest.revision.as_str(), &manifest.folder])
+        .extend(asset.path.split('/'));
+    url.query_pairs_mut().append_pair("download", "true");
+    Ok(url)
+}
+
+#[cfg(target_os = "macos")]
+async fn haas_cancellable<T>(
+    cancel: &AtomicBool,
+    operation: impl Future<Output = Result<T, reqwest::Error>>,
+) -> Result<T, ModelError> {
+    tokio::pin!(operation);
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ModelError::Cancelled);
+        }
+        if let Ok(result) = tokio::time::timeout(CANCEL_POLL, &mut operation).await {
+            return result.map_err(net_err);
+        }
+    }
 }
 
 fn net_err(e: reqwest::Error) -> ModelError {
@@ -254,6 +311,166 @@ impl ModelStore {
                 .insert(entry.id.to_owned(), e.to_string());
         }
         result
+    }
+
+    pub fn haas_progress(&self) -> Option<DownloadProgress> {
+        lock(&self.state)
+            .active
+            .get(murmur_core::settings::HAAS_V15_COREML_ID)
+            .map(|active| active.progress.clone())
+    }
+
+    /// Downloads the pinned directory artifact after an explicit app request.
+    /// Nothing is published until all source assets match their recorded size and digest.
+    #[cfg(target_os = "macos")]
+    pub async fn download_haas(
+        &self,
+        progress: impl Fn(DownloadProgress) + Send + Sync,
+    ) -> Result<PathBuf, ModelError> {
+        use crate::adapters::haas_model as haas;
+        use murmur_core::settings::HAAS_V15_COREML_ID as ID;
+        let root = self.dir.join("haas-coreml");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let manifest = haas::pinned().map_err(io_err)?;
+        let total = manifest.files.iter().map(|entry| entry.bytes).sum();
+        {
+            let mut state = lock(&self.state);
+            if state.active.contains_key(ID) {
+                return Err(ModelError::AlreadyDownloading);
+            }
+            state.active.insert(
+                ID.to_owned(),
+                Active {
+                    cancel: Arc::clone(&cancel),
+                    progress: DownloadProgress {
+                        received: 0,
+                        total,
+                        bytes_per_sec: 0.0,
+                    },
+                },
+            );
+        }
+        let _guard = ActiveGuard {
+            state: Arc::clone(&self.state),
+            id: ID.to_owned(),
+        };
+        progress(DownloadProgress {
+            received: 0,
+            total,
+            bytes_per_sec: 0.0,
+        });
+        // Binding the start to the reviewed helper here as well as in the UI keeps
+        // direct calls from downloading assets onto an unsupported installation.
+        if !crate::platform::macos::meetings_supported() || haas::bundled_helper().is_none() {
+            return Err(ModelError::Io("Haas Core ML helper unavailable".into()));
+        }
+        if let Ok(path) = haas::verified_installed_model(&root) {
+            return Ok(path);
+        }
+        // A corrupt or unexpectedly occupied destination is not silently deleted.
+        match std::fs::symlink_metadata(root.join(&manifest.folder)) {
+            Ok(_) => return Err(ModelError::Checksum),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(haas_io_err(error)),
+        }
+        let stage = haas::Stage::for_download(&root).map_err(haas_io_err)?;
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(self.stall_timeout)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() < 8 && haas_download_host(attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.error("unapproved model redirect")
+                }
+            }))
+            .build()
+            .map_err(net_err)?;
+        self.run_haas_download(stage, &manifest, &cancel, progress, |asset| {
+            Ok(client.get(haas_download_url(&manifest, asset)?))
+        })
+        .await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn run_haas_download(
+        &self,
+        stage: crate::adapters::haas_model::Stage,
+        manifest: &crate::adapters::haas_model::Manifest,
+        cancel: &AtomicBool,
+        progress: impl Fn(DownloadProgress) + Send + Sync,
+        request: impl Fn(
+            &crate::adapters::haas_model::Asset,
+        ) -> Result<reqwest::RequestBuilder, ModelError>,
+    ) -> Result<PathBuf, ModelError> {
+        use murmur_core::settings::HAAS_V15_COREML_ID as ID;
+        let total = manifest.files.iter().map(|entry| entry.bytes).sum();
+        let started = Instant::now();
+        let mut sent = 0;
+        let mut last_report = Instant::now();
+        let mut last_space_check = Instant::now();
+        for asset in &manifest.files {
+            let mut response = haas_cancellable(cancel, request(asset)?.send()).await?;
+            if !response.status().is_success() {
+                return Err(ModelError::Http(response.status().as_u16()));
+            }
+            if response
+                .content_length()
+                .is_some_and(|length| length != asset.bytes)
+            {
+                return Err(ModelError::Checksum);
+            }
+            let path = stage.asset_path(asset).map_err(haas_io_err)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(haas_io_err)?;
+            let mut hash = Sha256::new();
+            let mut bytes = 0;
+            while let Some(chunk) = haas_cancellable(cancel, response.chunk()).await? {
+                let len = chunk.len() as u64;
+                bytes += len;
+                if bytes > asset.bytes {
+                    return Err(ModelError::Checksum);
+                }
+                if last_space_check.elapsed() >= Duration::from_secs(1) {
+                    stage.check_download_space().map_err(haas_io_err)?;
+                    last_space_check = Instant::now();
+                }
+                file.write_all(&chunk).map_err(haas_io_err)?;
+                hash.update(chunk);
+                sent += len;
+                if last_report.elapsed() >= PROGRESS_INTERVAL {
+                    last_report = Instant::now();
+                    let value = DownloadProgress {
+                        received: sent,
+                        total,
+                        bytes_per_sec: sent as f64 / started.elapsed().as_secs_f64().max(0.001),
+                    };
+                    if let Some(active) = lock(&self.state).active.get_mut(ID) {
+                        active.progress = value.clone();
+                    }
+                    progress(value);
+                }
+            }
+            if bytes != asset.bytes || format!("{:x}", hash.finalize()) != asset.sha256 {
+                return Err(ModelError::Checksum);
+            }
+            file.sync_all().map_err(haas_io_err)?;
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(ModelError::Cancelled);
+        }
+        let path = stage.commit(&manifest.folder).map_err(haas_io_err)?;
+        progress(DownloadProgress {
+            received: sent,
+            total,
+            bytes_per_sec: sent as f64 / started.elapsed().as_secs_f64().max(0.001),
+        });
+        Ok(path)
     }
 
     async fn run_download(
@@ -601,6 +818,91 @@ mod tests {
             _ => stream.write_all(part)?,
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn haas_origin_remains_https_on_pinned_hosts_and_paths() {
+        let manifest = crate::adapters::haas_model::pinned().unwrap();
+        assert_eq!(manifest.files.len(), 12);
+        let url = haas_download_url(&manifest, &manifest.files[0]).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://huggingface.co/third-intelligence/Haas-ja-v1.5-CoreML/resolve/d94a9ea278fe0b23d2e4fcc3c4d5e11d547ee061/Haas-ja-v1.5-int8/config.json?download=true"
+        );
+        for (url, allowed) in [
+            ("https://cas-bridge.xethub.hf.co/model", true),
+            ("https://cdn-lfs.huggingface.co/model", true),
+            ("https://huggingface.co.example.test/model", false),
+            ("http://huggingface.co/model", false),
+            ("https://user@huggingface.co/model", false),
+            ("https://huggingface.co:8080/model", false),
+        ] {
+            assert_eq!(
+                haas_download_host(&reqwest::Url::parse(url).unwrap()),
+                allowed
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn haas_fixture_download_publishes_verified_bundle_or_leaves_no_stage() {
+        use crate::adapters::haas_model::{Asset, Manifest, Stage};
+        let parent = Stage::new(&std::env::temp_dir()).unwrap();
+        let local_asset = Asset {
+            path: "subdir/config.json".into(),
+            bytes: 4,
+            sha256: sha_hex(b"good"),
+        };
+        let manifest = Manifest {
+            revision: "fixture".into(),
+            folder: "complete".into(),
+            files: vec![local_asset],
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let store = store(parent.path());
+        let cancel = AtomicBool::new(true);
+        let server = serve(b"good".to_vec(), Mode::Normal);
+        let request = |_: &Asset| Ok(client.get(&server.url));
+        let progress = |_| {};
+
+        let run = store.run_haas_download(
+            Stage::new(parent.path()).unwrap(),
+            &manifest,
+            &cancel,
+            progress,
+            request,
+        );
+        assert!(matches!(run.await, Err(ModelError::Cancelled)));
+        assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+
+        cancel.store(false, Ordering::SeqCst);
+        let corrupt = serve(b"bad!".to_vec(), Mode::Normal);
+        let run = store.run_haas_download(
+            Stage::new(parent.path()).unwrap(),
+            &manifest,
+            &cancel,
+            progress,
+            |_| Ok(client.get(&corrupt.url)),
+        );
+        assert!(matches!(run.await, Err(ModelError::Checksum)));
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+
+        let run = store.run_haas_download(
+            Stage::new(parent.path()).unwrap(),
+            &manifest,
+            &cancel,
+            progress,
+            |_| Ok(client.get(&server.url)),
+        );
+        let path = run.await.unwrap();
+        assert_eq!(
+            std::fs::read(path.join("subdir/config.json")).unwrap(),
+            b"good"
+        );
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 1);
     }
 
     fn temp_dir(name: &str) -> PathBuf {

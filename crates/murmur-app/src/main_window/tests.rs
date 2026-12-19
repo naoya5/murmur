@@ -580,6 +580,301 @@ fn the_models_screen_lists_the_catalog_and_the_refiners_only_when_asked() {
 }
 
 #[test]
+fn haas_selector_is_hidden_until_ready_and_can_turn_off_an_unavailable_selection() {
+    let mut plain = Screen::open("haas-no-bundle", &[]);
+    plain.press("nav-models");
+    assert!(!plain.has("haas-dictation-select"));
+    assert!(!plain.has("haas-output"));
+
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    let original = settings.models.ja.clone();
+    settings.haas_v15.dictation_enabled = true;
+    let mut selected = Screen::sized("haas-bundle-missing", settings, &[], (1100.0, 1250.0));
+    selected.press("nav-models");
+    assert!(selected.has("haas-dictation-unavailable"));
+    assert!(!selected.has("haas-output"));
+    assert!(!selected.has("haas-compute"));
+    assert!(!selected.has("haas-live"));
+    selected.press("haas-dictation-select");
+    let after = selected.services.settings();
+    assert!(!after.haas_v15.dictation_enabled);
+    assert_eq!(after.models.ja, original);
+}
+
+#[test]
+fn haas_loaded_fixture_shows_only_offline_style_and_saves_the_choice() {
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    settings.haas_v15.dictation_enabled = true;
+    let mut screen = Screen::sized("haas-style", settings, &[], (1100.0, 1250.0));
+    screen.press("nav-models");
+    // Simulate a verified and loaded engine snapshot, without opening Core ML or using a microphone.
+    screen.update(|main| {
+        let snapshot = main.snapshot.as_mut().expect("models snapshot");
+        snapshot.haas_ready = true;
+        snapshot.haas_v15 = Some(views::models::HaasCapabilities {
+            intended: true,
+            streaming: false,
+            compute: false,
+            vocabulary: false,
+        });
+    });
+    assert!(screen.has("haas-output"));
+    assert!(!screen.has("haas-live"));
+    assert!(!screen.has("haas-compute"));
+    assert!(!screen.has("haas-boost"));
+    screen.press("haas-output-select-trigger");
+    screen.press("option-1");
+    assert_eq!(
+        screen.services.settings().haas_v15.output,
+        murmur_core::settings::HaasOutput::Intended
+    );
+}
+
+#[test]
+fn haas_active_dictation_keeps_legacy_model_badge_for_other_workflows_only() {
+    for (ui_language, haas_label, legacy_label, old_label) in [
+        (
+            UiLanguage::Ja,
+            "日本語の音声入力で選択中",
+            "会議・翻訳などで使用中",
+            "日本語で使用中",
+        ),
+        (
+            UiLanguage::En,
+            "Selected for Japanese dictation",
+            "Other Japanese workflows",
+            "Used for Japanese",
+        ),
+    ] {
+        let mut settings = Settings {
+            onboarding_completed: true,
+            ui_language,
+            ..Settings::default()
+        };
+        settings.haas_v15.dictation_enabled = true;
+        let mut screen = Screen::sized("haas-legacy-model-role", settings, &[], (1120.0, 1480.0));
+        screen.press("nav-models");
+        screen.update(|main| {
+            let snapshot = main.snapshot.as_mut().expect("models snapshot");
+            snapshot.haas_ready = true;
+            snapshot.haas_installed = true;
+        });
+        assert!(screen.has("haas-dictation-active"));
+        let text = screen.text();
+        assert!(text.contains(haas_label));
+        assert!(text.contains(legacy_label));
+        assert!(!text.contains(old_label));
+    }
+}
+
+#[test]
+fn haas_verified_compute_control_saves_cpu_only() {
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    settings.haas_v15.dictation_enabled = true;
+    let mut screen = Screen::sized("haas-devices", settings, &[], (1100.0, 1450.0));
+    screen.press("nav-models");
+    screen.update(|main| {
+        let snapshot = main.snapshot.as_mut().expect("models snapshot");
+        snapshot.haas_ready = true;
+        snapshot.haas_v15 = Some(views::models::HaasCapabilities {
+            intended: true,
+            streaming: false,
+            compute: true,
+            vocabulary: false,
+        });
+    });
+    screen.press("haas-compute-select-trigger");
+    assert_eq!(
+        screen.has("option-2"),
+        murmur_core::settings::HaasCompute::VERIFIED.len() > 2,
+    );
+    screen.press("option-1");
+    assert_eq!(
+        screen.services.settings().haas_v15.compute,
+        murmur_core::settings::HaasCompute::CpuOnly
+    );
+}
+
+#[test]
+fn haas_boost_needs_reported_support_and_japanese_dictionary() {
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    settings.haas_v15.dictation_enabled = true;
+    settings.dictionary.push(DictionaryEntry {
+        id: "haas-term".into(),
+        written: "朝霧時報".into(),
+        readings: vec!["あさぎりじほう".into()],
+        scope: DictionaryScope::Ja,
+    });
+    let mut screen = Screen::sized("haas-boost", settings, &[], (1100.0, 1450.0));
+    screen.press("nav-models");
+    let inject = |state: &mut Main, vocabulary| {
+        let snap = state.snapshot.as_mut().expect("models snapshot");
+        snap.haas_ready = true;
+        snap.haas_v15 = Some(views::models::HaasCapabilities {
+            intended: true,
+            streaming: false,
+            compute: false,
+            vocabulary,
+        });
+    };
+    screen.update(|state| inject(state, false));
+    assert!(!screen.has("haas-boost"));
+    screen.update(|state| inject(state, true));
+    assert!(screen.has("haas-boost-hint"));
+    assert!(!screen.has("haas-compute"));
+    screen.press("haas-boost-select-trigger");
+    screen.press("option-1");
+    assert_eq!(
+        screen
+            .services
+            .settings()
+            .haas_v15
+            .vocabulary_boost_quarters,
+        Some(1)
+    );
+}
+
+#[test]
+fn exact_haas_live_capability_allows_stream_and_its_context_to_be_saved() {
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    settings.haas_v15.dictation_enabled = true;
+    let mut screen = Screen::sized("haas-live-controls", settings, &[], (1100.0, 1450.0));
+    screen.press("nav-models");
+    let set_ready = |main: &mut Main| {
+        let snap = main.snapshot.as_mut().expect("models snapshot");
+        snap.haas_ready = true;
+        snap.haas_v15 = Some(views::models::HaasCapabilities {
+            intended: true,
+            streaming: true,
+            compute: false,
+            vocabulary: false,
+        });
+    };
+    screen.update(set_ready);
+    assert!(screen.has("haas-live-hint"));
+    assert!(!screen.has("haas-latency"));
+    screen.press("haas-live-select-trigger");
+    screen.press("option-1");
+    assert_eq!(
+        screen.services.settings().haas_v15.live,
+        murmur_core::settings::HaasLive::Stream
+    );
+    screen.update(set_ready);
+    assert!(screen.has("haas-latency"));
+    screen.press("haas-latency-select-trigger");
+    screen.press("option-0");
+    assert_eq!(
+        screen.services.settings().haas_v15.latency,
+        murmur_core::settings::HaasLatency::Fast
+    );
+}
+
+#[test]
+fn haas_download_row_requires_opt_in_bundle_and_shows_progress_separately_from_selection() {
+    let mut screen = Screen::open("haas-download-row", &[]);
+    screen.press("nav-models");
+    assert!(!screen.has("haas-install"));
+    screen.update(|main| {
+        let snapshot = main.snapshot.as_mut().expect("models snapshot");
+        snapshot.haas_helper = true;
+    });
+    assert!(screen.has("haas-install"));
+    assert!(!screen.has("haas-dictation-select"));
+    screen.update(|main| {
+        let snapshot = main.snapshot.as_mut().expect("models snapshot");
+        snapshot.haas_progress = Some(murmur_runtime::adapters::models::DownloadProgress {
+            received: 10,
+            total: 40,
+            bytes_per_sec: 20.0,
+        });
+    });
+    assert!(screen.has("haas-install-progress"));
+    assert!(screen.has("haas-install-cancel"));
+    assert!(!screen.has("haas-install"));
+    screen.update(|main| {
+        let snapshot = main.snapshot.as_mut().expect("models snapshot");
+        snapshot.haas_progress = None;
+        snapshot.haas_installed = true;
+        snapshot.haas_ready = true;
+    });
+    assert!(screen.has("haas-dictation-select"));
+    assert!(!screen.has("haas-install"));
+    assert!(!screen.services.settings().haas_v15.dictation_enabled);
+}
+
+#[test]
+fn haas_profile_import_prompts_separately_and_only_retains_choice_until_dismissal() {
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    settings.haas_v15.dictation_enabled = true;
+    let mut screen = Screen::sized("haas-voice-consent", settings, &[], (1100.0, 1450.0));
+    screen.press("nav-models");
+    assert!(!screen.has("haas-voice-choose"));
+    screen.update(|main| {
+        let snapshot = main.snapshot.as_mut().expect("models snapshot");
+        snapshot.haas_ready = true;
+        snapshot.haas_voice_ready = true;
+        main.review_haas_clip(std::path::PathBuf::from("/no-access/synthetic.wav"));
+        assert!(matches!(
+            main.confirm().map(|r| &r.action),
+            Some(ConfirmAction::EnrollHaasVoice)
+        ));
+    });
+    assert!(screen.has("haas-voice-choose"));
+    assert!(!screen.services.has_haas_focus_profile());
+    screen.update(|main| {
+        main.dismiss();
+        assert!(main.pending_haas_clip.is_none());
+        assert!(main.confirm().is_none());
+    });
+    assert!(!screen.services.has_haas_focus_profile());
+}
+
+#[test]
+fn haas_profile_delete_is_explicit_and_removes_only_its_local_profile() {
+    let settings = Settings {
+        onboarding_completed: true,
+        ..Settings::default()
+    };
+    let mut screen = Screen::sized("haas-delete-profile", settings, &[], (1100.0, 1400.0));
+    let source = screen.services.paths().data.join("synthetic-source.wav");
+    std::fs::write(&source, b"source sentinel").expect("synthetic source");
+    let mut values = vec![0.0; 192];
+    values[0] = 1.0;
+    let voice = murmur_runtime::adapters::haas_profile::Voiceprint::from_values(values)
+        .expect("synthetic embedding");
+    murmur_runtime::adapters::haas_profile::ProfileStore::new(&screen.services.paths().data)
+        .save_new(&voice)
+        .expect("local synthetic profile");
+    screen.press("nav-models");
+    screen.press("haas-voice-forget");
+    assert!(screen.services.has_haas_focus_profile());
+    screen.update(|main| confirm_action(main, ConfirmAction::ForgetHaasVoice));
+    assert!(!screen.services.has_haas_focus_profile());
+    assert_eq!(
+        std::fs::read(source).expect("source remains"),
+        b"source sentinel"
+    );
+}
+
+#[test]
 fn settings_renders_in_both_languages_and_a_toggle_saves() {
     let settings = Settings {
         onboarding_completed: true,

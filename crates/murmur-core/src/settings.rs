@@ -92,6 +92,120 @@ impl ModelChoice {
     }
 }
 
+pub const HAAS_V15_COREML_ID: &str = "haas-ja-v1.5-coreml";
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HaasOutput {
+    #[default]
+    Verbatim,
+    Intended,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HaasLive {
+    #[default]
+    Off,
+    Stream,
+    Draft,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HaasLatency {
+    Fast,
+    #[default]
+    Balanced,
+    Stable,
+}
+
+impl HaasLatency {
+    /// Encoder chunk and right-context settings, in 80 ms frames.
+    pub const fn frames(self) -> (u8, u8) {
+        match self {
+            Self::Fast => (1, 6),
+            Self::Balanced => (2, 8),
+            Self::Stable => (2, 12),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HaasCompute {
+    #[serde(rename = "cpuAndGPU")]
+    #[default]
+    CpuAndGpu,
+    #[serde(rename = "cpuAndNeuralEngine")]
+    CpuAndNeuralEngine,
+    #[serde(rename = "cpuOnly")]
+    CpuOnly,
+    #[serde(rename = "all")]
+    All,
+}
+
+impl HaasCompute {
+    /// Modes that have completed the official v1.5 fixture on Apple Silicon.
+    pub const VERIFIED: &'static [Self] = &[
+        Self::CpuAndGpu,
+        Self::CpuOnly,
+        Self::CpuAndNeuralEngine,
+        Self::All,
+    ];
+
+    fn verified_or_default(self) -> Self {
+        if Self::VERIFIED.contains(&self) {
+            self
+        } else {
+            Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HaasV15Settings {
+    /// Uses the private local Core ML bundle only for Japanese dictation.
+    pub dictation_enabled: bool,
+    pub focus_enabled: bool,
+    pub output: HaasOutput,
+    pub live: HaasLive,
+    pub latency: HaasLatency,
+    pub compute: HaasCompute,
+    /// Overrides automatic vocabulary boosting in exact quarter units (1…20).
+    pub vocabulary_boost_quarters: Option<u8>,
+}
+
+/// Settings the offline recognizer actually consumes, frozen for one capture.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HaasOffline {
+    pub output: HaasOutput,
+    pub compute: HaasCompute,
+    boost_quarters: Option<u8>,
+}
+
+impl HaasOffline {
+    pub fn boost(self) -> Option<f32> {
+        self.boost_quarters
+            .filter(|value| (1..=20).contains(value))
+            .map(|value| f32::from(value) / 4.0)
+    }
+}
+
+impl HaasV15Settings {
+    pub fn offline(self) -> HaasOffline {
+        HaasOffline {
+            output: self.output,
+            compute: self.compute.verified_or_default(),
+            boost_quarters: self.vocabulary_boost_quarters,
+        }
+    }
+
+    pub fn boost(self) -> Option<f32> {
+        self.vocabulary_boost_quarters.map(|v| f32::from(v) / 4.0)
+    }
+}
+
 /// Formatting presets for an exact macOS app bundle identifier, not a window or website.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +260,7 @@ pub struct Settings {
     pub microphone: Option<String>,
     pub language: Language,
     pub models: ModelChoice,
+    pub haas_v15: HaasV15Settings,
     pub auto_paste: bool,
     pub restore_clipboard: bool,
     pub remove_fillers: bool,
@@ -218,6 +333,7 @@ impl Default for Settings {
                 ja: crate::catalog::DEFAULT_JA_MODEL.to_owned(),
                 en: crate::catalog::DEFAULT_EN_MODEL.to_owned(),
             },
+            haas_v15: HaasV15Settings::default(),
             auto_paste: true,
             restore_clipboard: false,
             remove_fillers: true,
@@ -260,6 +376,7 @@ pub enum SettingKey {
     Microphone,
     Language,
     Models,
+    HaasV15,
     AutoPaste,
     RestoreClipboard,
     RemoveFillers,
@@ -351,6 +468,7 @@ impl Settings {
             microphone,
             language,
             models,
+            haas_v15,
             auto_paste,
             restore_clipboard,
             remove_fillers,
@@ -392,6 +510,7 @@ impl Settings {
         check(*microphone != new.microphone, SettingKey::Microphone);
         check(*language != new.language, SettingKey::Language);
         check(*models != new.models, SettingKey::Models);
+        check(*haas_v15 != new.haas_v15, SettingKey::HaasV15);
         check(*auto_paste != new.auto_paste, SettingKey::AutoPaste);
         check(
             *restore_clipboard != new.restore_clipboard,
@@ -499,6 +618,13 @@ impl Settings {
                 reason: reason.into(),
             })
         };
+        if self
+            .haas_v15
+            .vocabulary_boost_quarters
+            .is_some_and(|v| !(1..=20).contains(&v))
+        {
+            return invalid(SettingKey::HaasV15, "vocabulary boost must be 0.25 to 5");
+        }
         if self
             .meetings_export_folder
             .as_deref()
@@ -1431,5 +1557,63 @@ mod tests {
         };
         assert_eq!(m.for_language(Language::Ja), "a");
         assert_eq!(m.for_language(Language::En), "b");
+    }
+}
+
+#[cfg(test)]
+mod haas_v15_tests {
+    use super::*;
+
+    #[test]
+    fn only_device_modes_with_verified_inference_are_useable_in_offline_requests() {
+        for requested in [
+            HaasCompute::CpuAndGpu,
+            HaasCompute::CpuOnly,
+            HaasCompute::CpuAndNeuralEngine,
+            HaasCompute::All,
+        ] {
+            let offline = HaasV15Settings {
+                compute: requested,
+                ..Default::default()
+            }
+            .offline();
+            let expected = if HaasCompute::VERIFIED.contains(&requested) {
+                requested
+            } else {
+                HaasCompute::CpuAndGpu
+            };
+            assert_eq!(offline.compute, expected);
+        }
+    }
+
+    #[test]
+    fn settings_round_trip_and_validate_boost_range() {
+        let mut s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.haas_v15, HaasV15Settings::default());
+        let old = s.clone();
+        for quarters in [1, 20] {
+            s.haas_v15.vocabulary_boost_quarters = Some(quarters);
+            assert_eq!(s.haas_v15.boost(), Some(f32::from(quarters) / 4.0));
+            assert_eq!(
+                s.haas_v15.offline().boost(),
+                Some(f32::from(quarters) / 4.0)
+            );
+            s.validate().unwrap();
+            assert_eq!(old.diff(&s), vec![SettingKey::HaasV15]);
+            let decoded: Settings =
+                serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(decoded.haas_v15, s.haas_v15);
+        }
+        for quarters in [0, 21] {
+            s.haas_v15.vocabulary_boost_quarters = Some(quarters);
+            assert!(matches!(
+                s.validate(),
+                Err(SettingsError::Invalid {
+                    key: SettingKey::HaasV15,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(HaasLatency::Balanced.frames(), (2, 8));
     }
 }

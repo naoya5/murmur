@@ -38,6 +38,7 @@ pub type EngineFactory = fn(Family) -> Box<dyn SpeechEngine>;
 pub type VadFactory = fn(&ModelSpec) -> Result<Box<dyn VoiceDetector>, EngineError>;
 
 pub struct TranscribeRequest {
+    pub haas_offline: murmur_core::settings::HaasOffline,
     pub pcm: Arc<Vec<f32>>,
     pub language: Language,
     pub model: ModelSpec,
@@ -78,7 +79,15 @@ pub struct StreamId(pub u64);
 
 /// What a stream needs before the first push. The vocabulary is read once here and used for
 /// every chunk of the recording, the tail included.
+#[derive(Clone, Copy)]
+pub struct HaasLiveOptions {
+    pub method: murmur_core::settings::HaasLive,
+    pub latency: murmur_core::settings::HaasLatency,
+    pub offline: murmur_core::settings::HaasOffline,
+}
+
 pub struct StreamRequest {
+    pub haas_live: Option<HaasLiveOptions>,
     pub language: Language,
     pub model: ModelSpec,
     pub vad: ModelSpec,
@@ -112,6 +121,8 @@ pub type PcmTap = Box<dyn Fn(&[f32]) + Send + Sync>;
 
 #[derive(Debug)]
 pub struct InferenceOutput {
+    /// True only when the exact Core ML stream completed, never on offline recovery.
+    pub native_haas_live: bool,
     /// `None` when there was no speech (VAD found none, or the text was a known hallucination).
     pub raw: Option<RawTranscript>,
     /// Engine time the caller waited for: the whole transcription offline, the tail for a stream.
@@ -193,6 +204,19 @@ enum Job {
         req: RangesRequest,
         reply: RangesReply,
     },
+    #[cfg(target_os = "macos")]
+    EnrollHaas {
+        model: ModelSpec,
+        pcm: Vec<f32>,
+        cancel: CancelToken,
+        reply: oneshot::Sender<Result<crate::adapters::haas_profile::Voiceprint, EngineError>>,
+    },
+    #[cfg(target_os = "macos")]
+    TranscribeHaasFocused {
+        req: TranscribeRequest,
+        voice: Arc<crate::adapters::haas_profile::Voiceprint>,
+        reply: Reply,
+    },
     StreamStart {
         id: StreamId,
         req: StreamRequest,
@@ -225,6 +249,14 @@ enum Job {
     Shutdown(std::sync::mpsc::Sender<()>),
 }
 
+#[derive(Clone, Copy)]
+struct LoadedStatus {
+    speaker_focus: bool,
+    streaming: bool,
+    id: &'static str,
+    custom_vocabulary: bool,
+}
+
 /// Handle to the inference thread. Cheap to clone.
 #[derive(Clone)]
 pub struct Inference {
@@ -234,7 +266,7 @@ pub struct Inference {
     background: std::sync::mpsc::Sender<Job>,
     preview: Arc<tokio::sync::Semaphore>,
     warm_pending: Arc<AtomicBool>,
-    loaded: Arc<Mutex<Option<&'static str>>>,
+    loaded: Arc<Mutex<Option<LoadedStatus>>>,
     /// When the worker last finished a job: the end of the model's latest use (S5).
     last_used: Arc<Mutex<Instant>>,
     stream_buffer: Arc<Mutex<Option<(StreamId, SharedStreamBuffer)>>>,
@@ -259,6 +291,10 @@ impl Inference {
                     engine: None,
                     vad: None,
                     stream: None,
+                    #[cfg(target_os = "macos")]
+                    haas_stream: None,
+                    #[cfg(target_os = "macos")]
+                    haas_idle: None,
                     loaded: worker_loaded,
                     warm_pending: worker_warm_pending,
                 };
@@ -266,7 +302,9 @@ impl Inference {
                 loop {
                     let job = if recheck {
                         Job::Wake
-                    } else if worker.stream.as_ref().is_some_and(|s| !s.dead) {
+                    } else if worker.has_live_haas()
+                        || worker.stream.as_ref().is_some_and(|s| !s.dead)
+                    {
                         match rx.recv_timeout(Duration::from_millis(10)) {
                             Ok(job) => job,
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -302,7 +340,7 @@ impl Inference {
                     }
                     // Multiple wakes may have coalesced. Recheck after every window, always
                     // draining the foreground again before serving the next one.
-                    recheck = worker.serve_background(&background_rx);
+                    recheck = !worker.has_live_haas() && worker.serve_background(&background_rx);
                     worker.poll_stream();
                     if let Ok(mut at) = worker_last_used.lock() {
                         *at = Instant::now();
@@ -376,6 +414,40 @@ impl Inference {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Job::TranscribeRanges { req, reply })
+            .map_err(|_| InferenceError::Shutdown)?;
+        rx.await.map_err(|_| InferenceError::Shutdown)?
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn enroll_haas(
+        &self,
+        model: ModelSpec,
+        pcm: Vec<f32>,
+        cancel: CancelToken,
+    ) -> Result<crate::adapters::haas_profile::Voiceprint, EngineError> {
+        let (reply, result) = oneshot::channel();
+        self.tx
+            .send(Job::EnrollHaas {
+                model,
+                pcm,
+                cancel,
+                reply,
+            })
+            .map_err(|_| EngineError::Other("enrollment worker stopped".into()))?;
+        result
+            .await
+            .map_err(|_| EngineError::Other("enrollment worker stopped".into()))?
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn transcribe_haas_focused(
+        &self,
+        req: TranscribeRequest,
+        voice: Arc<crate::adapters::haas_profile::Voiceprint>,
+    ) -> Result<InferenceOutput, InferenceError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Job::TranscribeHaasFocused { req, voice, reply })
             .map_err(|_| InferenceError::Shutdown)?;
         rx.await.map_err(|_| InferenceError::Shutdown)?
     }
@@ -504,7 +576,10 @@ impl Inference {
     }
 
     pub fn loaded_model(&self) -> Option<&'static str> {
-        self.loaded.lock().ok().and_then(|guard| *guard)
+        self.loaded
+            .lock()
+            .ok()
+            .and_then(|guard| guard.map(|status| status.id))
     }
 
     /// How long the model has gone unused: since the worker finished its latest job, such as a
@@ -515,9 +590,37 @@ impl Inference {
             .map(|at| at.elapsed())
             .unwrap_or_default()
     }
+
+    /// True only when the exact loaded v1.5 helper has a speaker network.
+    pub fn loaded_haas_speaker_focus(&self) -> bool {
+        self.loaded.lock().ok().is_some_and(|guard| {
+            guard.is_some_and(|status| {
+                status.id == murmur_core::settings::HAAS_V15_COREML_ID && status.speaker_focus
+            })
+        })
+    }
+
+    /// True only for the exact loaded native v1.5 bridge.
+    pub fn loaded_haas_live(&self) -> bool {
+        self.loaded.lock().ok().is_some_and(|guard| {
+            guard.is_some_and(|status| {
+                status.id == murmur_core::settings::HAAS_V15_COREML_ID && status.streaming
+            })
+        })
+    }
+
+    /// True only when the exact loaded v1.5 bridge reports custom vocabulary.
+    pub fn loaded_haas_vocabulary(&self) -> bool {
+        self.loaded.lock().ok().is_some_and(|guard| {
+            guard.is_some_and(|status| {
+                status.id == murmur_core::settings::HAAS_V15_COREML_ID && status.custom_vocabulary
+            })
+        })
+    }
 }
 
 struct LoadedEngine {
+    haas_offline: murmur_core::settings::HaasOffline,
     id: &'static str,
     engine: Box<dyn SpeechEngine>,
     custom_vocabulary: bool,
@@ -548,13 +651,36 @@ struct Stream {
     scratch: Vec<f32>,
 }
 
+#[cfg(target_os = "macos")]
+struct HaasStream {
+    offline: murmur_core::settings::HaasOffline,
+    id: StreamId,
+    buffer: SharedStreamBuffer,
+    model: ModelSpec,
+    engine: crate::adapters::haas_engine::HaasCoreMlEngine,
+    cancel: CancelToken,
+    pcm: Vec<f32>,
+    scratch: Vec<f32>,
+}
+
+#[cfg(target_os = "macos")]
+struct HaasIdle {
+    offline: murmur_core::settings::HaasOffline,
+    model: ModelSpec,
+    engine: crate::adapters::haas_engine::HaasCoreMlEngine,
+}
+
 struct Worker {
     engines: EngineFactory,
     vads: VadFactory,
     engine: Option<LoadedEngine>,
     vad: Option<LoadedVad>,
     stream: Option<Stream>,
-    loaded: Arc<Mutex<Option<&'static str>>>,
+    #[cfg(target_os = "macos")]
+    haas_stream: Option<HaasStream>,
+    #[cfg(target_os = "macos")]
+    haas_idle: Option<HaasIdle>,
+    loaded: Arc<Mutex<Option<LoadedStatus>>>,
     warm_pending: Arc<AtomicBool>,
 }
 
@@ -562,10 +688,15 @@ impl Worker {
     fn handle(&mut self, job: Job) {
         match job {
             Job::Warm { model, vad } => {
-                self.warm(&model, &vad);
+                if !self.has_live_haas() {
+                    self.warm(&model, &vad);
+                }
                 self.warm_pending.store(false, Ordering::Release);
             }
             Job::Preload { model, vad } => {
+                if self.has_live_haas() {
+                    return;
+                }
                 if let Err(error) = self.ensure_vad(&vad) {
                     tracing::warn!(%error, "VAD preload failed");
                 }
@@ -575,6 +706,12 @@ impl Worker {
             }
             Job::Transcribe { req, reply } => {
                 let result = self.transcribe(req);
+                if self.engine.as_ref().is_some_and(|engine| {
+                    engine.id == murmur_core::settings::HAAS_V15_COREML_ID
+                        && engine.engine.loaded().is_none()
+                }) {
+                    self.set_loaded(None);
+                }
                 let _ = reply.send(result);
             }
             Job::DetectRegions { req, reply } => {
@@ -585,6 +722,36 @@ impl Worker {
                 let result = self.transcribe_ranges(req);
                 let _ = reply.send(result);
             }
+            #[cfg(target_os = "macos")]
+            Job::EnrollHaas {
+                model,
+                pcm,
+                cancel,
+                reply,
+            } => {
+                let operation = (|| {
+                    if cancel.is_cancelled()
+                        || self.has_live_haas()
+                        || model.entry.id != murmur_core::settings::HAAS_V15_COREML_ID
+                    {
+                        return Err(EngineError::Cancelled);
+                    }
+                    self.unload_all();
+                    let mut engine = crate::adapters::haas_engine::HaasCoreMlEngine::bundled(
+                        Default::default(),
+                        cancel.clone(),
+                    )?;
+                    engine.load(&model)?;
+                    engine.enroll(&pcm, &cancel)
+                })();
+                // No clip, file path, or embedding gets logged.
+                let _ = reply.send(operation);
+            }
+            #[cfg(target_os = "macos")]
+            Job::TranscribeHaasFocused { req, voice, reply } => {
+                let operation = self.transcribe_haas_focused(req, voice);
+                let _ = reply.send(operation);
+            }
             Job::StreamStart { id, req, buffer } => self.stream_start(id, req, buffer),
             Job::StreamFinish { id, req, reply } => {
                 let result = self.stream_finish(id, req);
@@ -593,6 +760,14 @@ impl Worker {
             Job::StreamCancel { id } => {
                 if self.stream.as_ref().is_some_and(|s| s.id == id) {
                     self.drop_stream();
+                }
+                #[cfg(target_os = "macos")]
+                if self
+                    .haas_stream
+                    .as_ref()
+                    .is_some_and(|stream| stream.id == id)
+                {
+                    self.drop_live_haas();
                 }
             }
             Job::MeetingWindow {
@@ -638,6 +813,11 @@ impl Worker {
         &mut self,
         req: MeetingWindowRequest,
     ) -> Result<Option<MeetingWindowText>, InferenceError> {
+        if req.model.entry.id == murmur_core::settings::HAAS_V15_COREML_ID {
+            return Err(InferenceError::ModelLoad(EngineError::Unsupported(
+                "Haas Core ML is not enabled for Meetings".into(),
+            )));
+        }
         if req.cancel.is_cancelled() {
             return Err(InferenceError::Cancelled);
         }
@@ -689,9 +869,9 @@ impl Worker {
         Ok(Some(MeetingWindowText { raw, span }))
     }
 
-    fn set_loaded(&self, id: Option<&'static str>) {
+    fn set_loaded(&self, status: Option<LoadedStatus>) {
         if let Ok(mut guard) = self.loaded.lock() {
-            *guard = id;
+            *guard = status;
         }
     }
 
@@ -746,35 +926,71 @@ impl Worker {
     }
 
     fn ensure_model(&mut self, spec: &ModelSpec) -> Result<(), EngineError> {
-        if self.engine.as_ref().is_some_and(|e| e.id == spec.entry.id) {
+        self.ensure_model_offline(spec, Default::default(), &CancelToken::new())
+    }
+
+    fn ensure_model_offline(
+        &mut self,
+        spec: &ModelSpec,
+        haas_offline: murmur_core::settings::HaasOffline,
+        load_cancel: &CancelToken,
+    ) -> Result<(), EngineError> {
+        if self.engine.as_ref().is_some_and(|e| {
+            e.id == spec.entry.id
+                && (e.id != murmur_core::settings::HAAS_V15_COREML_ID
+                    || (e.haas_offline == haas_offline && e.engine.loaded() == Some(e.id)))
+        }) {
             return Ok(());
         }
         // Free the old model before loading the new one (memory).
+        #[cfg(target_os = "macos")]
+        drop(self.haas_idle.take());
         if let Some(mut old) = self.engine.take() {
             old.engine.unload();
         }
         self.set_loaded(None);
         let started = Instant::now();
+        #[cfg(target_os = "macos")]
+        let mut engine: Box<dyn SpeechEngine> =
+            if spec.entry.id == murmur_core::settings::HAAS_V15_COREML_ID {
+                Box::new(crate::adapters::haas_engine::HaasCoreMlEngine::bundled(
+                    haas_offline,
+                    load_cancel.clone(),
+                )?)
+            } else {
+                (self.engines)(spec.entry.family)
+            };
+        #[cfg(not(target_os = "macos"))]
         let mut engine = (self.engines)(spec.entry.family);
         engine.load(spec)?;
-        let custom_vocabulary = engine.capabilities().custom_vocabulary;
+        let capabilities = engine.capabilities();
+        let speaker_focus = engine.supports_speaker_focus();
+        let custom_vocabulary = capabilities.custom_vocabulary;
         tracing::info!(
             model = spec.entry.id,
             load_ms = started.elapsed().as_millis() as u64,
             "model loaded"
         );
         self.engine = Some(LoadedEngine {
+            haas_offline,
             id: spec.entry.id,
             engine,
             custom_vocabulary,
             warmed: false,
         });
-        self.set_loaded(Some(spec.entry.id));
+        self.set_loaded(Some(LoadedStatus {
+            speaker_focus,
+            streaming: capabilities.streaming,
+            id: spec.entry.id,
+            custom_vocabulary,
+        }));
         Ok(())
     }
 
     fn unload_all(&mut self) {
         self.drop_stream();
+        #[cfg(target_os = "macos")]
+        drop(self.haas_idle.take());
         if let Some(mut old) = self.engine.take() {
             old.engine.unload();
         }
@@ -784,6 +1000,8 @@ impl Worker {
 
     /// Forgets the stream and its partial text; the detector drops its state.
     fn drop_stream(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.drop_live_haas();
         if self.stream.take().is_some()
             && let Some(vad) = self.vad.as_mut()
         {
@@ -827,6 +1045,7 @@ impl Worker {
     /// VAD found nothing: the model is not needed, loaded or not.
     fn no_speech(&self, model: &ModelSpec, asr_ms: u64) -> InferenceOutput {
         InferenceOutput {
+            native_haas_live: false,
             raw: None,
             asr_ms,
             model_id: model.entry.id,
@@ -850,6 +1069,7 @@ impl Worker {
             })
         };
         InferenceOutput {
+            native_haas_live: false,
             raw,
             asr_ms,
             model_id: engine.id,
@@ -861,7 +1081,7 @@ impl Worker {
         if req.cancel.is_cancelled() {
             return Err(InferenceError::Cancelled);
         }
-        self.ensure_model(&req.model)
+        self.ensure_model_offline(&req.model, req.haas_offline, &req.cancel)
             .map_err(InferenceError::ModelLoad)?;
         if req.cancel.is_cancelled() {
             return Err(InferenceError::Cancelled);
@@ -919,6 +1139,51 @@ impl Worker {
             languages,
             started.elapsed().as_millis() as u64,
         ))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn transcribe_haas_focused(
+        &mut self,
+        req: TranscribeRequest,
+        voice: Arc<crate::adapters::haas_profile::Voiceprint>,
+    ) -> Result<InferenceOutput, InferenceError> {
+        if req.cancel.is_cancelled() {
+            return Err(InferenceError::Cancelled);
+        }
+        if req.model.entry.id != murmur_core::settings::HAAS_V15_COREML_ID
+            || req.language != Language::Ja
+            || self.has_live_haas()
+        {
+            return Err(InferenceError::ModelLoad(EngineError::Unsupported(
+                "Haas speaker focus is only for Japanese v1.5 offline dictation".into(),
+            )));
+        }
+        self.unload_all();
+        let mut engine = crate::adapters::haas_engine::HaasCoreMlEngine::bundled(
+            req.haas_offline,
+            req.cancel.clone(),
+        )
+        .map_err(InferenceError::ModelLoad)?;
+        engine.load(&req.model).map_err(InferenceError::ModelLoad)?;
+        engine
+            .use_voice_focus(voice)
+            .map_err(InferenceError::ModelLoad)?;
+        self.engine = Some(LoadedEngine {
+            haas_offline: req.haas_offline,
+            id: req.model.entry.id,
+            custom_vocabulary: engine.capabilities().custom_vocabulary,
+            engine: Box::new(engine),
+            warmed: false,
+        });
+        let cancel = req.cancel.clone();
+        let result = self.transcribe(req);
+        // Never retain or reuse a focused helper for another request or Meetings.
+        self.unload_all();
+        if cancel.is_cancelled() {
+            Err(InferenceError::Cancelled)
+        } else {
+            result
+        }
     }
 
     // --- annotations ---
@@ -990,10 +1255,195 @@ impl Worker {
         })
     }
 
+    fn has_live_haas(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.haas_stream.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn begin_live_haas(
+        &mut self,
+        id: StreamId,
+        req: StreamRequest,
+        options: HaasLiveOptions,
+        buffer: SharedStreamBuffer,
+    ) -> Result<(), EngineError> {
+        if req.cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        // Only one resident ASR: release the old model before loading Core ML.
+        if let Some(mut old) = self.engine.take() {
+            old.engine.unload();
+        }
+        self.set_loaded(None);
+        let mut engine = match self.haas_idle.take() {
+            Some(idle)
+                if idle.offline == options.offline
+                    && idle.model.entry.id == req.model.entry.id
+                    && idle.model.path == req.model.path =>
+            {
+                idle.engine
+            }
+            other => {
+                drop(other);
+                let mut engine = crate::adapters::haas_engine::HaasCoreMlEngine::bundled(
+                    options.offline,
+                    req.cancel.clone(),
+                )?;
+                engine.load(&req.model)?;
+                engine
+            }
+        };
+        engine.begin_live(
+            options.method,
+            options.latency,
+            &TranscribeOptions {
+                language: req.language,
+                vocabulary: req.vocabulary,
+                cancel: req.cancel.clone(),
+            },
+        )?;
+        self.set_loaded(Some(LoadedStatus {
+            speaker_focus: engine.supports_speaker_focus(),
+            streaming: engine.capabilities().streaming,
+            id: req.model.entry.id,
+            custom_vocabulary: engine.capabilities().custom_vocabulary,
+        }));
+        self.haas_stream = Some(HaasStream {
+            offline: options.offline,
+            id,
+            buffer,
+            model: req.model,
+            engine,
+            cancel: req.cancel,
+            pcm: Vec::new(),
+            scratch: Vec::new(),
+        });
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn drop_live_haas(&mut self) {
+        if let Some(mut stream) = self.haas_stream.take() {
+            if !stream.cancel.is_cancelled() {
+                stream.engine.cancel_live();
+            }
+            // Drop kills/reaps the owned child even if the IPC cancellation failed.
+            self.set_loaded(None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn poll_live_haas(&mut self) {
+        let Some(mut stream) = self.haas_stream.take() else {
+            return;
+        };
+        let mut pending = std::mem::take(&mut stream.scratch);
+        let abandoned = match stream.buffer.lock() {
+            Ok(mut guard) if !guard.abandoned => {
+                std::mem::swap(&mut guard.pcm, &mut pending);
+                false
+            }
+            _ => true,
+        };
+        if abandoned
+            || stream.cancel.is_cancelled()
+            || pending.len() > MAX_STREAM_SAMPLES.saturating_sub(stream.pcm.len())
+        {
+            self.set_loaded(None);
+            return;
+        }
+        // Modest blocks avoid a slow device keeping the worker busy on a long backlog.
+        for block in pending.chunks(murmur_core::SAMPLE_RATE_HZ as usize / 4) {
+            if stream.engine.push_live(block, &stream.cancel).is_err() {
+                self.set_loaded(None);
+                return;
+            }
+        }
+        stream.pcm.extend_from_slice(&pending);
+        pending.clear();
+        stream.scratch = pending;
+        self.haas_stream = Some(stream);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn finish_live_haas(
+        &mut self,
+        mut stream: HaasStream,
+        req: TranscribeRequest,
+    ) -> Result<InferenceOutput, InferenceError> {
+        self.set_loaded(None);
+        if req.cancel.is_cancelled() || stream.cancel.is_cancelled() {
+            return Err(InferenceError::Cancelled);
+        }
+        if stream.model.entry.id != req.model.entry.id
+            || stream.pcm.len() != req.pcm.len()
+            || !stream
+                .pcm
+                .iter()
+                .zip(req.pcm.iter())
+                .all(|(left, right)| left.to_bits() == right.to_bits())
+        {
+            // If the tap missed or changed any PCM, replay the sealed capture
+            // through the exact same v1.5 offline route, never the legacy model.
+            drop(stream);
+            return self.transcribe(req);
+        }
+        if req.pcm.is_empty() {
+            return Ok(self.no_speech(&stream.model, 0));
+        }
+        let started = Instant::now();
+        let custom_vocabulary = stream.engine.capabilities().custom_vocabulary;
+        let raw = match stream.engine.finish_live(&req.cancel) {
+            Ok(raw) => raw,
+            Err(EngineError::Cancelled) => return Err(InferenceError::Cancelled),
+            Err(_) => {
+                drop(stream);
+                return self.transcribe(req);
+            }
+        };
+        let raw =
+            (!raw.text.trim().is_empty() && !text::is_hallucination(&raw.text)).then_some(raw);
+        let model_id = stream.model.entry.id;
+        let streaming = stream.engine.capabilities().streaming;
+        let speaker_focus = stream.engine.supports_speaker_focus();
+        self.haas_idle = Some(HaasIdle {
+            offline: stream.offline,
+            model: stream.model,
+            engine: stream.engine,
+        });
+        self.set_loaded(Some(LoadedStatus {
+            speaker_focus,
+            streaming,
+            id: model_id,
+            custom_vocabulary,
+        }));
+        Ok(InferenceOutput {
+            native_haas_live: true,
+            raw,
+            asr_ms: started.elapsed().as_millis() as u64,
+            model_id,
+            custom_vocabulary,
+        })
+    }
+
     // --- streaming (S1) ---
 
     fn stream_start(&mut self, id: StreamId, req: StreamRequest, buffer: SharedStreamBuffer) {
         self.drop_stream();
+        if req.model.entry.id == murmur_core::settings::HAAS_V15_COREML_ID {
+            #[cfg(target_os = "macos")]
+            if let Some(options) = req.haas_live
+                && let Err(error) = self.begin_live_haas(id, req, options, buffer)
+            {
+                tracing::warn!(stream = id.0, %error, "native Haas live unavailable");
+            }
+            return;
+        }
         let started = match self.ensure_vad(&req.vad) {
             Ok(()) => self
                 .vad
@@ -1028,6 +1478,8 @@ impl Worker {
     }
 
     fn poll_stream(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.poll_live_haas();
         let Some(mut stream) = self.stream.take() else {
             return;
         };
@@ -1137,6 +1589,10 @@ impl Worker {
         req: TranscribeRequest,
     ) -> Result<InferenceOutput, InferenceError> {
         self.poll_stream();
+        #[cfg(target_os = "macos")]
+        if let Some(stream) = self.haas_stream.take_if(|s| s.id == id) {
+            return self.finish_live_haas(stream, req);
+        }
         let Some(stream) = self.stream.take_if(|s| s.id == id) else {
             return self.transcribe(req);
         };
@@ -1430,6 +1886,7 @@ mod tests {
 
     fn request(pcm: Vec<f32>, model: &str) -> TranscribeRequest {
         TranscribeRequest {
+            haas_offline: Default::default(),
             pcm: Arc::new(pcm),
             language: Language::Ja,
             model: spec(model),
@@ -1441,6 +1898,7 @@ mod tests {
 
     fn stream_request(model: &str, cancel: CancelToken) -> StreamRequest {
         StreamRequest {
+            haas_live: None,
             language: Language::Ja,
             model: spec(model),
             vad: spec(catalog::VAD_MODEL),
@@ -1475,6 +1933,27 @@ mod tests {
             }
         }
         assert!(inference.wait_idle(Duration::from_secs(10)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn haas_exact_worker_route_refuses_unbundled_helper_without_using_legacy_engine() {
+        let _serial = serial();
+        let inference = Inference::spawn(engines, vads);
+        let loads = LOADS.load(Ordering::SeqCst);
+        let mut req = request(vec![0.5; 16_000], catalog::DEFAULT_JA_MODEL);
+        req.model = ModelSpec {
+            entry: &crate::adapters::haas_engine::EXPERIMENTAL_MODEL,
+            path: PathBuf::from("/nonexistent-haas-weights"),
+        };
+        let result = rt().block_on(inference.transcribe(req));
+        assert!(matches!(result, Err(InferenceError::ModelLoad(_))));
+        assert_eq!(LOADS.load(Ordering::SeqCst), loads);
+        assert_eq!(inference.loaded_model(), None);
+        let normal = request(vec![0.5; 16_000], catalog::DEFAULT_JA_MODEL);
+        let normal = rt().block_on(inference.transcribe(normal)).unwrap();
+        assert_eq!(normal.model_id, catalog::DEFAULT_JA_MODEL);
+        assert_eq!(LOADS.load(Ordering::SeqCst), loads + 1);
     }
 
     #[test]

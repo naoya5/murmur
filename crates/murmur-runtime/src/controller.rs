@@ -195,6 +195,11 @@ impl ControllerHandle {
 struct SessionCtx {
     profile: Option<ActiveProfile>,
     language: Language,
+    haas_offline: murmur_core::settings::HaasOffline,
+    haas_selected: bool,
+    haas_focus_requested: bool,
+    haas_focus: Option<Arc<crate::adapters::haas_profile::Voiceprint>>,
+    haas_vocabulary: Option<Arc<[murmur_core::settings::DictionaryEntry]>>,
     spool_path: PathBuf,
     t_hotkey: Instant,
     t_stop: Option<Instant>,
@@ -516,6 +521,14 @@ impl Controller {
     ) -> Option<Event> {
         let settings = self.services.settings();
         let ctx = self.sessions.get_mut(&session)?;
+        if ctx.haas_focus_requested && ctx.cancel.is_cancelled() {
+            // Revocation can arrive just as the worker posts a successful
+            // result. Do not keep or deliver that result.
+            return Some(Event::Transcribed {
+                session,
+                outcome: TranscribeOutcome::NoSpeech,
+            });
+        }
         let outcome = match result {
             Ok(output) => {
                 ctx.asr_ms = Some(output.asr_ms);
@@ -533,7 +546,10 @@ impl Controller {
                             |p| p.style.formatting(),
                         );
                         let opts = FormatOptions {
-                            remove_fillers,
+                            // v1.5 already applied the selected filler policy. Main's app
+                            // profile still controls punctuation and all legacy formatting.
+                            remove_fillers: remove_fillers
+                                && output.model_id != murmur_core::settings::HAAS_V15_COREML_ID,
                             add_final_punctuation,
                             apply_dictionary: !model_has_vocabulary,
                         };
@@ -834,23 +850,43 @@ impl Controller {
         // An annotation session is transcribed per segment at stop instead; it only warms the
         // model here.
         let annotation = kind == SessionKind::Annotation;
+        let haas_selected = !annotation
+            && language == Language::Ja
+            && settings.haas_v15.dictation_enabled
+            && holder == Holder::Dictation;
         if annotation
             && !busy
             && let Some((model, vad)) = self.services.model_specs(language)
         {
             self.services.inference().warm(model, vad);
         }
-        let specs = (!annotation && !busy)
-            .then(|| self.services.model_specs(language))
+        let live_options = settings.haas_v15;
+        let haas_focus_requested = haas_selected && !busy && live_options.focus_enabled;
+        let focus = haas_focus_requested
+            .then(|| self.services.begin_haas_focus_use())
+            .flatten();
+        let cancel = focus.as_ref().map_or(cancel, |focus| focus.cancel.clone());
+        let native_live = haas_selected
+            && !haas_focus_requested
+            && live_options.live != murmur_core::settings::HaasLive::Off;
+        let specs = (!annotation && !busy && (!haas_selected || native_live))
+            .then(|| self.services.dictation_model_specs(language, haas_selected))
             .flatten();
         let stream = specs.map(|(model, vad)| {
-            // Warm before the stream starts, overlapping the cold engine work with the user's speech.
-            self.services.inference().warm(model.clone(), vad.clone());
+            if !native_live {
+                // Keep the existing VAD-based route for legacy models only.
+                self.services.inference().warm(model.clone(), vad.clone());
+            }
             let id = StreamId(session.0);
             let vocabulary = scoped_vocabulary(&settings, language);
             self.services.inference().stream_start(
                 id,
                 StreamRequest {
+                    haas_live: native_live.then(|| crate::inference::HaasLiveOptions {
+                        method: live_options.live,
+                        latency: live_options.latency,
+                        offline: live_options.offline(),
+                    }),
                     language,
                     model,
                     vad,
@@ -866,6 +902,11 @@ impl Controller {
             SessionCtx {
                 profile,
                 language,
+                haas_offline: settings.haas_v15.offline(),
+                haas_selected,
+                haas_focus_requested,
+                haas_focus: focus.map(|focus| focus.voiceprint),
+                haas_vocabulary: haas_selected.then(|| scoped_vocabulary(&settings, language)),
                 spool_path: spool_path.clone(),
                 t_hotkey: Instant::now(),
                 t_stop: None,
@@ -994,6 +1035,11 @@ impl Controller {
         };
         let mut audio_rx = ctx.audio_rx.clone();
         let language = ctx.language;
+        let haas_offline = ctx.haas_offline;
+        let haas_selected = ctx.haas_selected;
+        let haas_focus_requested = ctx.haas_focus_requested;
+        let haas_focus = ctx.haas_focus.clone();
+        let haas_vocabulary = ctx.haas_vocabulary.clone();
         let cancel = ctx.cancel.clone();
         let stream = ctx.stream;
         let services = self.services.clone();
@@ -1025,16 +1071,21 @@ impl Controller {
             let result = match pcm {
                 Some(pcm) => {
                     let settings = services.settings();
-                    let vocabulary = scoped_vocabulary(&settings, language);
-                    match services.model_specs(language) {
+                    let vocabulary =
+                        haas_vocabulary.unwrap_or_else(|| scoped_vocabulary(&settings, language));
+                    match services.dictation_model_specs(language, haas_selected) {
                         Some((model, vad)) => {
-                            let loading =
-                                services.inference().loaded_model() != Some(model.entry.id);
+                            // A different v1.5 style restarts the helper even when its ID
+                            // is already resident. Also budget Core ML's first graph compilation.
+                            let loading = model.entry.id
+                                == murmur_core::settings::HAAS_V15_COREML_ID
+                                || services.inference().loaded_model() != Some(model.entry.id);
                             if loading {
                                 let _ = tx.send(Msg::Core(Event::ModelLoading { session }));
                             }
                             let budget = backstop_timeout(pcm.len(), loading);
                             let request = TranscribeRequest {
+                                haas_offline,
                                 pcm,
                                 language,
                                 model,
@@ -1044,6 +1095,14 @@ impl Controller {
                             };
                             let inference = services.inference().clone();
                             let job = async move {
+                                if haas_focus_requested {
+                                    return match haas_focus {
+                                        Some(voice) => {
+                                            inference.transcribe_haas_focused(request, voice).await
+                                        }
+                                        None => Err(InferenceError::ModelMissing),
+                                    };
+                                }
                                 match stream {
                                     // Only the tail is left to transcribe.
                                     Some(id) => inference.stream_finish(id, request).await,

@@ -158,6 +158,9 @@ pub fn update(
     {
         services.ensure_model_loaded(next.language);
     }
+    if !old.haas_v15.dictation_enabled && next.haas_v15.dictation_enabled {
+        services.prepare_haas_dictation();
+    }
     host.settings_changed(&next);
     host.refresh_tray();
     match first_error {
@@ -337,6 +340,30 @@ fn apply(
                     next.alternate_language_hotkey = old.alternate_language_hotkey.clone();
                     ApplyError::Hotkey(error.to_string())
                 })
+        }
+        SettingKey::HaasV15 => {
+            if next.haas_v15.dictation_enabled
+                && !old.haas_v15.dictation_enabled
+                && !services.check_haas_dictation()
+            {
+                next.haas_v15 = old.haas_v15;
+                return Err(ApplyError::Invalid(
+                    "Haas Core ML is not ready for Japanese dictation".into(),
+                ));
+            }
+            if next.haas_v15.focus_enabled
+                && (!next.haas_v15.dictation_enabled
+                    || (!old.haas_v15.focus_enabled && !services.has_usable_haas_focus_profile()))
+            {
+                next.haas_v15.focus_enabled = false;
+            }
+            if old.haas_v15.dictation_enabled && !next.haas_v15.dictation_enabled {
+                services.interrupt_haas_enrollment();
+            }
+            if old.haas_v15.focus_enabled && !next.haas_v15.focus_enabled {
+                services.revoke_haas_focus_use();
+            }
+            Ok(())
         }
         SettingKey::Language | SettingKey::Models => {
             // The model is preloaded in `update` once the new settings are in place; the old model

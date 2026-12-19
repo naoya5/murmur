@@ -210,6 +210,10 @@ fn start() -> Result<Shell, String> {
 
     let inference = Inference::spawn(engine::create_engine, engine::create_vad);
     let services = Arc::new(App::new(paths, loaded.settings, store, inference));
+    if services.settings().haas_v15.dictation_enabled {
+        let haas = services.clone();
+        let _job = murmur_runtime::task::spawn_blocking(move || haas.prepare_haas_dictation());
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name("murmur-async")
