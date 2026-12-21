@@ -59,11 +59,17 @@ jobs:
       - name: Build the sidecar and stage it
         run: bash scripts/build-sidecar.sh
 
-      # The app bundle, the DMG and the updater tarball, from Rust alone: no Tauri CLI, no Node.
+      - name: Build the pinned Haas Core ML helper and stage its license
+        run: bash tools/haas-coreml/build.sh target/sidecar/murmur-haas-coreml
+
+      # The native app bundle feeds both the DMG and the updater tarball.
       - name: Build, sign and package Murmur
         env:
           SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: bash scripts/bundle-macos.sh --dmg --updater-tarball
+        run: bash scripts/bundle-macos.sh --dmg --updater-tarball --with-haas-coreml
+
+      - name: Verify Haas in both macOS release artifacts
+        run: bash scripts/check-haas-package.sh
 
       # The updater verifies a minisign signature over the tarball (crates/murmur-app/src/updater.rs).
       # MINISIGN_SECRET_KEY is the minisign secret key file, base64-encoded, the same value the

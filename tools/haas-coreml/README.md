@@ -1,4 +1,4 @@
-# Haas-ja-v1.5 Core ML runtime spike (not bundled)
+# Haas-ja-v1.5 Core ML runtime
 
 [Official release](https://third-intelligence.com/ja/posts/haas-ja-v1-5-release) ·
 [Core ML source and options](https://github.com/third-intelligence/Haas-ASR/tree/b4c7a4febb51c91ca8ec9d11e1851ae61022866c/ondevice/coreml) ·
@@ -53,8 +53,12 @@ bash scripts/bundle-macos.sh --skip-build --with-haas-coreml
 ```
 
 Packaging signs the helper without the main app's entitlements and seals the
-outer bundle afterwards. Normal bundles still omit the helper. Embedding
-the helper alone does not enable the model or install any weights.
+outer bundle afterwards. Local builds that omit the flag still omit the helper.
+The tag-triggered release workflow stages the pinned helper and license, opts in
+to bundling, and runs `bash scripts/check-haas-package.sh` on both the DMG and
+updater tarball before making a draft. To run the same check locally, pass
+`--dmg --updater-tarball --with-haas-coreml` to the bundler. Embedding the helper
+alone does not enable the model or install any weights.
 
 ## Remaining app integration
 
