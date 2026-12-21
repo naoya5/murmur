@@ -964,6 +964,7 @@ mod tests {
                 Language::En => catalog::DEFAULT_EN_MODEL,
             };
             TranscribeRequest {
+                haas_offline: Default::default(),
                 pcm,
                 language,
                 model: spec(model),
@@ -1136,6 +1137,7 @@ mod tests {
                 inference.stream_start(
                     id,
                     StreamRequest {
+                        haas_live: None,
                         language: Language::Ja,
                         model: spec(catalog::DEFAULT_JA_MODEL),
                         vad: spec(catalog::VAD_MODEL),
@@ -1215,6 +1217,7 @@ mod tests {
                     inference.stream_start(
                         id,
                         StreamRequest {
+                            haas_live: None,
                             language: Language::Ja,
                             model: spec(catalog::DEFAULT_JA_MODEL),
                             vad: spec(catalog::VAD_MODEL),

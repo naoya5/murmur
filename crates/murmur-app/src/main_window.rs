@@ -118,6 +118,8 @@ pub enum ConfirmAction {
     DeleteMeeting(String),
     /// Turn the Meetings experiment off after the sheet named the outcome.
     DisableMeetings,
+    EnrollHaasVoice,
+    ForgetHaasVoice,
 }
 
 /// The main window's state.
@@ -158,6 +160,10 @@ pub struct Main {
     toasts: Vec<Toast>,
     /// The sheet that is up, if any.
     confirm: Option<ConfirmRequest>,
+    pending_haas_clip: Option<std::path::PathBuf>,
+    haas_picker_open: bool,
+    pub(crate) haas_enrollment_busy: bool,
+    haas_enrollment_cancel: Option<murmur_core::ports::CancelToken>,
     /// A suggestion can be opened during screen sharing. Do not render the library until
     /// the user explicitly shows it or navigates away.
     pub(crate) meeting_records_hidden: bool,
@@ -225,6 +231,10 @@ impl Main {
             release: None,
             toasts: Vec::new(),
             confirm: None,
+            pending_haas_clip: None,
+            haas_picker_open: false,
+            haas_enrollment_busy: false,
+            haas_enrollment_cancel: None,
             next_toast: 0,
             meeting_records_hidden: false,
             meeting_edge: Default::default(),
@@ -350,12 +360,187 @@ impl Main {
 
     /// Asks the sheet to confirm something.
     pub fn ask(&mut self, overlay: Confirm, action: ConfirmAction) {
+        self.pending_haas_clip = None;
         self.confirm = Some(ConfirmRequest { overlay, action });
     }
 
     /// Drops the sheet.
     pub fn dismiss(&mut self) {
         self.confirm = None;
+        self.pending_haas_clip = None;
+    }
+
+    pub fn choose_haas_voice(&mut self) {
+        if self.haas_picker_open
+            || self.haas_enrollment_busy
+            || !self.settings.haas_v15.dictation_enabled
+            || !self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.haas_voice_ready && !s.haas_profile_exists)
+        {
+            return;
+        }
+        let Some(handle) = self.handle() else {
+            return;
+        };
+        self.haas_picker_open = true;
+        let message = if self.t().locale.tight() {
+            "同意済みの話者1人の音声を選択（2〜20秒、16 kHz、モノラルPCM16 WAV）"
+        } else {
+            "Choose a 2–20 second 16 kHz mono PCM16 WAV of one consenting speaker"
+        };
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let finished = handle.clone();
+            let shown = macos::choose_haas_enrollment_clip(message, move |path| {
+                finished.update(move |main: &mut Main, _tx| {
+                    main.haas_picker_open = false;
+                    if let Some(path) = path {
+                        main.review_haas_clip(path);
+                    }
+                });
+            });
+            if !shown {
+                handle.update(|main: &mut Main, _tx| main.haas_picker_open = false);
+            }
+        });
+    }
+
+    fn review_haas_clip(&mut self, path: std::path::PathBuf) {
+        let ja = self.t().locale.tight();
+        if !self.settings.haas_v15.dictation_enabled
+            || !path.is_absolute()
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        {
+            self.toast(if ja {
+                "WAVファイルを選んでください。"
+            } else {
+                "Choose a WAV file."
+            });
+            return;
+        }
+        let file = path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let body = if ja {
+            format!(
+                "「{file}」に話者が1人だけで、本人が同意していることを確認してください。音声ファイルはコピーせず、認識用の声の特徴だけをこのMacに保存します。"
+            )
+        } else {
+            format!(
+                "Confirm that “{file}” contains one speaker who agreed to this use. The audio file is not copied. Only a voice profile is saved on this Mac."
+            )
+        };
+        self.ask(
+            Confirm {
+                key: "confirm-haas-enroll",
+                title: if ja {
+                    "声のプロファイルを作る？"
+                } else {
+                    "Create a voice profile?"
+                }
+                .to_owned(),
+                body,
+                confirm_label: if ja {
+                    "同意を確認して作成"
+                } else {
+                    "Confirm consent and create"
+                }
+                .to_owned(),
+                cancel_label: self.t().common.cancel.to_owned(),
+                destructive: false,
+            },
+            ConfirmAction::EnrollHaasVoice,
+        );
+        self.pending_haas_clip = Some(path);
+    }
+
+    fn enroll_haas_voice(&mut self, clip: std::path::PathBuf) {
+        let (Some(services), Some(handle)) = (self.services.clone(), self.handle()) else {
+            return;
+        };
+        if self.haas_enrollment_busy {
+            return;
+        }
+        self.haas_enrollment_busy = true;
+        let cancel = murmur_core::ports::CancelToken::new();
+        self.haas_enrollment_cancel = Some(cancel.clone());
+        task::spawn(async move {
+            let result = services.enroll_haas_clip(clip, cancel.clone()).await;
+            handle.update(move |main: &mut Main, _tx| {
+                main.haas_enrollment_busy = false;
+                main.haas_enrollment_cancel = None;
+                let ja = main.t().locale.tight();
+                if cancel.is_cancelled() {
+                    main.refresh();
+                    return;
+                }
+                main.toast(match result {
+                    Ok(()) => if ja {
+                        "プロファイルを保存しました。集中モードはまだオフです。"
+                    } else {
+                        "Voice profile saved. Speaker focus is still off."
+                    }
+                    .to_owned(),
+                    Err(_) => if ja {
+                        "登録できませんでした。対応WAVとアプリの状態を確認してください。"
+                    } else {
+                        "Could not create a voice profile. Check the WAV format and model state."
+                    }
+                    .to_owned(),
+                });
+                main.refresh();
+            });
+        });
+    }
+
+    pub fn cancel_haas_voice_enrollment(&mut self) {
+        if let Some(cancel) = &self.haas_enrollment_cancel {
+            cancel.cancel();
+        }
+        if let Some(services) = &self.services {
+            services.interrupt_haas_enrollment();
+        }
+    }
+
+    pub fn ask_forget_haas_voice(&mut self) {
+        let ja = self.t().locale.tight();
+        self.ask(
+            Confirm {
+                key: "confirm-haas-forget",
+                title: if ja { "声のプロファイルを削除？" } else { "Delete the voice profile?" }.to_owned(),
+                body: if ja { "声の特徴をこのMacから削除します。元の音声ファイルには触れません。" } else { "Delete the voice profile from this Mac. The original audio file is not changed." }.to_owned(),
+                confirm_label: if ja { "削除" } else { "Delete" }.to_owned(),
+                cancel_label: self.t().common.cancel.to_owned(),
+                destructive: true,
+            },
+            ConfirmAction::ForgetHaasVoice,
+        );
+    }
+
+    fn forget_haas_voice(&mut self) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        self.run(
+            move || services.forget_haas_focus(),
+            |main, result| {
+                let ja = main.t().locale.tight();
+                if result.is_ok() {
+                    main.save(|settings| settings.haas_v15.focus_enabled = false);
+                    main.refresh();
+                } else {
+                    main.toast(if ja {
+                        "声のプロファイルを削除できませんでした。"
+                    } else {
+                        "Could not delete the voice profile."
+                    });
+                }
+            },
+        );
     }
 
     /// Reads every screen's data now, on the calling thread.
@@ -1045,15 +1230,25 @@ impl Main {
         let progress_id = id.clone();
         let finish_id = id.clone();
         task::spawn(async move {
-            let outcome = catalogue
-                .download(&finish_id, move |tick| {
-                    let id = progress_id.clone();
-                    progress.update(move |main: &mut Main, _tx| {
-                        main.models.set_progress(&id, Some(tick));
-                    });
-                })
-                .await;
-            let failure = outcome.as_ref().err().map(|error| error.to_string());
+            let tick = move |tick| {
+                let id = progress_id.clone();
+                progress.update(move |main: &mut Main, _tx| {
+                    main.models.set_progress(&id, Some(tick));
+                });
+            };
+            let outcome = if finish_id == murmur_core::settings::HAAS_V15_COREML_ID {
+                services.download_haas(tick).await
+            } else {
+                catalogue.download(&finish_id, tick).await
+            };
+            let failure = outcome.as_ref().err().and_then(|error| {
+                use murmur_runtime::adapters::models::ModelError;
+                (!matches!(
+                    error,
+                    ModelError::Cancelled | ModelError::AlreadyDownloading
+                ))
+                .then(|| error.to_string())
+            });
             finished.update(move |main: &mut Main, _tx| {
                 main.models.set_progress(&finish_id, None);
                 if let Some(failure) = failure {
@@ -1320,6 +1515,9 @@ fn copy_saved_quick_history(
 
 /// Runs a confirmed action.
 fn confirm_action(main: &mut Main, action: ConfirmAction) {
+    let clip = matches!(action, ConfirmAction::EnrollHaasVoice)
+        .then(|| main.pending_haas_clip.take())
+        .flatten();
     main.dismiss();
     match action {
         ConfirmAction::DeleteHistory(id) => main.delete_history(id),
@@ -1342,6 +1540,12 @@ fn confirm_action(main: &mut Main, action: ConfirmAction) {
         }
         ConfirmAction::DeleteMeeting(id) => main.meetings_delete(id),
         ConfirmAction::DisableMeetings => main.save(|settings| settings.meetings_enabled = false),
+        ConfirmAction::EnrollHaasVoice => {
+            if let Some(clip) = clip {
+                main.enroll_haas_voice(clip);
+            }
+        }
+        ConfirmAction::ForgetHaasVoice => main.forget_haas_voice(),
     }
 }
 

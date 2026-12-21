@@ -118,6 +118,7 @@ fn reset_key(settings: &mut Settings, key: SettingKey) {
         SettingKey::UnloadModelAfterMin => {
             settings.unload_model_after_min = defaults.unload_model_after_min
         }
+        SettingKey::HaasV15 => settings.haas_v15 = defaults.haas_v15,
         SettingKey::Models => settings.models = defaults.models,
         SettingKey::MeetingsExportFolder => settings.meetings_export_folder = None,
         // Keep the good entries, drop only the broken ones.

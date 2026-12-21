@@ -9,6 +9,9 @@ use std::collections::HashMap;
 
 use murmur_core::Language;
 use murmur_core::catalog::{Role, Tier};
+use murmur_core::settings::{
+    HAAS_V15_COREML_ID, HaasCompute, HaasLatency, HaasLive, HaasOutput, HaasV15Settings,
+};
 use murmur_runtime::adapters::models::DownloadProgress;
 use rune::{El, col, el, row, text};
 
@@ -25,6 +28,7 @@ pub struct State {
     pub progress: HashMap<String, DownloadProgress>,
     /// Why a download failed, until the next one starts.
     pub errors: HashMap<String, String>,
+    haas_menu: Option<&'static str>,
 }
 
 impl State {
@@ -115,6 +119,199 @@ pub fn view(main: &Main, t: Tokens) -> El {
         s.models.for_japanese,
         recognition(Language::Ja),
     ));
+    let enabled = main.settings().haas_v15.dictation_enabled;
+    if snapshot.haas_ready || snapshot.haas_helper || enabled {
+        let ja = main.t().locale.tight();
+        let label = |en, jp| if ja { jp } else { en };
+        let helper = label(
+            "Japanese dictation only. Meetings and translation keep your other Japanese model.",
+            "日本語の音声入力のみ。会議と翻訳では今までの日本語モデルを使います。",
+        );
+        let action = if enabled {
+            label("Use other Japanese model", "従来の日本語モデルを使う")
+        } else {
+            label(
+                "Use Haas-ja v1.5 for dictation",
+                "音声入力に Haas-ja v1.5 を使う",
+            )
+        };
+        let mut rows = vec![ui::note_row(t, "haas-dictation-hint", helper.to_owned())];
+        if enabled && snapshot.haas_ready {
+            rows.insert(
+                0,
+                ui::note_row(
+                    t,
+                    "haas-dictation-active",
+                    label(
+                        "Selected for Japanese dictation",
+                        "日本語の音声入力で選択中",
+                    )
+                    .to_owned(),
+                ),
+            );
+        }
+        if enabled && !snapshot.haas_ready {
+            rows.push(ui::note_row(
+                t,
+                "haas-dictation-unavailable",
+                label(
+                    "The verified helper or model is unavailable.",
+                    "検証済みエンジンまたはモデルが見つかりません。",
+                )
+                .to_owned(),
+            ));
+        }
+        if let Some(progress) = main
+            .models
+            .progress
+            .get(HAAS_V15_COREML_ID)
+            .or(snapshot.haas_progress.as_ref())
+        {
+            let portion = progress.received as f64 / progress.total.max(1) as f64;
+            rows.push(ui::note_row(
+                t,
+                "haas-install-progress",
+                format_percent(portion, ja),
+            ));
+            rows.push(ui::button(
+                t,
+                "haas-install-cancel",
+                s.models.cancel,
+                false,
+                false,
+                |main: &mut Main| main.cancel_download(HAAS_V15_COREML_ID.to_owned()),
+            ));
+        } else if snapshot.haas_helper && !snapshot.haas_installed {
+            rows.push(ui::note_row(
+                t, "haas-install-hint",
+                label("Official Hugging Face weights (717 MB). At least 5 GiB free is required; audio stays on this Mac.",
+                      "公式モデルを Hugging Face から取得します（717 MB）。空き容量は5 GiB以上必要です。音声はMacの外に送りません。").to_owned(),
+            ));
+            rows.push(ui::button(
+                t,
+                "haas-install",
+                label("Download Haas-ja v1.5", "Haas-ja v1.5をダウンロード"),
+                false,
+                false,
+                |main: &mut Main| main.download_model(HAAS_V15_COREML_ID.to_owned()),
+            ));
+        } else if snapshot.haas_installed && !snapshot.haas_ready {
+            rows.push(ui::note_row(
+                t,
+                "haas-install-vad",
+                label(
+                    "Download the voice detection model below to use Haas for dictation.",
+                    "音声入力で使うには、下の音声検出モデルをダウンロードしてください。",
+                )
+                .to_owned(),
+            ));
+        }
+        if let Some(error) = main.models.errors.get(HAAS_V15_COREML_ID) {
+            rows.push(ui::note_row(t, "haas-install-error", error.clone()));
+        }
+        if enabled || snapshot.haas_ready {
+            rows.push(ui::button(
+                t,
+                "haas-dictation-select",
+                action,
+                false,
+                false,
+                move |main: &mut Main| {
+                    main.save(move |settings| settings.haas_v15.dictation_enabled = !enabled);
+                },
+            ));
+        }
+        sections = sections.child(ui::group(t, Some("Haas-ja v1.5 · Core ML"), rows));
+    }
+    let selected = if enabled {
+        HAAS_V15_COREML_ID
+    } else {
+        main.settings().models.ja.as_str()
+    };
+    if let Some(capabilities) = selected_haas(selected, snapshot.haas_v15) {
+        sections = sections.child(haas_settings(main, t, capabilities));
+    }
+    if (enabled && snapshot.haas_voice_ready) || snapshot.haas_profile_exists {
+        let ja = main.t().locale.tight();
+        let label = |en, jp| if ja { jp } else { en };
+        let focus = main.settings().haas_v15.focus_enabled;
+        let mut rows = vec![ui::note_row(
+            t, "haas-voice-scope",
+            label(
+                "Speaker focus uses offline processing after Stop, even if a live mode is selected. It applies only to Japanese dictation, not Meetings or speaker separation.",
+                "ライブモードを選んでいても、停止後にこのMacで処理します。日本語の音声入力専用で、会議や話者分離には使いません。",
+            ).to_owned(),
+        )];
+        if snapshot.haas_profile_exists {
+            if !snapshot.haas_profile_usable {
+                rows.push(ui::note_row(
+                    t,
+                    "haas-voice-invalid",
+                    label(
+                        "This profile cannot be read. Delete it before creating another.",
+                        "このプロファイルを読み込めません。削除してから作り直してください。",
+                    )
+                    .to_owned(),
+                ));
+            }
+            if enabled && (focus || snapshot.haas_profile_usable) {
+                rows.push(ui::button(
+                    t,
+                    "haas-voice-toggle",
+                    if focus {
+                        label("Turn off speaker focus", "話者フォーカスをオフ")
+                    } else {
+                        label("Use speaker focus", "話者フォーカスを使う")
+                    },
+                    false,
+                    false,
+                    move |main: &mut Main| {
+                        main.save(move |settings| settings.haas_v15.focus_enabled = !focus)
+                    },
+                ));
+            }
+            rows.push(ui::button(
+                t,
+                "haas-voice-forget",
+                label("Delete voice profile", "声のプロファイルを削除"),
+                false,
+                false,
+                Main::ask_forget_haas_voice,
+            ));
+        } else if main.haas_enrollment_busy {
+            rows.push(ui::note_row(
+                t,
+                "haas-voice-progress",
+                label(
+                    "Creating voice profile on this Mac…",
+                    "このMacで声のプロファイルを作成中…",
+                )
+                .to_owned(),
+            ));
+            rows.push(ui::button(
+                t,
+                "haas-voice-cancel",
+                s.common.cancel,
+                false,
+                false,
+                Main::cancel_haas_voice_enrollment,
+            ));
+        } else {
+            rows.push(ui::button(
+                t,
+                "haas-voice-choose",
+                label("Choose a WAV clip", "WAVファイルを選ぶ"),
+                false,
+                false,
+                Main::choose_haas_voice,
+            ));
+        }
+        sections = sections.child(ui::group(
+            t,
+            Some(label("Speaker focus", "話者フォーカス")),
+            rows,
+        ));
+    }
     sections = sections.child(group(
         t,
         main,
@@ -144,6 +341,215 @@ pub fn view(main: &Main, t: Tokens) -> El {
         sections = sections.child(ui::group(t, Some(s.models.helper), rows));
     }
     screen.child(sections)
+}
+
+/// Reported after the exact bundled Core ML backend successfully loads this model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HaasCapabilities {
+    pub intended: bool,
+    pub streaming: bool,
+    pub compute: bool,
+    pub vocabulary: bool,
+}
+
+fn selected_haas(model: &str, caps: Option<HaasCapabilities>) -> Option<HaasCapabilities> {
+    (model == HAAS_V15_COREML_ID).then_some(caps).flatten()
+}
+
+fn haas_settings(main: &Main, t: Tokens, caps: HaasCapabilities) -> El {
+    let settings = main.settings();
+    let cfg = settings.haas_v15;
+    let ja = main.t().locale.tight();
+    let label = |en, jp| if ja { jp } else { en };
+    let mut rows = vec![ui::note_row(
+        t,
+        "haas-v15-note",
+        label(
+            "These settings apply only to Haas-ja v1.5.",
+            "この設定は Haas-ja v1.5 にだけ適用されます。",
+        ),
+    )];
+    if caps.intended {
+        rows.push(haas_choice(
+            t,
+            main,
+            "haas-output",
+            label("Transcript style", "文字起こしのスタイル"),
+            vec![
+                label("Verbatim", "発話どおり").into(),
+                label("Intended", "言いよどみを除く").into(),
+            ],
+            (cfg.output == HaasOutput::Intended) as usize,
+            |cfg, index| cfg.output = [HaasOutput::Verbatim, HaasOutput::Intended][index],
+        ));
+    }
+    if caps.streaming {
+        rows.push(ui::note_row(
+            t, "haas-live-hint",
+            label(
+                "Native live modes process audio during recording. Text is delivered only after Stop; no preview is shown.",
+                "ライブモードは録音中に処理します。テキストの出力は停止後のみで、暫定字幕は表示しません。",
+            ).to_owned(),
+        ));
+        let methods = [HaasLive::Off, HaasLive::Stream, HaasLive::Draft];
+        rows.push(haas_choice(
+            t,
+            main,
+            "haas-live",
+            label("Live recognition", "リアルタイム認識"),
+            vec![
+                label("Off", "オフ").into(),
+                label("Stream", "ストリーミング").into(),
+                label("Draft", "速報（暫定）").into(),
+            ],
+            methods.iter().position(|v| *v == cfg.live).unwrap_or(0),
+            move |cfg, index| cfg.live = methods[index],
+        ));
+        if cfg.live == HaasLive::Stream {
+            let latencies = [
+                HaasLatency::Fast,
+                HaasLatency::Balanced,
+                HaasLatency::Stable,
+            ];
+            rows.push(haas_choice(
+                t,
+                main,
+                "haas-latency",
+                label("Stream context", "ストリームの先読み"),
+                vec![
+                    label("Fast · 560 ms", "高速 · 560 ms").into(),
+                    label("Balanced · 800 ms", "標準 · 800 ms").into(),
+                    label("Stable · 1120 ms", "安定 · 1120 ms").into(),
+                ],
+                latencies
+                    .iter()
+                    .position(|v| *v == cfg.latency)
+                    .unwrap_or(1),
+                move |cfg, index| cfg.latency = latencies[index],
+            ));
+        }
+    }
+    if caps.compute {
+        rows.push(ui::note_row(
+            t,
+            "haas-compute-hint",
+            label(
+                "Core ML chooses the actual units within this preference.",
+                "実際に使うデバイスは、この指定の範囲内でCore MLが決めます。",
+            )
+            .to_owned(),
+        ));
+        let devices = HaasCompute::VERIFIED;
+        let names = devices
+            .iter()
+            .map(|device| match device {
+                HaasCompute::CpuAndGpu => "CPU + GPU".into(),
+                HaasCompute::CpuAndNeuralEngine => "CPU + Neural Engine".into(),
+                HaasCompute::CpuOnly => label("CPU only", "CPUのみ").into(),
+                HaasCompute::All => label("Automatic", "自動").into(),
+            })
+            .collect();
+        rows.push(haas_choice(
+            t,
+            main,
+            "haas-compute",
+            label("Compute units", "処理デバイス"),
+            names,
+            devices.iter().position(|v| *v == cfg.compute).unwrap_or(0),
+            move |cfg, index| cfg.compute = devices[index],
+        ));
+    }
+    if caps.vocabulary
+        && settings
+            .dictionary
+            .iter()
+            .any(|entry| entry.scope.includes(Language::Ja))
+    {
+        let values = std::iter::once(label("Automatic", "自動").into())
+            .chain((1..=20).map(|q| format!("{:.2}", f32::from(q as u8) / 4.0)))
+            .collect();
+        rows.push(ui::note_row(
+            t,
+            "haas-boost-hint",
+            label(
+                "A higher value favors Japanese dictionary entries, but does not force a replacement.",
+                "値を上げると日本語辞書の語句が優先されますが、必ず置き換わるわけではありません。",
+            ).to_owned(),
+        ));
+        rows.push(haas_choice(
+            t,
+            main,
+            "haas-boost",
+            label("Dictionary boost", "辞書の優先度"),
+            values,
+            usize::from(cfg.vocabulary_boost_quarters.unwrap_or(0)),
+            |cfg, index| cfg.vocabulary_boost_quarters = (index != 0).then_some(index as u8),
+        ));
+    }
+    ui::group(
+        t,
+        Some(label("Haas-ja v1.5 settings", "Haas-ja v1.5 の設定")),
+        rows,
+    )
+}
+
+fn haas_choice(
+    t: Tokens,
+    main: &Main,
+    key: &'static str,
+    label: &str,
+    values: Vec<String>,
+    selected: usize,
+    update: impl Fn(&mut HaasV15Settings, usize) + Clone + Send + Sync + 'static,
+) -> El {
+    let options = values
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (i.to_string(), v))
+        .collect::<Vec<_>>();
+    let open = main.models.haas_menu == Some(key);
+    col()
+        .key(key)
+        .gap(space::S1)
+        .padding(space::S2)
+        .child(text(label.to_owned()).font(type_::SMALL).color(t.ink2))
+        .child(ui::select(
+            t,
+            format!("{key}-select"),
+            label,
+            &options,
+            selected,
+            open,
+            false,
+            move |main: &mut Main| main.models.haas_menu = if open { None } else { Some(key) },
+            move |main: &mut Main, index| {
+                main.models.haas_menu = None;
+                let update = update.clone();
+                main.save(move |settings| {
+                    if settings.haas_v15.dictation_enabled {
+                        update(&mut settings.haas_v15, index);
+                    }
+                });
+            },
+        ))
+}
+
+#[cfg(test)]
+mod haas_gate_tests {
+    use super::*;
+
+    #[test]
+    fn settings_require_the_exact_model_and_loaded_capabilities() {
+        let caps = Some(HaasCapabilities {
+            intended: true,
+            streaming: true,
+            compute: true,
+            vocabulary: true,
+        });
+        assert_eq!(selected_haas(HAAS_V15_COREML_ID, caps), caps);
+        assert_eq!(selected_haas(HAAS_V15_COREML_ID, None), None);
+        assert_eq!(selected_haas("haas-ja-v1.0", caps), None);
+    }
 }
 
 /// One language's section, or the helper ones.
@@ -212,7 +618,18 @@ fn model_row(
         let used = info
             .selected_for
             .iter()
-            .map(|language| s.used_for(s.language_name(*language)))
+            .map(|language| {
+                if *language == Language::Ja && main.settings().haas_v15.dictation_enabled {
+                    if ja {
+                        "会議・翻訳などで使用中"
+                    } else {
+                        "Other Japanese workflows"
+                    }
+                    .to_owned()
+                } else {
+                    s.used_for(s.language_name(*language))
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         badges = badges.child(ui::badge(
@@ -300,7 +717,16 @@ fn model_row(
             actions = actions.child(ui::button(
                 t,
                 format!("model-use-{index}"),
-                s.choose_for(s.language_name(language)),
+                if language == Language::Ja && main.settings().haas_v15.dictation_enabled {
+                    if ja {
+                        "会議・翻訳などで使う"
+                    } else {
+                        "Use for other Japanese workflows"
+                    }
+                    .to_owned()
+                } else {
+                    s.choose_for(s.language_name(language))
+                },
                 false,
                 false,
                 move |main: &mut Main| {

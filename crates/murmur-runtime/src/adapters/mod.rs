@@ -6,6 +6,13 @@ pub mod audio;
 pub mod draw;
 pub mod engine;
 pub mod frontmost;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod haas_engine;
+#[cfg(target_os = "macos")]
+pub mod haas_model;
+#[cfg(target_os = "macos")]
+pub mod haas_profile;
 pub mod hotkeys;
 pub mod image;
 pub mod models;

@@ -86,6 +86,11 @@ fn support_dir(folder: &str) -> Result<PathBuf, String> {
 }
 
 pub struct App {
+    #[cfg(target_os = "macos")]
+    haas_focus: crate::haas_focus::FocusManager,
+    haas_dictation: OnceLock<Option<PathBuf>>,
+    haas_helper: OnceLock<bool>,
+    haas_just_installed: OnceLock<PathBuf>,
     paths: Paths,
     settings: RwLock<Arc<Settings>>,
     pub(crate) settings_update: Mutex<()>,
@@ -127,6 +132,11 @@ impl App {
             annotation: None,
         };
         App {
+            #[cfg(target_os = "macos")]
+            haas_focus: crate::haas_focus::FocusManager::new(&paths.data),
+            haas_dictation: OnceLock::new(),
+            haas_helper: OnceLock::new(),
+            haas_just_installed: OnceLock::new(),
             paths,
             settings: RwLock::new(Arc::new(settings)),
             settings_update: Mutex::new(()),
@@ -203,6 +213,173 @@ impl App {
         let model = self.models.spec(settings.models.for_language(language))?;
         let vad = self.models.spec(catalog::VAD_MODEL)?;
         Some((model, vad))
+    }
+
+    /// Check the opt-in helper once from a blocking settings/view task.
+    pub fn haas_helper_available(&self) -> bool {
+        *self.haas_helper.get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                crate::platform::macos::meetings_supported()
+                    && crate::adapters::haas_model::bundled_helper().is_some()
+            }
+            #[cfg(not(target_os = "macos"))]
+            false
+        })
+    }
+
+    fn haas_model_path(&self) -> Option<&PathBuf> {
+        self.haas_just_installed
+            .get()
+            .or_else(|| self.haas_dictation.get()?.as_ref())
+    }
+
+    /// Verify an existing local bundle on a blocking settings or view task.
+    pub fn check_haas_bundle(&self) -> bool {
+        self.haas_dictation.get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            if self.haas_helper_available() {
+                return crate::adapters::haas_model::verified_installed_model(
+                    &self.paths.models.join("haas-coreml"),
+                )
+                .ok();
+            }
+            None
+        });
+        self.haas_model_path().is_some()
+    }
+
+    pub fn check_haas_dictation(&self) -> bool {
+        self.check_haas_bundle() && self.models.spec(catalog::VAD_MODEL).is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn download_haas(
+        &self,
+        progress: impl Fn(crate::adapters::models::DownloadProgress) + Send + Sync,
+    ) -> Result<PathBuf, crate::adapters::models::ModelError> {
+        let path = self.models.download_haas(progress).await?;
+        let _ = self.haas_just_installed.set(path.clone());
+        Ok(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn has_haas_focus_profile(&self) -> bool {
+        self.haas_focus.has_entry()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn has_usable_haas_focus_profile(&self) -> bool {
+        self.haas_focus.has_profile()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn interrupt_haas_enrollment(&self) {
+        self.haas_focus.interrupt_enrollment();
+    }
+
+    /// Call only after the user explicitly confirms importing the selected clip.
+    #[cfg(target_os = "macos")]
+    pub async fn enroll_haas_clip(
+        &self,
+        clip: PathBuf,
+        cancel: murmur_core::ports::CancelToken,
+    ) -> Result<(), String> {
+        if !self.settings().haas_v15.dictation_enabled {
+            return Err("Haas v1.5 is not selected for dictation".into());
+        }
+        let (model, _) = self
+            .dictation_model_specs(Language::Ja, true)
+            .ok_or_else(|| "Verified Haas model unavailable".to_owned())?;
+        // Reserve against dictation and Meetings, but never start a microphone.
+        let _lease = self
+            .mic_lease
+            .try_acquire(crate::mic_lease::Holder::HaasEnrollment)
+            .ok_or_else(|| {
+                "Stop the active recording before creating a voice profile".to_owned()
+            })?;
+        let ticket = self
+            .haas_focus
+            .begin_enrollment(cancel)
+            .map_err(|error| error.to_string())?;
+        let cancel = ticket.cancel.clone();
+        let audio = tokio::task::spawn_blocking(move || {
+            crate::adapters::haas_profile::read_enrollment_clip(&clip)
+        })
+        .await;
+        let result = match audio {
+            Ok(Ok(pcm)) => self
+                .inference
+                .enroll_haas(model, pcm, cancel)
+                .await
+                .map_err(|error| error.to_string()),
+            _ => Err(
+                "Choose a 2–20 second, 16 kHz mono PCM16 WAV with one consenting speaker".into(),
+            ),
+        };
+        self.haas_focus
+            .complete_enrollment(ticket, result.as_ref().ok())
+            .map_err(|error| error.to_string())?;
+        result.map(|_| ())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn forget_haas_focus(&self) -> Result<(), String> {
+        self.haas_focus.forget().map_err(|error| error.to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn begin_haas_focus_use(&self) -> Option<crate::haas_focus::FocusUse> {
+        // Serialize against settings revocation. A capture that started just
+        // before disable cannot register a fresh use after the revocation.
+        let _settings = self.settings_update.lock().ok()?;
+        let options = self.settings().haas_v15;
+        if !options.dictation_enabled || !options.focus_enabled {
+            return None;
+        }
+        self.haas_focus.begin_use().ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn revoke_haas_focus_use(&self) {
+        self.haas_focus.revoke_use();
+    }
+
+    /// Dictation does not change the saved legacy model used by other workflows.
+    /// Once v1.5 is selected, a missing artifact does not fall back silently.
+    pub fn dictation_model_specs(
+        &self,
+        language: Language,
+        use_haas: bool,
+    ) -> Option<(ModelSpec, ModelSpec)> {
+        if !use_haas || language != Language::Ja {
+            return self.model_specs(language);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let path = self.haas_model_path()?.clone();
+            let vad = self.models.spec(catalog::VAD_MODEL)?;
+            Some((
+                ModelSpec {
+                    entry: &crate::adapters::haas_engine::EXPERIMENTAL_MODEL,
+                    path,
+                },
+                vad,
+            ))
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    /// Performs startup readiness off the UI thread when this route was selected.
+    pub fn prepare_haas_dictation(&self) {
+        if self.settings().haas_v15.dictation_enabled
+            && self.check_haas_dictation()
+            && let Some((model, vad)) = self.dictation_model_specs(Language::Ja, true)
+            && self.inference.loaded_model() != Some(model.entry.id)
+        {
+            self.inference.preload(model, vad);
+        }
     }
 
     /// Loads the model for `language` in the background if it is installed.
