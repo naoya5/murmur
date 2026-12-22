@@ -1,9 +1,10 @@
 # Meeting pause / microphone mute: prerequisites and acceptance
 
 The preceding ownership fix (#41) repairs meeting microphone lease lifetime, reports hardware
-close acknowledgment and fences pending microphone opens. This next slice adds a durable
-scratch manifest and segment-aware **final** processing; it does **not** reopen devices,
-implement or expose pause/mute controls, or support concurrent dictation.
+close acknowledgment and fences pending microphone opens. The segment reader (#42) added
+durable metadata and final processing. This draft adds explicit local microphone mute/resume
+to the active meeting toolbar. It does not pause the Mac/system recording, mute a call app,
+or grant the microphone lease to dictation. Physical audio hardware still requires review.
 
 ## Current capture audit (v0.3.0)
 
@@ -47,16 +48,25 @@ preserves unknown newer schemas and over-cap manifests during scratch cleanup in
 interpreting them as debris; explicit deletion or known database retention remains available.
 A compatible version is needed to inspect or recover those private files.
 
-## Remaining bounded writer and device transitions
+## Local microphone writer and device transitions in this draft
 
-Build the additional segment writer before any UI, with 0700/0600 and create-new/no symlinks.
-Persist opening intent before arming; durably checkpoint first host clock and admitted prefix
-before an additional segment becomes eligible for reading. An uncheckpointed or unlisted
-segment's bytes must remain excluded. Finalize the previous source count before admitting
-another file for that source; never modify the original clock. Explicitly close/checkpoint
-segments on pause/mute. The one-hour cap includes paused time.
+A microphone-only mute synchronously fences the input callback and asynchronously closes
+the actual CPAL owner, seals its current segment and writes a durable manifest. Muted status
+is acknowledged only after both close and checkpoint. Reopening requires an explicit request,
+durably reserves the next v2 index, checks current permission and opens CPAL disarmed.
+Only the current recording accepts and arms it; the badge remains Resuming until a flushed
+and synced count and accepted first host clock are persisted. The converter publishes
+resumed counts atomically after periodic sync, without disk reads under the session mutex.
+Uncheckpointed reserved files are excluded from recovery. The Mac track keeps running and
+the microphone lease remains held by this meeting. Stop/disable fences in-flight opens;
+a missing acknowledgement or failed checkpoint interrupts rather than claims successful control.
+Preview explicitly stays disabled after the first microphone operation; final transcription
+reads admitted segments. The one-hour cap includes the muted interval.
 
-Then introduce generation-fenced state transitions bound to meeting UUID, capture
+Still not implemented: all-source pause/resume (needs a symmetric physical close/ack and
+reopen for the system tap), and dictation coexistence (would require safe lease transfer).
+
+Target generation-fenced state transitions for future all-source pause are: bound to meeting UUID, capture
 generation and transition sequence. Mute fences and closes **Murmur's own** local mic
 before acknowledging, while the Mac track continues. Pause fences and closes both.
 Explicit unmute/resume recheck permission/lease/route and open new segments, preserving
@@ -95,5 +105,10 @@ ASR. Intentional inactivity is neither transport loss nor a valid level reading.
   of admitted samples; quick toggles, Bluetooth reconnect, sleep/wake, error paths and
   stop while paused. Do not use personal meetings or publish raw audio/transcripts.
 
-Only after these gates can the capture controls be exposed. No physical recording tests
-are implied by the channel-controlled owner regressions in this branch.
+The mic-only toolbar is present in this draft for review, not released. Before adoption,
+run the physical mic-only rows: use an isolated synthetic call, speak on mic, click Mute
+and wait for the acknowledged status; verify local mic stream is closed and Mac playback
+continues, click Resume and wait for Recording, speak again and Stop. Compare source
+labels/absolute timestamps; also Stop while Resuming and while muted, and test permission
+denial/route change. Verify preview remains explicitly disabled and no personal audio
+is touched. No physical recording tests are implied by synthetic owner/PCM regressions.

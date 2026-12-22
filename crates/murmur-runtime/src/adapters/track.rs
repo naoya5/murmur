@@ -156,6 +156,9 @@ struct Shared {
     dropped: AtomicU64,
     /// Host time of the first block that carried audio.
     first_host_ns: AtomicU64,
+    checkpoint_enabled: AtomicBool,
+    /// Complete frames explicitly flushed and synced by the converter.
+    durable_frames: AtomicU64,
     /// Host time of the last block that carried audio.
     last_host_ns: AtomicU64,
     wake: Mutex<()>,
@@ -172,6 +175,8 @@ impl Shared {
             fenced: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
             first_host_ns: AtomicU64::new(0),
+            checkpoint_enabled: AtomicBool::new(false),
+            durable_frames: AtomicU64::new(0),
             last_host_ns: AtomicU64::new(0),
             wake: Mutex::new(()),
             wake_cv: Condvar::new(),
@@ -330,6 +335,30 @@ impl Track {
 
     pub(crate) fn first_host_ns(&self) -> u64 {
         self.shared.first_host_ns.load(Ordering::Relaxed)
+    }
+
+    /// Only resumed segments need periodic crash-safe counts. Initial capture
+    /// retains its existing flush cadence and final sync.
+    pub(crate) fn enable_checkpoint(&self) {
+        self.shared
+            .checkpoint_enabled
+            .store(true, Ordering::Release);
+    }
+
+    /// Atomic read of the converter's flushed-and-synced prefix, no disk I/O
+    /// under the session mutex. Final sealing supplies complete gap metadata.
+    pub(crate) fn checkpoint(&self) -> Option<TrackStats> {
+        let frames = self.shared.durable_frames.load(Ordering::Acquire);
+        let first_host_ns = self.first_host_ns();
+        if first_host_ns == 0 || frames == 0 {
+            return None;
+        }
+        Some(TrackStats {
+            frames,
+            first_host_ns,
+            last_host_ns: self.shared.last_host_ns.load(Ordering::Acquire),
+            ..TrackStats::empty()
+        })
     }
 
     pub fn rate(&self) -> u32 {
@@ -517,6 +546,13 @@ fn convert(
         if last_flush.elapsed() >= FLUSH_AFTER {
             if let Err(e) = writer.flush() {
                 error.get_or_insert_with(|| format!("flush failed: {e}"));
+            }
+            if error.is_none() && shared.checkpoint_enabled.load(Ordering::Acquire) {
+                if let Err(e) = writer.get_ref().sync_data() {
+                    error.get_or_insert_with(|| format!("checkpoint sync failed: {e}"));
+                } else {
+                    shared.durable_frames.store(frames, Ordering::Release);
+                }
             }
             last_flush = std::time::Instant::now();
         }

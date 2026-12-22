@@ -1073,6 +1073,8 @@ pub(crate) struct MeetingMicStop {
 /// track and reports whether the hardware owner acknowledged closure.
 pub struct MeetingMic {
     stop_owner: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
+    configured_device: Option<String>,
     lost: Arc<AtomicBool>,
     owner: Option<JoinHandle<()>>,
     owner_done: mpsc::Receiver<()>,
@@ -1088,6 +1090,25 @@ impl MeetingMic {
 
     pub(crate) fn level(&self) -> f32 {
         self.track.as_ref().map_or(0.0, |track| track.level())
+    }
+
+    /// Reopened input is disarmed until the coordinator accepts this exact
+    /// operation and has durably reserved its file.
+    pub(crate) fn arm(&self) {
+        if !self.stop_owner.load(Ordering::Acquire) {
+            if let Some(track) = &self.track {
+                track.enable_checkpoint();
+            }
+            self.armed.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn configured_device(&self) -> Option<String> {
+        self.configured_device.clone()
+    }
+
+    pub(crate) fn checkpoint(&self) -> Option<crate::adapters::track::TrackStats> {
+        self.track.as_ref()?.checkpoint()
     }
 
     pub(crate) fn stop_input(&self) {
@@ -1157,23 +1178,44 @@ pub(crate) fn open_meeting_microphone(
     stop_owner: Arc<AtomicBool>,
     on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
 ) -> Result<MeetingMic, AudioError> {
+    open_meeting_microphone_impl(cfg, lease, stop_owner, on_event, true)
+}
+
+pub(crate) fn open_meeting_microphone_disarmed(
+    cfg: MeetingMicConfig,
+    lease: Arc<crate::mic_lease::MicLease>,
+    stop_owner: Arc<AtomicBool>,
+    on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
+) -> Result<MeetingMic, AudioError> {
+    open_meeting_microphone_impl(cfg, lease, stop_owner, on_event, false)
+}
+
+fn open_meeting_microphone_impl(
+    cfg: MeetingMicConfig,
+    lease: Arc<crate::mic_lease::MicLease>,
+    stop_owner: Arc<AtomicBool>,
+    on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
+    initially_armed: bool,
+) -> Result<MeetingMic, AudioError> {
     use crate::adapters::track::Track;
     if stop_owner.load(Ordering::Acquire) {
         return Err(AudioError::OpenTimeout);
     }
     let lost = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(initially_armed));
     let (open_tx, open_rx) = mpsc::channel::<Result<(Track, u32, usize), AudioError>>();
     let (done_tx, done) = mpsc::channel::<()>();
     let owner = {
         let stop_owner = Arc::clone(&stop_owner);
         let lost = Arc::clone(&lost);
+        let armed = Arc::clone(&armed);
         let device = cfg.device.clone();
         let path = cfg.path.clone();
         thread::Builder::new()
             .name("murmur-meeting-mic".into())
             .spawn(move || {
                 meeting_owner_with_lease(lease, done_tx, || {
-                    meeting_mic_owner(device, path, &stop_owner, &lost, &open_tx, on_event);
+                    meeting_mic_owner(device, path, &stop_owner, &armed, &lost, &open_tx, on_event);
                 });
             })
             .map_err(|e| AudioError::Device(e.to_string()))?
@@ -1181,6 +1223,8 @@ pub(crate) fn open_meeting_microphone(
     match open_rx.recv_timeout(MEETING_OPEN_TIMEOUT) {
         Ok(Ok((track, rate, channels))) => Ok(MeetingMic {
             stop_owner,
+            armed,
+            configured_device: cfg.device,
             lost,
             owner: Some(owner),
             owner_done: done,
@@ -1234,6 +1278,7 @@ fn meeting_mic_owner(
     device: Option<String>,
     path: PathBuf,
     stop_owner: &Arc<AtomicBool>,
+    armed: &Arc<AtomicBool>,
     lost: &Arc<AtomicBool>,
     open_tx: &mpsc::Sender<Result<(crate::adapters::track::Track, u32, usize), AudioError>>,
     on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
@@ -1291,7 +1336,7 @@ fn meeting_mic_owner(
         channels,
         producer,
         lost_flag,
-        Arc::clone(stop_owner),
+        (Arc::clone(stop_owner), Arc::clone(armed)),
     ) {
         Ok(stream) => stream,
         Err(error) => {
@@ -1328,9 +1373,10 @@ fn push_meeting_samples(
     samples: &[f32],
     channels: usize,
     stop_owner: &AtomicBool,
+    armed: &AtomicBool,
     host_ns: u64,
 ) {
-    if stop_owner.load(Ordering::Acquire) {
+    if stop_owner.load(Ordering::Acquire) || !armed.load(Ordering::Acquire) {
         return;
     }
     let frames = samples.len() / channels.max(1);
@@ -1347,16 +1393,25 @@ fn build_meeting_stream(
     channels: usize,
     mut producer: crate::adapters::track::Producer,
     lost: Arc<AtomicBool>,
-    stop_owner: Arc<AtomicBool>,
+    gates: (Arc<AtomicBool>, Arc<AtomicBool>),
 ) -> Result<Stream, cpal::Error> {
+    let (stop_owner, armed) = gates;
     use crate::adapters::track::host_now_ns;
     let error_callback = move |_e: cpal::Error| {
         lost.store(true, Ordering::Release);
     };
     // Real-time callback: one host clock read, one lock-free push.
     let cancelled = Arc::clone(&stop_owner);
+    let admission = Arc::clone(&armed);
     let push = move |producer: &mut crate::adapters::track::Producer, samples: &[f32]| {
-        push_meeting_samples(producer, samples, channels, &cancelled, host_now_ns());
+        push_meeting_samples(
+            producer,
+            samples,
+            channels,
+            &cancelled,
+            &admission,
+            host_now_ns(),
+        );
     };
     match format {
         SampleFormat::F32 => device.build_input_stream(
@@ -1372,7 +1427,7 @@ fn build_meeting_stream(
                     // A stack buffer, as the dictation recorder does: no allocation here.
                     let mut buffer = [0.0_f32; 1024];
                     for chunk in data.chunks(buffer.len()) {
-                        if stop_owner.load(Ordering::Acquire) {
+                        if stop_owner.load(Ordering::Acquire) || !armed.load(Ordering::Acquire) {
                             return;
                         }
                         for (dst, src) in buffer.iter_mut().zip(chunk) {
@@ -1390,6 +1445,69 @@ fn build_meeting_stream(
             format!("unsupported sample format {other:?}"),
         )),
     }
+}
+
+/// Synthetic device owner using the same gated producer, track writer and close
+/// acknowledgment as a live capture, without opening any OS audio device.
+#[cfg(test)]
+pub(crate) struct SyntheticMeetingInput {
+    producer: crate::adapters::track::Producer,
+    stop_owner: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
+}
+
+#[cfg(test)]
+impl SyntheticMeetingInput {
+    pub(crate) fn push(&mut self, pcm: &[f32], host_ns: u64) {
+        push_meeting_samples(
+            &mut self.producer,
+            pcm,
+            1,
+            &self.stop_owner,
+            &self.armed,
+            host_ns,
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_meeting_mic(
+    path: PathBuf,
+    lease: Arc<crate::mic_lease::MicLease>,
+    stop_owner: Arc<AtomicBool>,
+    initially_armed: bool,
+) -> (MeetingMic, SyntheticMeetingInput) {
+    let (producer, track) =
+        crate::adapters::track::Track::open(path, 16_000, 1, Box::new(|_| {})).unwrap();
+    let armed = Arc::new(AtomicBool::new(initially_armed));
+    let owner_fence = Arc::clone(&stop_owner);
+    let (done_tx, owner_done) = mpsc::channel();
+    let owner = thread::spawn(move || {
+        meeting_owner_with_lease(lease, done_tx, || {
+            while !owner_fence.load(Ordering::Acquire) {
+                thread::park_timeout(Duration::from_millis(5));
+            }
+        })
+    });
+    let mic = MeetingMic {
+        stop_owner: Arc::clone(&stop_owner),
+        armed: Arc::clone(&armed),
+        configured_device: None,
+        lost: Arc::default(),
+        owner: Some(owner),
+        owner_done,
+        track: Some(track),
+        rate: 16_000,
+        channels: 1,
+    };
+    (
+        mic,
+        SyntheticMeetingInput {
+            producer,
+            stop_owner,
+            armed,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1862,9 +1980,24 @@ mod tests {
         let path = dir.join("mic.pcm");
         let (mut producer, track) = Track::open(path.clone(), 16_000, 1, Box::new(|_| {})).unwrap();
         let fence = AtomicBool::new(false);
-        push_meeting_samples(&mut producer, &[0.25; 160], 1, &fence, 1_000_000_000);
+        let armed = AtomicBool::new(true);
+        push_meeting_samples(
+            &mut producer,
+            &[0.25; 160],
+            1,
+            &fence,
+            &armed,
+            1_000_000_000,
+        );
         fence.store(true, Ordering::Release);
-        push_meeting_samples(&mut producer, &[-0.75; 160], 1, &fence, 1_010_000_000);
+        push_meeting_samples(
+            &mut producer,
+            &[-0.75; 160],
+            1,
+            &fence,
+            &armed,
+            1_010_000_000,
+        );
         let stats = track.stop(Duration::from_secs(5));
         assert_eq!(stats.frames, 160);
         let bytes = std::fs::read(path).unwrap();
@@ -1950,6 +2083,8 @@ mod tests {
         let owner = thread::spawn(move || drop(done_tx));
         let mic = MeetingMic {
             stop_owner: Arc::default(),
+            armed: Arc::new(AtomicBool::new(true)),
+            configured_device: None,
             lost: Arc::default(),
             owner: Some(owner),
             owner_done,

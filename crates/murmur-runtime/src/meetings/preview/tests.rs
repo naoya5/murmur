@@ -158,6 +158,7 @@ fn preview_toggle_is_recording_only_and_failure_leaves_the_capture_alone() {
         inner.session = Some(Session {
             id: id.clone(),
             mic: None,
+            mic_control: crate::meetings::MicControl::default(),
             mac: None,
             manifest,
             lease: None,

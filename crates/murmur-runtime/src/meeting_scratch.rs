@@ -165,6 +165,10 @@ pub struct Manifest {
     /// Optional additional files: the existing per-source tracks remain segment zero.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) later_segments: Vec<SegmentInfo>,
+    /// Durable intent for a replacement microphone file. It is not admitted audio
+    /// until its first callback clock and a complete frame count are checkpointed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reserved_mic_index: Option<u16>,
     /// User-placed bookmarks on the same host clock as the two tracks. No text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     marker_host_ns: Vec<u64>,
@@ -186,6 +190,7 @@ impl Manifest {
             audio_origin_ns: 0,
             initial_counts_final: [false; 2],
             later_segments: Vec::new(),
+            reserved_mic_index: None,
             marker_host_ns: Vec::new(),
         }
     }
@@ -310,6 +315,107 @@ impl Manifest {
         )
     }
 
+    pub(crate) fn origin_ns(&self) -> u64 {
+        self.audio_origin_ns
+    }
+
+    pub(crate) fn initial_count_final(&self, source: Source) -> bool {
+        self.initial_counts_final[usize::from(source.order())]
+    }
+
+    pub(crate) fn can_reserve_mic(&self) -> bool {
+        self.audio_origin_ns != 0
+            && self.initial_count_final(Source::Microphone)
+            && self.reserved_mic_index.is_none()
+            && self
+                .later_segments
+                .iter()
+                .filter(|segment| segment.track.source == Source::Microphone)
+                .count()
+                < usize::from(MAX_LATER_SEGMENTS_PER_SOURCE)
+    }
+
+    pub(crate) fn reserve_mic_segment(&mut self) -> Option<u16> {
+        if !self.can_reserve_mic() {
+            return None;
+        }
+        let index = self
+            .later_segments
+            .iter()
+            .filter(|segment| segment.track.source == Source::Microphone)
+            .map(|segment| segment.index)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.schema_version = SCRATCH_SEGMENT_SCHEMA_VERSION;
+        self.reserved_mic_index = Some(index);
+        Some(index)
+    }
+
+    pub(crate) fn clear_mic_reservation(&mut self) {
+        self.reserved_mic_index = None;
+        if self.later_segments.is_empty() {
+            self.schema_version = SCRATCH_SINGLE_SCHEMA_VERSION;
+        }
+    }
+
+    /// Add/update only the reserved/current last microphone segment. The offset
+    /// remains tied to its first accepted callback, never to appended file bytes.
+    /// Validate transactionally before replacing admitted metadata.
+    pub(crate) fn checkpoint_mic_segment(&mut self, index: u16, mut track: TrackInfo) -> bool {
+        if track.source != Source::Microphone
+            || track.first_host_ns < self.audio_origin_ns
+            || self.audio_origin_ns == 0
+            || track.frames == 0
+            || index == 0
+        {
+            return false;
+        }
+        let offset_frames =
+            meetings::frame_at((track.first_host_ns - self.audio_origin_ns) / 1_000_000);
+        let limit = MAX_READ_FRAMES.saturating_sub(offset_frames);
+        track.frames = track.frames.min(limit);
+        if track.frames == 0 {
+            return false;
+        }
+        track.trim_frames = 0;
+        track.last_host_ns = track.last_host_ns.min(
+            self.audio_origin_ns
+                .saturating_add(meetings::MAX_CAPTURE_MS.saturating_mul(1_000_000)),
+        );
+        track.gaps.retain_mut(|(from, to)| {
+            *to = (*to).min(track.frames);
+            *from < *to
+        });
+        let mut candidate = self.clone();
+        let entry = SegmentInfo {
+            index,
+            offset_frames,
+            track,
+        };
+        if candidate.reserved_mic_index == Some(index) {
+            candidate.later_segments.push(entry);
+            candidate.reserved_mic_index = None;
+        } else if let Some(last) = candidate
+            .later_segments
+            .iter_mut()
+            .rev()
+            .find(|segment| segment.track.source == Source::Microphone)
+        {
+            if last.index != index || last.track.first_host_ns != entry.track.first_host_ns {
+                return false;
+            }
+            *last = entry;
+        } else {
+            return false;
+        }
+        if !candidate.valid_metadata() {
+            return false;
+        }
+        *self = candidate;
+        true
+    }
+
     fn valid_metadata(&self) -> bool {
         self.schema_version <= SCRATCH_SEGMENT_SCHEMA_VERSION
             && self.tracks.len() == Source::ALL.len()
@@ -352,6 +458,24 @@ impl Manifest {
                         .min(track.frames)
             })
         {
+            return false;
+        }
+        if self.reserved_mic_index.is_some_and(|index| {
+            self.schema_version != SCRATCH_SEGMENT_SCHEMA_VERSION
+                || self.audio_origin_ns == 0
+                || !self.initial_count_final(Source::Microphone)
+                || index
+                    != self
+                        .later_segments
+                        .iter()
+                        .filter(|s| s.track.source == Source::Microphone)
+                        .map(|s| s.index)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                || index == 0
+                || index > MAX_LATER_SEGMENTS_PER_SOURCE
+        }) {
             return false;
         }
         if self.later_segments.is_empty() {
@@ -617,6 +741,7 @@ impl Scratch {
                 *from < *to
             });
         }
+        manifest.clear_mic_reservation();
         manifest.state = DraftState::Interrupted;
         manifest.stop_reason = Some(meetings::ErrorCode::Shutdown.code().into());
         manifest.ended_at_ms = manifest.started_at_ms.saturating_add(
@@ -1143,6 +1268,46 @@ mod tests {
         });
         scratch.write_manifest(&manifest).unwrap();
         manifest
+    }
+
+    #[test]
+    fn a_reserved_but_unadmitted_mic_file_is_not_recovered_as_speech() {
+        let root = temp_root("reservation-crash");
+        let scratch = Scratch::new(root.join("meetings"));
+        let mut manifest = draft(&scratch);
+        for source in Source::ALL {
+            let mut track = TrackInfo::empty(source);
+            track.first_host_ns = 1_000_000_000;
+            manifest.set_track(track);
+        }
+        assert!(manifest.checkpoint_origin());
+        let mut mic = manifest.track(Source::Microphone);
+        mic.frames = 160;
+        mic.last_host_ns = 1_010_000_000;
+        manifest.set_track(mic);
+        manifest.finalize_initial_count(Source::Microphone);
+        let index = manifest.reserve_mic_segment().unwrap();
+        assert_eq!(index, 1);
+        scratch.write_manifest(&manifest).unwrap();
+        fs::write(
+            scratch.track_path(&manifest.id, Source::Microphone),
+            vec![0_u8; 320],
+        )
+        .unwrap();
+        fs::write(
+            scratch
+                .segment_path(&manifest.id, Source::Microphone, index)
+                .unwrap(),
+            vec![0xff_u8; 32_000],
+        )
+        .unwrap();
+        let mut recovered = scratch.read(&manifest.id).unwrap();
+        scratch.recover(&mut recovered).unwrap();
+        assert_eq!(recovered.state, DraftState::Interrupted);
+        assert!(recovered.later_segments.is_empty());
+        assert_eq!(recovered.duration_frames(), 160);
+        assert_eq!(recovered.segments(Source::Microphone).count(), 1);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

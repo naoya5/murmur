@@ -2,7 +2,7 @@
 //! Only the window owns the mutable draft; it never enters a transcript, model or export.
 
 use murmur_core::meetings::clock;
-use murmur_runtime::meetings::{Notice, PreviewSnapshot, Snapshot};
+use murmur_runtime::meetings::{MicMode, Notice, PreviewSnapshot, Snapshot};
 use rune::{El, TextEdit, col, el, row, text};
 use rune_kit::TextArea;
 
@@ -56,6 +56,13 @@ pub(super) fn canvas(
         .as_deref()
         .filter(|id| active.belongs_to(id));
     let stop_id = snapshot.capture_id.clone();
+    let mic_id = snapshot.capture_id.clone();
+    let (mic_action, mic_status, mute) = match snapshot.mic_mode {
+        Some(MicMode::Muted) => (labels.resume_mic, labels.mic_muted, false),
+        Some(MicMode::Muting) => (labels.mic_muting, labels.mic_muting, true),
+        Some(MicMode::Resuming) => (labels.mic_resuming, labels.mic_resuming, false),
+        _ => (labels.mute_mic, labels.state_recording, true),
+    };
     let header = row()
         .key("meetings-recording-toolbar")
         .w_full()
@@ -77,7 +84,7 @@ pub(super) fn canvas(
                 .a11y_hidden(),
         )
         .child(
-            text(labels.state_recording)
+            text(mic_status)
                 .key("meetings-state")
                 .role("status")
                 .font(type_::SMALL)
@@ -91,6 +98,18 @@ pub(super) fn canvas(
                 .color(t.ink),
         )
         .child(super::markers::live(main, t, snapshot))
+        .child(ui::button(
+            t,
+            "meetings-mic-toggle",
+            mic_action,
+            false,
+            mic_id.is_none() || !snapshot.mic_control_ready,
+            move |main: &mut Main| {
+                if let Some((meetings, id)) = main.meetings().zip(mic_id.as_deref()) {
+                    meetings.set_mic_muted(id, mute);
+                }
+            },
+        ))
         .child(ui::button(
             t,
             "meetings-stop",
@@ -156,7 +175,15 @@ pub(super) fn canvas(
         Some(id) => memo_panel(main, t, id, false),
         None => pane(t, "meetings-memo-panel"),
     };
-    let transcript = || transcript_panel(main, t, preview, snapshot.capture_id.clone());
+    let transcript = || {
+        transcript_panel(
+            main,
+            t,
+            preview,
+            snapshot.capture_id.clone(),
+            snapshot.preview_blocked,
+        )
+    };
     let panels = if active.expanded && active.pane != Pane::Summary {
         row()
             .key("meetings-live-split")
@@ -256,6 +283,13 @@ pub(super) fn canvas(
                         )),
                 )
                 .child(
+                    text(labels.mic_scope)
+                        .key("meetings-mic-scope")
+                        .font(type_::CAPTION)
+                        .color(t.ink3)
+                        .wrap(),
+                )
+                .child(
                     text(labels.active_local)
                         .key("meetings-recording-privacy")
                         .font(type_::CAPTION)
@@ -284,6 +318,7 @@ fn transcript_panel(
     t: Tokens,
     preview: Option<&PreviewSnapshot>,
     id: Option<String>,
+    preview_blocked: bool,
 ) -> El {
     let labels = &main.t().meetings;
     let showing = preview.is_some();
@@ -309,7 +344,7 @@ fn transcript_panel(
                         labels.preview_on
                     },
                     false,
-                    id.is_none(),
+                    id.is_none() || preview_blocked,
                     move |main: &mut Main| {
                         if let Some((meetings, id)) = main.meetings().zip(id.as_deref()) {
                             meetings.set_preview(id, !showing);
@@ -333,10 +368,14 @@ fn transcript_panel(
                         .wrap(),
                 )
                 .child(
-                    text(labels.active_preview_help)
-                        .font(type_::SMALL)
-                        .color(t.ink3)
-                        .wrap(),
+                    text(if preview_blocked {
+                        labels.mic_preview_blocked
+                    } else {
+                        labels.active_preview_help
+                    })
+                    .font(type_::SMALL)
+                    .color(t.ink3)
+                    .wrap(),
                 ),
         })
 }

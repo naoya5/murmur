@@ -64,7 +64,7 @@ impl Meetings {
             return None;
         }
         let session = inner.session.as_ref().filter(|session| session.id == id)?;
-        if !session.manifest.later_segments.is_empty() {
+        if session.mic_control.preview_blocked || !session.manifest.later_segments.is_empty() {
             return None;
         }
         let preview = session.preview.as_ref()?;
@@ -95,7 +95,9 @@ impl Meetings {
         }
         // The live reader understands only continuous segment zero. Do not
         // transcribe from its old offsets if a later capture segment exists.
-        if session.preview.is_some() || !session.manifest.later_segments.is_empty() {
+        if session.preview.is_some()
+            || (session.mic_control.preview_blocked || !session.manifest.later_segments.is_empty())
+        {
             return;
         }
         let preview = Preview::default();
@@ -123,7 +125,7 @@ impl Meetings {
             || !inner.enabled
             || inner.machine.state() != State::Recording
             || session.id != id
-            || !session.manifest.later_segments.is_empty()
+            || (session.mic_control.preview_blocked || !session.manifest.later_segments.is_empty())
         {
             return None;
         }

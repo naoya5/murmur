@@ -2039,6 +2039,84 @@ fn recording_canvas_keeps_stop_and_sources_visible_in_both_layouts() {
 }
 
 #[test]
+fn meeting_mic_controls_show_acknowledged_state_and_caption_notice_in_both_languages() {
+    use murmur_runtime::meetings::MicMode;
+    for japanese in [false, true] {
+        let mut screen = meetings_screen("meeting-mic-control", true, japanese, (720.0, 480.0));
+        screen.press("nav-meetings");
+        fake_recording(&mut screen, "live-mic-fixture", 74_000);
+        for (mode, ready) in [
+            (MicMode::Recording, true),
+            (MicMode::Muting, false),
+            (MicMode::Muted, true),
+            (MicMode::Resuming, false),
+        ] {
+            screen.update(move |main| {
+                let s = &mut main
+                    .snapshot
+                    .as_mut()
+                    .unwrap()
+                    .meetings
+                    .as_mut()
+                    .unwrap()
+                    .snapshot;
+                s.mic_mode = Some(mode);
+                s.mic_control_ready = ready;
+                s.preview_blocked = mode != MicMode::Recording;
+            });
+            screen.settle();
+            let labels = &screen.rt.state.t().meetings;
+            let status = match mode {
+                MicMode::Recording => labels.state_recording,
+                MicMode::Muting => labels.mic_muting,
+                MicMode::Muted => labels.mic_muted,
+                MicMode::Resuming => labels.mic_resuming,
+            };
+            assert!(screen.text().contains(status));
+            assert!(screen.text().contains(labels.mic_scope));
+            if mode == MicMode::Muted {
+                assert!(screen.text().contains(labels.resume_mic));
+            }
+            for key in ["meetings-mic-toggle", "meetings-stop", "meetings-level-mac"] {
+                let el = screen
+                    .rt
+                    .elements()
+                    .into_iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .unwrap();
+                let [x, y, w, h] = el.visible;
+                assert!(
+                    w > 0.0 && h > 0.0 && x + w <= 720.0 && y + h <= 480.0,
+                    "{key}: {el:?}"
+                );
+            }
+            // Fake drawing state cannot send a microphone command to the actual idle coordinator.
+            screen.press("meetings-mic-toggle");
+            assert_eq!(
+                screen.services.meetings().unwrap().snapshot().mic_mode,
+                None
+            );
+        }
+        let transcript = format!("tab-{}", screen.rt.state.t().meetings.active_transcript);
+        screen.press(&transcript);
+        assert!(
+            screen
+                .text()
+                .contains(screen.rt.state.t().meetings.mic_preview_blocked)
+        );
+        screen.press("meetings-toggle-captions");
+        assert!(
+            screen
+                .services
+                .meetings()
+                .unwrap()
+                .preview("live-mic-fixture")
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn meeting_memo_survives_switching_panes_but_only_appears_in_its_own_record() {
     let mut screen = meetings_screen("meetings-02b-memo", true, true, SIZE);
     let same = seed_meeting(&screen, 5);

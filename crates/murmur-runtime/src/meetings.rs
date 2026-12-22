@@ -39,18 +39,23 @@ use murmur_core::meetings::{
 use murmur_core::ports::{CancelToken, ModelSpec};
 use murmur_core::text::FormatOptions;
 
-use crate::adapters::audio::{MeetingMic, MeetingMicConfig, open_meeting_microphone};
+use crate::adapters::audio::{
+    MeetingMic, MeetingMicConfig, open_meeting_microphone, open_meeting_microphone_disarmed,
+};
 use crate::adapters::store::{MeetingRow, Store, StoreError, TurnRow};
 use crate::adapters::system_audio::{self, SystemAudio};
 use crate::adapters::track::{TrackStats, host_now_ns};
 use crate::app::App;
 use crate::host::Host;
 use crate::inference::{Inference, InferenceError, MeetingWindowRequest, MeetingWindowText};
-use crate::meeting_scratch::{DraftState, Manifest, Scratch, TrackInfo, wall_now_ms};
+use crate::meeting_scratch::{DraftState, Manifest, Scratch, wall_now_ms};
 use crate::mic_lease::{Holder, MicLease};
 use crate::platform::macos;
 use crate::task;
 
+mod mic_control;
+pub use mic_control::MicMode;
+use mic_control::{MicControl, MicJob, MicResult, record_mic_stop, track_info, trim_gaps};
 mod preview;
 pub use preview::{Caption, PreviewSnapshot};
 
@@ -142,6 +147,10 @@ pub struct Snapshot {
     pub marker_count: usize,
     /// One level per [`Source::ALL`] entry.
     pub levels: [f32; 2],
+    /// Authoritative local mic control state (Mac playback is independent).
+    pub mic_mode: Option<MicMode>,
+    pub mic_control_ready: bool,
+    pub preview_blocked: bool,
     /// Completed recognition windows and the total for this run.
     pub progress: Option<(u32, u32)>,
     pub error: Option<ErrorCode>,
@@ -183,6 +192,7 @@ struct Pipeline {
 struct Session {
     id: String,
     mic: Option<MeetingMic>,
+    mic_control: MicControl,
     mac: Option<SystemAudio>,
     manifest: Manifest,
     /// Held while the capture is live: the microphone is not available to a dictation.
@@ -191,6 +201,51 @@ struct Session {
     ticking: Arc<AtomicBool>,
     ticker: Option<JoinHandle<()>>,
     preview: Option<preview::Preview>,
+}
+
+impl Session {
+    fn mic_control_ready(&self) -> bool {
+        match self.mic_control.mode {
+            MicMode::Recording => {
+                self.mic.is_some()
+                    && (self.manifest.origin_ns() != 0
+                        || (self
+                            .mic
+                            .as_ref()
+                            .is_some_and(|mic| mic.first_host_ns() != 0)
+                            && self
+                                .mac
+                                .as_ref()
+                                .is_some_and(|mac| mac.first_host_ns() != 0)))
+            }
+            MicMode::Muted => self.lease.is_some() && self.manifest.can_reserve_mic(),
+            MicMode::Muting | MicMode::Resuming => false,
+        }
+    }
+
+    /// Establish the shared origin before closing the first mic handle.
+    fn prepare_mic_mute(&mut self) -> bool {
+        if self.manifest.origin_ns() != 0 {
+            return true;
+        }
+        for (source, host) in [
+            (
+                Source::Microphone,
+                self.mic.as_ref().map_or(0, MeetingMic::first_host_ns),
+            ),
+            (
+                Source::MacAudio,
+                self.mac.as_ref().map_or(0, SystemAudio::first_host_ns),
+            ),
+        ] {
+            let mut track = self.manifest.track(source);
+            if track.first_host_ns == 0 {
+                track.first_host_ns = host;
+                self.manifest.set_track(track);
+            }
+        }
+        self.manifest.checkpoint_origin()
+    }
 }
 
 /// Published state. One mutex, short critical sections, no I/O inside.
@@ -331,6 +386,15 @@ impl Meetings {
             inner.enabled = enabled;
             if !enabled && let Some((_, stop)) = inner.opening_mic.take() {
                 stop.store(true, Ordering::Release);
+            }
+            if !enabled && let Some(session) = inner.session.as_ref() {
+                session.mic_control.cancel_pending();
+                if let Some(mic) = &session.mic {
+                    mic.stop_input();
+                }
+                if let Some(mac) = &session.mac {
+                    mac.stop_input();
+                }
             }
             inner.supported
         };
@@ -515,6 +579,22 @@ impl Meetings {
                 .filter(|_| state == State::Recording)
                 .map_or(0, |session| session.manifest.marker_count()),
             levels: inner.levels,
+            mic_mode: inner
+                .session
+                .as_ref()
+                .map(|session| session.mic_control.mode),
+            mic_control_ready: state == State::Recording
+                && inner.enabled
+                && inner.machine.source_state(Source::Microphone) != meetings::SourceState::Failed
+                && inner.machine.source_state(Source::MacAudio) != meetings::SourceState::Failed
+                && inner
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.mic_control_ready()),
+            preview_blocked: inner
+                .session
+                .as_ref()
+                .is_some_and(|session| session.mic_control.preview_blocked),
             progress: inner.progress,
             error: inner.machine.error(),
             warnings: inner.machine.warnings().to_vec(),
@@ -926,6 +1006,7 @@ impl Meetings {
         );
         inner.session = Some(Session {
             id,
+            mic_control: MicControl::new(mic.configured_device()),
             mic: Some(mic),
             mac: Some(mac),
             manifest,
@@ -956,12 +1037,22 @@ impl Meetings {
                     if state != State::Recording {
                         break;
                     }
+                    if let Err(error) = arc.poll_mic_control(&id) {
+                        arc.stop_capture_error(&id, error);
+                        break;
+                    }
                     if last_health.elapsed() >= HEALTH_EVERY {
                         last_health = Instant::now();
-                        if arc.check_sources(&id, &mut markers_written) {
-                            // Neither source is delivering. Keep the usable prefix as a draft.
-                            arc.stop_with(Some(ErrorCode::SourceLost), false);
-                            break;
+                        match arc.check_sources(&id, &mut markers_written) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                arc.stop_capture_error(&id, ErrorCode::SourceLost);
+                                break;
+                            }
+                            Err(error) => {
+                                arc.stop_capture_error(&id, error);
+                                break;
+                            }
                         }
                     }
                     let elapsed_ms = {
@@ -985,7 +1076,7 @@ impl Meetings {
                     };
                     if elapsed_ms >= meetings::MAX_CAPTURE_MS {
                         tracing::info!(meeting = %id, "the meeting reached the one hour cap");
-                        arc.stop_at_limit();
+                        arc.stop_at_limit(&id);
                         break;
                     }
                     arc.notify();
@@ -994,33 +1085,225 @@ impl Meetings {
             .ok()
     }
 
+    /// Explicit local microphone action bound to this recording UUID. A second
+    /// click during an in-flight operation has no effect. Never releases the
+    /// session's lease and never alters or reopens the Mac audio source.
+    pub fn set_mic_muted(&self, id: &str, muted: bool) -> bool {
+        let mut inner = self.lock();
+        if !inner.enabled
+            || inner.machine.state() != State::Recording
+            || inner.machine.source_state(Source::Microphone) == meetings::SourceState::Failed
+            || inner.machine.source_state(Source::MacAudio) == meetings::SourceState::Failed
+        {
+            return false;
+        }
+        let Some(session) = inner.session.as_mut().filter(|session| session.id == id) else {
+            return false;
+        };
+        if !session.mic_control_ready() {
+            return false;
+        }
+        match (session.mic_control.mode, muted) {
+            (MicMode::Recording, true) if session.prepare_mic_mute() => {
+                let Some(mic) = session.mic.take() else {
+                    return false;
+                };
+                mic.stop_input();
+                let (tx, result) = std::sync::mpsc::channel();
+                session.mic_control.mode = MicMode::Muting;
+                session.mic_control.job = Some(MicJob::Closing {
+                    started: Instant::now(),
+                    result,
+                });
+                session.mic_control.preview_blocked = true;
+                session.preview = None;
+                let _job = task::spawn_blocking(move || {
+                    let _ = tx.send(mic.stop(SEAL_TIMEOUT));
+                });
+                inner.levels[0] = 0.0;
+            }
+            (MicMode::Muted, false) => {
+                // The ticker writes the durable reservation before queuing an open.
+                session.mic_control.mode = MicMode::Resuming;
+            }
+            _ => return false,
+        }
+        drop(inner);
+        self.notify();
+        true
+    }
+
+    fn stop_capture_error(&self, id: &str, error: ErrorCode) {
+        if let Some(generation) = self.recording_generation_for(id) {
+            self.stop_if(Some(error), false, Some(generation));
+        }
+    }
+
+    fn poll_mic_control(&self, id: &str) -> Result<(), ErrorCode> {
+        self.poll_mic_control_with(id, |config, lease, fence| {
+            if fence.load(Ordering::Acquire)
+                || macos::microphone_permission() != macos::Permission::Granted
+            {
+                return Err(ErrorCode::MicrophoneDenied);
+            }
+            open_meeting_microphone_disarmed(config, lease, fence, Box::new(|_| {}))
+                .map_err(|_| ErrorCode::MicrophoneUnavailable)
+        })
+    }
+
+    /// Only the ticker processes completed jobs and writes their checkpoints.
+    /// The injected opener is used by tests with a private synthetic source.
+    fn poll_mic_control_with(
+        &self,
+        id: &str,
+        open: impl FnOnce(
+            MeetingMicConfig,
+            Arc<MicLease>,
+            Arc<AtomicBool>,
+        ) -> Result<MeetingMic, ErrorCode>
+        + Send
+        + 'static,
+    ) -> Result<(), ErrorCode> {
+        let mut inner = self.lock();
+        if !inner.enabled || inner.machine.state() != State::Recording {
+            return Ok(());
+        }
+        let Some(session) = inner.session.as_mut().filter(|session| session.id == id) else {
+            return Ok(());
+        };
+        if let Some(job) = &session.mic_control.job {
+            let Some(result) = job.poll()? else {
+                return Ok(());
+            };
+            session.mic_control.job = None;
+            match result {
+                MicResult::Closed(sealed) => {
+                    let result =
+                        record_mic_stop(&mut session.manifest, session.mic_control.index, sealed);
+                    session.manifest.ended_at_ms = wall_now_ms();
+                    let checkpoint = session.manifest.clone();
+                    drop(inner);
+                    self.scratch
+                        .write_manifest(&checkpoint)
+                        .map_err(|_| ErrorCode::Storage)?;
+                    result?;
+                    let mut inner = self.lock();
+                    if let Some(session) = inner
+                        .session
+                        .as_mut()
+                        .filter(|s| s.id == id && s.mic_control.mode == MicMode::Muting)
+                    {
+                        session.mic_control.mode = MicMode::Muted;
+                    }
+                    return Ok(());
+                }
+                MicResult::Opened(opened) => {
+                    let mic = opened?;
+                    // Open returned disarmed. Only the still-current session may arm.
+                    if session.mic_control.mode != MicMode::Resuming {
+                        return Err(ErrorCode::Shutdown);
+                    }
+                    mic.arm();
+                    session.mic = Some(mic);
+                    session.mic_control.started_at = Instant::now();
+                    return Ok(());
+                }
+            }
+        }
+        if session.mic_control.mode != MicMode::Resuming || session.mic.is_some() {
+            return Ok(());
+        }
+        let index = session
+            .manifest
+            .reserve_mic_segment()
+            .ok_or(ErrorCode::Storage)?;
+        session.mic_control.index = index;
+        session.manifest.ended_at_ms = wall_now_ms();
+        let checkpoint = session.manifest.clone();
+        drop(inner);
+        // No device/file is opened without a persisted v2 reservation.
+        self.scratch
+            .write_manifest(&checkpoint)
+            .map_err(|_| ErrorCode::Storage)?;
+        let mut inner = self.lock();
+        if !inner.enabled || inner.machine.state() != State::Recording {
+            return Ok(());
+        }
+        let Some(session) = inner.session.as_mut().filter(|s| {
+            s.id == id && s.mic_control.mode == MicMode::Resuming && s.mic_control.index == index
+        }) else {
+            return Ok(());
+        };
+        let lease = session.lease.clone().ok_or(ErrorCode::Busy)?;
+        let path = self
+            .scratch
+            .segment_path(id, Source::Microphone, index)
+            .map_err(|_| ErrorCode::Storage)?;
+        let config = MeetingMicConfig {
+            device: session.mic_control.device.clone(),
+            path,
+        };
+        let fence = Arc::new(AtomicBool::new(false));
+        let owner_fence = Arc::clone(&fence);
+        let (tx, result) = std::sync::mpsc::channel();
+        session.mic_control.job = Some(MicJob::Opening {
+            started: Instant::now(),
+            fence,
+            result,
+        });
+        let _job = task::spawn_blocking(move || {
+            let _ = tx.send(open(config, lease, owner_fence));
+        });
+        Ok(())
+    }
+
     /// Record the common clock as soon as both callbacks have arrived, and persist the
     /// first loss of each source. Silence is not a failure; a stalled callback stream is.
     /// Returns true when both sources have failed.
-    fn check_sources(&self, id: &str, markers_written: &mut usize) -> bool {
-        let (checkpoint, both_lost) = {
+    fn check_sources(&self, id: &str, markers_written: &mut usize) -> Result<bool, ErrorCode> {
+        let (checkpoint, both_lost, resumed) = {
             let mut inner = self.lock();
             if inner.machine.state() != State::Recording {
-                return false;
+                return Ok(false);
             }
             let Some(session) = inner.session.as_mut().filter(|s| s.id == id) else {
-                return false;
+                return Ok(false);
             };
             let elapsed = session.started_at.elapsed();
             let at_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
             let mic = session.mic.as_ref();
             let mac = session.mac.as_ref();
             let clocks = [
-                mic.map_or(0, MeetingMic::first_host_ns),
+                if session.mic_control.index == 0 {
+                    mic.map_or(0, MeetingMic::first_host_ns)
+                } else {
+                    0
+                },
                 mac.map_or(0, SystemAudio::first_host_ns),
             ];
             let lost = [
-                mic.is_some_and(|m| m.lost() || m.stalled(elapsed)),
+                mic.is_some_and(|m| {
+                    m.lost() || m.stalled(session.mic_control.started_at.elapsed())
+                }),
                 // The aggregate device can report a transient error or a stale alive flag
                 // while its tap still delivers valid buffers. The track is the authority:
                 // a converter error is immediate, while missing buffers have a bounded grace.
                 mac.is_some_and(|m| m.stalled(elapsed)),
             ];
+            if session.mic_control.mode == MicMode::Resuming && session.mic.is_some() {
+                if lost[0] {
+                    return Err(ErrorCode::SourceLost);
+                }
+                if session.mic_control.started_at.elapsed() >= Duration::from_secs(8)
+                    && session
+                        .mic
+                        .as_ref()
+                        .and_then(MeetingMic::checkpoint)
+                        .is_none()
+                {
+                    return Err(ErrorCode::Storage);
+                }
+            }
             let mut changed = *markers_written != session.manifest.marker_count();
             for (source, first) in Source::ALL.into_iter().zip(clocks) {
                 let mut track = session.manifest.track(source);
@@ -1031,6 +1314,30 @@ impl Meetings {
                 }
             }
             changed |= session.manifest.checkpoint_origin();
+            let mut resumed = false;
+            if session.mic_control.index > 0
+                && let Some(stats) = session.mic.as_ref().and_then(MeetingMic::checkpoint)
+            {
+                let track = track_info(Source::Microphone, stats);
+                let previous = session
+                    .manifest
+                    .segments(Source::Microphone)
+                    .find(|segment| segment.index == session.mic_control.index)
+                    .map_or(0, |segment| segment.track.frames);
+                if track.frames > previous || session.mic_control.mode == MicMode::Resuming {
+                    if !session
+                        .manifest
+                        .checkpoint_mic_segment(session.mic_control.index, track)
+                    {
+                        return Err(ErrorCode::Storage);
+                    }
+                    changed = true;
+                    resumed = session.mic_control.mode == MicMode::Resuming;
+                }
+            }
+            // With local mic intentionally closed, loss of the sole remaining
+            // system source ends the session instead of pretending to record.
+            let both_lost = lost == [true, true] || (lost[1] && session.mic.is_none());
             for (source, failed) in Source::ALL.into_iter().zip(lost) {
                 if failed && inner.machine.source_state(source) != meetings::SourceState::Failed {
                     let generation = inner.machine.generation();
@@ -1042,22 +1349,33 @@ impl Meetings {
                 }
             }
             if !changed {
-                return false;
+                return Ok(both_lost);
             }
             let warnings = inner.machine.warnings().to_vec();
             let Some(session) = inner.session.as_mut() else {
-                return false;
+                return Ok(false);
             };
             session.manifest.warnings = warnings;
             session.manifest.ended_at_ms = wall_now_ms();
-            (session.manifest.clone(), lost == [true, true])
+            (session.manifest.clone(), both_lost, resumed)
         };
         if let Err(error) = self.scratch.write_manifest(&checkpoint) {
             tracing::warn!(%error, "the capture checkpoint could not be saved");
+            if !checkpoint.later_segments.is_empty() || resumed {
+                return Err(ErrorCode::Storage);
+            }
         } else {
             *markers_written = checkpoint.marker_count();
+            if resumed {
+                let mut inner = self.lock();
+                if let Some(session) = inner.session.as_mut().filter(|s| {
+                    s.id == id && s.mic_control.mode == MicMode::Resuming && s.mic.is_some()
+                }) {
+                    session.mic_control.mode = MicMode::Recording;
+                }
+            }
         }
-        both_lost
+        Ok(both_lost)
     }
 
     /// Stops the live capture (the Stop button, the tray). Idempotent.
@@ -1098,6 +1416,14 @@ impl Meetings {
             // Cancel before sealing, even if the blocking pool has not picked up the seal.
             if let Some(session) = inner.session.as_mut() {
                 session.preview = None;
+                session.mic_control.cancel_pending();
+                if let Some(mic) = &session.mic {
+                    mic.stop_input();
+                }
+                if let Some(mac) = &session.mac {
+                    mac.stop_input();
+                }
+                session.ticking.store(true, Ordering::Release);
             }
             (inner.session.take(), inner.machine.generation())
         };
@@ -1134,18 +1460,24 @@ impl Meetings {
     }
 
     /// The cap reached: stops like the button does, with an explanation.
-    fn stop_at_limit(&self) {
-        {
+    fn stop_at_limit(&self, id: &str) {
+        let generation = {
             let mut inner = self.lock();
-            if inner.machine.state() != State::Recording {
+            if inner.machine.state() != State::Recording
+                || !inner
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == id)
+            {
                 return;
             }
             inner.notice = Some(Notice::StoppedAtLimit);
             if let Some(session) = inner.session.as_mut() {
                 session.manifest.warnings.push(Warning::CapReached);
             }
-        }
-        self.stop();
+            inner.machine.generation()
+        };
+        self.stop_if(None, false, Some(generation));
     }
 
     /// What a sealed capture becomes: a record to process, a draft, or nothing.
@@ -1484,76 +1816,124 @@ enum FinishOutcome {
 fn seal_session(
     scratch: &Scratch,
     mut session: Session,
-    reason: Option<ErrorCode>,
+    mut reason: Option<ErrorCode>,
 ) -> FinishOutcome {
     session.ticking.store(true, Ordering::Release);
+    session.mic_control.cancel_pending();
+    let mut ticker_closed = true;
     if let Some(ticker) = session.ticker.take() {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = ticker.join();
             let _ = tx.send(());
         });
-        let _ = rx.recv_timeout(SEAL_TIMEOUT);
+        ticker_closed = rx.recv_timeout(SEAL_TIMEOUT).is_ok();
     }
-    let mic = session.mic.take().map(|mic| mic.stop(SEAL_TIMEOUT));
+    let mut mic = session
+        .mic
+        .take()
+        .map(|mic| (session.mic_control.index, mic.stop(SEAL_TIMEOUT)));
+    if let Some(job) = session.mic_control.job.take() {
+        match job.finish() {
+            Ok(MicResult::Closed(sealed)) => mic = Some((session.mic_control.index, sealed)),
+            Ok(MicResult::Opened(Ok(disarmed))) => {
+                let sealed = disarmed.stop(SEAL_TIMEOUT);
+                if !sealed.closed {
+                    reason = reason.or(Some(ErrorCode::SourceLost));
+                }
+                // A stopped reopening never armed, so this reserved file is not admitted.
+            }
+            Ok(MicResult::Opened(Err(_))) | Err(_) => {
+                reason = reason.or(Some(ErrorCode::SourceLost));
+            }
+        }
+    }
     let mac_stats = match session.mac.take() {
         Some(mac) => mac.stop(),
         None => TrackStats::empty(),
     };
-    // The session is finished. An unacknowledged microphone owner retains its
-    // own lease until the actual stream exits, so no competing feature can open.
     drop(session.lease.take());
-    finish_sealed_tracks(scratch, session.manifest.clone(), mic, mac_stats, reason)
+    if !ticker_closed {
+        // A still-running checkpoint must not overwrite a newer final manifest.
+        // Leave the last durable live checkpoint for the normal interrupted recovery.
+        return FinishOutcome::Empty;
+    }
+    finish_session_tracks(scratch, session.manifest, mic, mac_stats, reason)
 }
 
+#[cfg(test)]
 fn finish_sealed_tracks(
     scratch: &Scratch,
-    mut manifest: Manifest,
+    manifest: Manifest,
     mic: Option<crate::adapters::audio::MeetingMicStop>,
     mac_stats: TrackStats,
     reason: Option<ErrorCode>,
 ) -> FinishOutcome {
-    let (mic_stats, mic_closed) = mic.map_or((TrackStats::empty(), true), |sealed| {
-        (sealed.stats, sealed.closed)
-    });
-    // A missing microphone closure acknowledgment is not a successful stop.
-    // Preserve admitted audio as an interrupted draft; the owner still holds its lease.
-    let reason = reason.or((!mic_closed).then_some(ErrorCode::SourceLost));
-    let mut tracks = Vec::new();
-    for (source, stats) in [
-        (Source::Microphone, mic_stats),
-        (Source::MacAudio, mac_stats),
-    ] {
-        if stats.error.is_some() && !manifest.warnings.iter().any(
-            |warning| matches!(warning, Warning::SourceLost { source: lost, .. } if *lost == source)
-        ) {
-            manifest.warnings.push(Warning::SourceLost {
-                source,
-                at_ms: stats.duration_ms(),
-            });
+    finish_session_tracks(
+        scratch,
+        manifest,
+        mic.map(|sealed| (0, sealed)),
+        mac_stats,
+        reason,
+    )
+}
+
+fn finish_session_tracks(
+    scratch: &Scratch,
+    mut manifest: Manifest,
+    mic: Option<(u16, crate::adapters::audio::MeetingMicStop)>,
+    mac_stats: TrackStats,
+    mut reason: Option<ErrorCode>,
+) -> FinishOutcome {
+    if mac_stats.error.is_some()
+        && !manifest.warnings.iter().any(|warning| {
+            matches!(
+                warning,
+                Warning::SourceLost {
+                    source: Source::MacAudio,
+                    ..
+                }
+            )
+        })
+    {
+        manifest.warnings.push(Warning::SourceLost {
+            source: Source::MacAudio,
+            at_ms: mac_stats.duration_ms(),
+        });
+    }
+    let mut mac = track_info(Source::MacAudio, mac_stats);
+    if mac.first_host_ns == 0 {
+        mac.first_host_ns = manifest.track(Source::MacAudio).first_host_ns;
+    }
+    manifest.set_track(mac);
+    if let Some((index, sealed)) = mic {
+        if let Err(error) = record_mic_stop(&mut manifest, index, sealed) {
+            reason = reason.or(Some(error));
         }
-        tracks.push(TrackInfo {
-            source,
-            frames: stats.frames,
-            trim_frames: 0,
-            first_host_ns: stats.first_host_ns,
-            last_host_ns: stats.last_host_ns,
-            drift_ms: stats.drift_ms,
-            gaps: stats.gaps,
-        });
+    } else if !manifest.initial_count_final(Source::Microphone) {
+        // A closing task may miss its deadline. Recover the complete initial
+        // prefix through the old length-based recovery rule, never fabricate it.
+        if reason.is_some() && manifest.state == DraftState::Recording {
+            if let Ok(mut recovered) = scratch.read(&manifest.id) {
+                if scratch.recover(&mut recovered).is_ok() {
+                    let mut track = recovered.track(Source::Microphone);
+                    if track.first_host_ns == 0 {
+                        track.first_host_ns = manifest.track(Source::Microphone).first_host_ns;
+                    }
+                    manifest.set_track(track);
+                    manifest.finalize_initial_count(Source::Microphone);
+                }
+            }
+        }
     }
-    manifest.tracks = tracks;
-    for source in Source::ALL {
-        manifest.finalize_initial_count(source);
-    }
+    // Finalize only the system track here; earlier mic segments have already
+    // normalized their transport gaps and must not be trimmed a second time.
     manifest.align();
-    for track in &mut manifest.tracks {
-        track.gaps.retain_mut(|(from, to)| {
-            *from = from.saturating_sub(track.trim_frames);
-            *to = to.saturating_sub(track.trim_frames);
-            *to > *from
-        });
-    }
+    let mut mac = manifest.track(Source::MacAudio);
+    trim_gaps(&mut mac);
+    manifest.set_track(mac);
+    manifest.finalize_initial_count(Source::MacAudio);
+    manifest.clear_mic_reservation();
     manifest.stop_reason = reason.map(|code| code.code().into());
     manifest.ended_at_ms = wall_now_ms();
     let usable = manifest.usable();
