@@ -349,12 +349,11 @@ impl Manifest {
         }
         for source in Source::ALL {
             let mut previous_end = self.initial_segment(source).end_frame();
-            let mut expected = 1;
-            for segment in self
-                .later_segments
-                .iter()
-                .filter(|segment| segment.track.source == source)
-            {
+            for (expected, segment) in (1_u16..).zip(
+                self.later_segments
+                    .iter()
+                    .filter(|segment| segment.track.source == source),
+            ) {
                 let track = &segment.track;
                 let offset = meetings::frame_at(
                     track.first_host_ns.saturating_sub(self.audio_origin_ns) / 1_000_000,
@@ -385,7 +384,6 @@ impl Manifest {
                     return false;
                 }
                 previous_end = segment.end_frame();
-                expected += 1;
             }
         }
         true
@@ -979,6 +977,46 @@ mod tests {
         );
         assert!(scratch.audio_present(&manifest.id));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ordinary_capture_checkpoint_still_decodes_as_v1_for_older_readers() {
+        #[derive(Deserialize)]
+        struct V1View {
+            schema_version: u32,
+            tracks: Vec<TrackInfo>,
+            state: DraftState,
+        }
+        let root = temp_root("v1-compatible");
+        let scratch = Scratch::new(root.join("meetings"));
+        let mut manifest = draft(&scratch);
+        manifest.tracks[0].first_host_ns = 1_000_000_000;
+        manifest.tracks[1].first_host_ns = 1_100_000_000;
+        assert!(manifest.checkpoint_origin());
+        scratch.write_manifest(&manifest).unwrap();
+        let path = scratch.root().join(&manifest.id).join("manifest.json");
+        let old_view: V1View = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(old_view.schema_version, 1);
+        assert_eq!(old_view.state, DraftState::Recording);
+        assert_eq!(old_view.tracks, manifest.tracks);
+        fs::write(
+            scratch.track_path(&manifest.id, Source::Microphone),
+            vec![0_u8; 6_400],
+        )
+        .unwrap();
+        fs::write(
+            scratch.track_path(&manifest.id, Source::MacAudio),
+            vec![0_u8; 3_200],
+        )
+        .unwrap();
+        scratch.recover(&mut manifest).unwrap();
+        let old_view: V1View = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(old_view.schema_version, 1);
+        assert_eq!(old_view.state, DraftState::Interrupted);
+        assert_eq!(old_view.tracks, manifest.tracks);
+        assert_eq!(old_view.tracks[0].trim_frames, 1_600);
+        assert_eq!(manifest.duration_frames(), 1_600);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
