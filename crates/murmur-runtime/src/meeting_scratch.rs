@@ -52,6 +52,10 @@ pub enum ScratchError {
     Missing,
     #[error("the stored manifest is unreadable")]
     Manifest,
+    #[error("the meeting uses a newer scratch schema")]
+    UnsupportedVersion,
+    #[error("the stored manifest exceeds this reader's size cap")]
+    ManifestTooLarge,
 }
 
 impl From<std::io::Error> for ScratchError {
@@ -499,10 +503,31 @@ impl Scratch {
         let mut body = Vec::new();
         file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut body)?;
         if body.len() as u64 > MAX_MANIFEST_BYTES {
-            return Err(ScratchError::Manifest);
+            return Err(ScratchError::ManifestTooLarge);
         }
-        let mut manifest: Manifest =
-            serde_json::from_slice(&body).map_err(|_| ScratchError::Manifest)?;
+        let decoded = serde_json::from_slice::<Manifest>(&body);
+        let mut manifest = match decoded {
+            Ok(manifest) => manifest,
+            Err(_) => {
+                // A later schema may add a state our full decoder does not know.
+                // Parse only the bounded envelope to distinguish it from corrupt
+                // current metadata; never auto-delete its private audio.
+                #[derive(Deserialize)]
+                struct Header {
+                    schema_version: u32,
+                    id: String,
+                }
+                if serde_json::from_slice::<Header>(&body).is_ok_and(|header| {
+                    header.id == id && header.schema_version > SCRATCH_SEGMENT_SCHEMA_VERSION
+                }) {
+                    return Err(ScratchError::UnsupportedVersion);
+                }
+                return Err(ScratchError::Manifest);
+            }
+        };
+        if manifest.id == id && manifest.schema_version > SCRATCH_SEGMENT_SCHEMA_VERSION {
+            return Err(ScratchError::UnsupportedVersion);
+        }
         if manifest.id != id || !manifest.valid_metadata() {
             return Err(ScratchError::Manifest);
         }
@@ -663,8 +688,10 @@ impl Scratch {
         Ok(())
     }
 
-    /// Removes drafts older than `retention_ms` that are not in `keep`, and every folder without
-    /// a readable manifest. Returns the ids it removed.
+    /// Removes expired known drafts and corrupt debris. Unsupported or oversized
+    /// metadata cannot establish age/ownership of the files; leave it for a compatible
+    /// reader or explicit removal rather than destroying private recovery audio.
+    /// Returns the ids it removed.
     pub fn cleanup(&self, now_ms: i64, retention_ms: u64) -> Vec<String> {
         if check_dir(&self.root).is_err() {
             return Vec::new();
@@ -685,7 +712,13 @@ impl Scratch {
                     now_ms.saturating_sub(manifest.ended_at_ms)
                         <= i64::try_from(retention_ms).unwrap_or(i64::MAX)
                 }
-                // Unreadable manifest: a folder this app cannot account for is debris.
+                Err(
+                    error @ (ScratchError::UnsupportedVersion | ScratchError::ManifestTooLarge),
+                ) => {
+                    tracing::warn!(%error, "preserving meeting scratch that this reader cannot recover");
+                    true
+                }
+                // Invalid known metadata or missing manifest: debris, as before.
                 Err(_) => false,
             };
             if !keep && self.delete(&name).is_ok() {
@@ -1277,9 +1310,56 @@ mod tests {
         .expect("the manifest is written");
         assert!(matches!(
             scratch.read(&manifest.id),
-            Err(ScratchError::Manifest)
+            Err(ScratchError::UnsupportedVersion)
         ));
+        assert!(!scratch.cleanup(wall_now_ms(), 0).contains(&manifest.id));
+        assert!(scratch.root().join(&manifest.id).exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_preserves_future_unknown_state_and_over_cap_manifests() {
+        let root = temp_root("unreadable-recovery");
+        let scratch = Scratch::new(root.join("meetings"));
+        let future = draft(&scratch);
+        let oversized = draft(&scratch);
+        let future_path = scratch.root().join(&future.id).join("manifest.json");
+        let mut body = serde_json::to_value(&future).unwrap();
+        body["schema_version"] = (SCRATCH_SEGMENT_SCHEMA_VERSION + 1).into();
+        body["state"] = "future_capture_state".into();
+        fs::write(future_path, serde_json::to_vec(&body).unwrap()).unwrap();
+        fs::write(
+            scratch.track_path(&future.id, Source::Microphone),
+            [1_u8, 2],
+        )
+        .unwrap();
+        fs::write(
+            scratch.root().join(&oversized.id).join("manifest.json"),
+            vec![b' '; MAX_MANIFEST_BYTES as usize + 1],
+        )
+        .unwrap();
+        fs::write(
+            scratch.track_path(&oversized.id, Source::MacAudio),
+            [1_u8, 2],
+        )
+        .unwrap();
+        assert!(matches!(
+            scratch.read(&future.id),
+            Err(ScratchError::UnsupportedVersion)
+        ));
+        assert!(matches!(
+            scratch.read(&oversized.id),
+            Err(ScratchError::ManifestTooLarge)
+        ));
+        let removed = scratch.cleanup(wall_now_ms(), 0);
+        assert!(!removed.contains(&future.id));
+        assert!(!removed.contains(&oversized.id));
+        assert!(scratch.track_path(&future.id, Source::Microphone).exists());
+        assert!(scratch.track_path(&oversized.id, Source::MacAudio).exists());
+        // Explicit user deletion remains available; we do not just hide the files.
+        scratch.delete(&future.id).unwrap();
+        scratch.delete(&oversized.id).unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

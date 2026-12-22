@@ -41,7 +41,10 @@ updated. Tests use the production processing and export code with an injected de
 recognizer and public synthetic samples; no physical microphone or inference quality claim.
 Ordinary single-file drafts remain readable by v0.3.0. Do not open actual v2 multi-file drafts
 in older builds that only understand v1; downgrade can discard unrecognized drafts. The future
-writer must persist v2 before introducing the first new segment file.
+writer must persist v2 before introducing the first new segment file. This reader logs and
+preserves unknown newer schemas and over-cap manifests during scratch cleanup instead of
+interpreting them as debris; explicit deletion or known database retention remains available.
+A compatible version is needed to inspect or recover those private files.
 
 ## Remaining bounded writer and device transitions
 
