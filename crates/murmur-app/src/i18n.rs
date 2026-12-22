@@ -2029,6 +2029,49 @@ pub fn system_locale() -> Locale {
     }
 }
 
+/// Settings command palette copy. Aliases remain local, not user data.
+pub struct SettingsSearchText {
+    pub open: &'static str,
+    pub placeholder: &'static str,
+    pub empty: &'static str,
+    pub close: &'static str,
+    pub hint: &'static str,
+    pub unavailable: &'static str,
+    pub parent_setting: &'static str,
+    pub cleanup_model: &'static str,
+    pub translation_models: &'static str,
+}
+
+impl Strings {
+    pub fn settings_search(&self) -> SettingsSearchText {
+        if self.locale.tight() {
+            SettingsSearchText {
+                open: "設定を検索 ⌘K",
+                placeholder: "設定名やキーワードを入力",
+                empty: "一致する設定がありません",
+                close: "閉じる Esc",
+                hint: "↑ ↓ で選択 · Enter で移動",
+                unavailable: "会議の設定に移動（保存先は対応環境で会議を有効にすると表示）",
+                parent_setting: "この項目は現在非表示です。親設定に移動します",
+                cleanup_model: "整形モデル",
+                translation_models: "翻訳モデル",
+            }
+        } else {
+            SettingsSearchText {
+                open: "Find settings ⌘K",
+                placeholder: "Find a setting by name or keyword",
+                empty: "No matching settings",
+                close: "Close Esc",
+                hint: "↑ ↓ to select · Enter to jump",
+                unavailable: "Go to Meetings settings (save folder appears when enabled and supported)",
+                parent_setting: "This setting is currently hidden. Go to its parent setting instead.",
+                cleanup_model: "Cleanup model",
+                translation_models: "Translation models",
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2070,48 +2113,5 @@ mod tests {
             for_ui_language(UiLanguage::System).locale,
             Locale::En | Locale::Ja
         ));
-    }
-}
-
-/// Settings command palette copy. Aliases remain local, not user data.
-pub struct SettingsSearchText {
-    pub open: &'static str,
-    pub placeholder: &'static str,
-    pub empty: &'static str,
-    pub close: &'static str,
-    pub hint: &'static str,
-    pub unavailable: &'static str,
-    pub parent_setting: &'static str,
-    pub cleanup_model: &'static str,
-    pub translation_models: &'static str,
-}
-
-impl Strings {
-    pub fn settings_search(&self) -> SettingsSearchText {
-        if self.locale.tight() {
-            SettingsSearchText {
-                open: "設定を検索 ⌘K",
-                placeholder: "設定名やキーワードを入力",
-                empty: "一致する設定がありません",
-                close: "閉じる Esc",
-                hint: "↑ ↓ で選択 · Enter で移動",
-                unavailable: "会議の設定に移動（保存先は対応環境で会議を有効にすると表示）",
-                parent_setting: "この項目は現在非表示です。親設定に移動します",
-                cleanup_model: "整形モデル",
-                translation_models: "翻訳モデル",
-            }
-        } else {
-            SettingsSearchText {
-                open: "Find settings ⌘K",
-                placeholder: "Find a setting by name or keyword",
-                empty: "No matching settings",
-                close: "Close Esc",
-                hint: "↑ ↓ to select · Enter to jump",
-                unavailable: "Go to Meetings settings (save folder appears when enabled and supported)",
-                parent_setting: "This setting is currently hidden. Go to its parent setting instead.",
-                cleanup_model: "Cleanup model",
-                translation_models: "Translation models",
-            }
-        }
     }
 }
