@@ -204,9 +204,9 @@ struct SessionCtx {
     t_hotkey: Instant,
     t_stop: Option<Instant>,
     recorder: Option<Recorder>,
-    /// The microphone lease: held from the start until the session ends, so a meeting cannot open
-    /// the same device meanwhile. Only held, never read: dropping the context releases it.
-    _lease: Option<MicLease>,
+    /// Retain the existing session-wide reservation. The opening task and physical device owner
+    /// also hold the same lease, so dropping this context cannot release an open stream.
+    _lease: Option<Arc<MicLease>>,
     paused: bool,
     stop_requested: bool,
     /// Resolves once the recorder has stopped and the spool is complete.
@@ -829,7 +829,8 @@ impl Controller {
                 _ => Holder::Dictation,
             },
         };
-        let lease = self.services.mic_lease().try_acquire(holder);
+        let lease = self.services.mic_lease().try_acquire(holder).map(Arc::new);
+        let owner_lease = lease.clone();
         // Foreground dictation has priority over the shared cleanup sidecar.
         if lease.is_some()
             && let Some(meetings) = self.services.meetings()
@@ -930,7 +931,7 @@ impl Controller {
             },
         );
         // Refused: the microphone is held by a meeting. Report at once and open nothing.
-        if busy {
+        let Some(owner_lease) = owner_lease else {
             tracing::warn!(
                 session = session.0,
                 "the microphone is held by another capture"
@@ -943,7 +944,7 @@ impl Controller {
                 });
             });
             return;
-        }
+        };
         // The model may still be loading; recording starts anyway.
         if stream.is_none() {
             self.services.ensure_model_loaded(language);
@@ -953,7 +954,16 @@ impl Controller {
         let host = self.host.clone();
         let device = settings.microphone.clone();
         task::spawn(async move {
-            let result = open_microphone(host, tx.clone(), session, device, spool_path, tap).await;
+            let result = open_microphone(
+                host,
+                tx.clone(),
+                session,
+                device,
+                spool_path,
+                tap,
+                owner_lease,
+            )
+            .await;
             let _ = tx.send(Msg::CaptureOpened { session, result });
         });
     }
@@ -2162,6 +2172,7 @@ async fn open_microphone(
     device: Option<String>,
     spool_path: PathBuf,
     tap: Option<audio::PcmTap>,
+    owner_lease: Arc<MicLease>,
 ) -> Result<Recorder, CaptureError> {
     // The debug WAV device is a file, not the microphone: no permission is involved.
     let wav_device =
@@ -2189,7 +2200,7 @@ async fn open_microphone(
         spool_path,
         tap,
     };
-    let job = task::spawn_blocking(move || Recorder::start(cfg, on_event));
+    let job = task::spawn_blocking(move || Recorder::start_with_lease(cfg, on_event, owner_lease));
     match tokio::time::timeout(OPEN_TIMEOUT + Duration::from_millis(500), job).await {
         Ok(Ok(Ok(recorder))) => Ok(recorder),
         Ok(Ok(Err(AudioError::NoDevice))) => Err(CaptureError::NoDevice),
