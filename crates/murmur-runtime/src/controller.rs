@@ -191,6 +191,20 @@ impl ControllerHandle {
     }
 }
 
+/// Cancels an outstanding open when its session disappears, independently of ASR cancellation.
+struct CaptureAdmission(CancelToken);
+
+impl Drop for CaptureAdmission {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct PendingCapture {
+    lease: Arc<MicLease>,
+    cancel: CancelToken,
+}
+
 /// Per-session data that the pure machine does not hold.
 struct SessionCtx {
     profile: Option<ActiveProfile>,
@@ -207,6 +221,7 @@ struct SessionCtx {
     /// Retain the existing session-wide reservation. The opening task and physical device owner
     /// also hold the same lease, so dropping this context cannot release an open stream.
     _lease: Option<Arc<MicLease>>,
+    capture_admission: CaptureAdmission,
     paused: bool,
     stop_requested: bool,
     /// Resolves once the recorder has stopped and the spool is complete.
@@ -831,6 +846,7 @@ impl Controller {
         };
         let lease = self.services.mic_lease().try_acquire(holder).map(Arc::new);
         let owner_lease = lease.clone();
+        let capture_cancel = CancelToken::new();
         // Foreground dictation has priority over the shared cleanup sidecar.
         if lease.is_some()
             && let Some(meetings) = self.services.meetings()
@@ -913,6 +929,7 @@ impl Controller {
                 t_stop: None,
                 recorder: None,
                 _lease: lease,
+                capture_admission: CaptureAdmission(capture_cancel.clone()),
                 paused: false,
                 stop_requested: false,
                 audio_tx: Some(audio_tx),
@@ -961,7 +978,10 @@ impl Controller {
                 device,
                 spool_path,
                 tap,
-                owner_lease,
+                PendingCapture {
+                    lease: owner_lease,
+                    cancel: capture_cancel,
+                },
             )
             .await;
             let _ = tx.send(Msg::CaptureOpened { session, result });
@@ -1258,6 +1278,7 @@ impl Controller {
         let Some(mut ctx) = self.sessions.remove(&session) else {
             return;
         };
+        ctx.capture_admission.0.cancel();
         self.cancel_stream(&ctx);
         if ctx.recorder.is_some() || ctx.audio_tx.is_some() {
             Self::stop_recorder(&mut ctx, self.tx.clone(), session);
@@ -2041,6 +2062,7 @@ impl Controller {
         let Some(mut ctx) = self.sessions.remove(&session) else {
             return;
         };
+        ctx.capture_admission.0.cancel();
         self.cancel_stream(&ctx);
         ctx.cancel.cancel();
         if ctx.recorder.is_some() || ctx.audio_tx.is_some() {
@@ -2111,6 +2133,7 @@ impl Controller {
 
     fn shutdown(&mut self) {
         for (_, ctx) in self.sessions.drain() {
+            ctx.capture_admission.0.cancel();
             ctx.cancel.cancel();
             if let Some(refine) = &ctx.refine {
                 refine.cancel.cancel();
@@ -2172,8 +2195,11 @@ async fn open_microphone(
     device: Option<String>,
     spool_path: PathBuf,
     tap: Option<audio::PcmTap>,
-    owner_lease: Arc<MicLease>,
+    owner: PendingCapture,
 ) -> Result<Recorder, CaptureError> {
+    if owner.cancel.is_cancelled() {
+        return Err(CaptureError::DeviceError);
+    }
     // The debug WAV device is a file, not the microphone: no permission is involved.
     let wav_device =
         cfg!(debug_assertions) && device.as_deref().is_some_and(|d| d.starts_with("wav:"));
@@ -2189,6 +2215,10 @@ async fn open_microphone(
     if permission != Permission::Granted {
         return Err(CaptureError::PermissionDenied);
     }
+    // The prompt may have outlived the controller session. No open on a late grant.
+    if owner.cancel.is_cancelled() {
+        return Err(CaptureError::DeviceError);
+    }
     let on_event: Box<dyn Fn(AudioEvent) + Send + Sync> = Box::new(move |event| match event {
         AudioEvent::Level(level) => host.audio_level(level),
         AudioEvent::Disconnected => {
@@ -2200,7 +2230,9 @@ async fn open_microphone(
         spool_path,
         tap,
     };
-    let job = task::spawn_blocking(move || Recorder::start_with_lease(cfg, on_event, owner_lease));
+    let job = task::spawn_blocking(move || {
+        Recorder::start_with_lease(cfg, on_event, owner.lease, owner.cancel)
+    });
     match tokio::time::timeout(OPEN_TIMEOUT + Duration::from_millis(500), job).await {
         Ok(Ok(Ok(recorder))) => Ok(recorder),
         Ok(Ok(Err(AudioError::NoDevice))) => Err(CaptureError::NoDevice),
@@ -2213,6 +2245,15 @@ async fn open_microphone(
 mod profile_tests {
     use super::*;
     use murmur_core::settings::AppDictationProfile;
+
+    #[test]
+    fn pending_permission_cannot_admit_a_dropped_session() {
+        let token = CancelToken::new();
+        let admission = CaptureAdmission(token.clone());
+        assert!(!token.is_cancelled());
+        drop(admission);
+        assert!(token.is_cancelled());
+    }
 
     #[test]
     fn profile_skips_foreground_query_until_opted_in_and_idle() {
