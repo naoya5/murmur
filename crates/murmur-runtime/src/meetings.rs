@@ -1934,6 +1934,18 @@ fn finish_session_tracks(
     manifest.set_track(mac);
     manifest.finalize_initial_count(Source::MacAudio);
     manifest.clear_mic_reservation();
+    // An unexpectedly shorter final segment is not allowed to regress a durable
+    // checkpoint in normal capture. Explicit interrupted recovery may clamp it
+    // against complete actual bytes before the draft is offered for retry.
+    if matches!(reason, Some(ErrorCode::Storage | ErrorCode::SourceLost))
+        && manifest.state == DraftState::Recording
+        && !manifest.later_segments.is_empty()
+    {
+        let mut recovered = manifest.clone();
+        if scratch.recover(&mut recovered).is_ok() {
+            manifest = recovered;
+        }
+    }
     manifest.stop_reason = reason.map(|code| code.code().into());
     manifest.ended_at_ms = wall_now_ms();
     let usable = manifest.usable();

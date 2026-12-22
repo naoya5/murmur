@@ -324,7 +324,8 @@ impl Manifest {
     }
 
     pub(crate) fn can_reserve_mic(&self) -> bool {
-        self.audio_origin_ns != 0
+        self.state == DraftState::Recording
+            && self.audio_origin_ns != 0
             && self.initial_count_final(Source::Microphone)
             && self.reserved_mic_index.is_none()
             && self
@@ -402,7 +403,10 @@ impl Manifest {
             .rev()
             .find(|segment| segment.track.source == Source::Microphone)
         {
-            if last.index != index || last.track.first_host_ns != entry.track.first_host_ns {
+            if last.index != index
+                || last.track.first_host_ns != entry.track.first_host_ns
+                || entry.track.frames < last.track.frames
+            {
                 return false;
             }
             *last = entry;
@@ -1301,10 +1305,19 @@ mod tests {
             vec![0xff_u8; 32_000],
         )
         .unwrap();
+        let pending_path = scratch
+            .segment_path(&manifest.id, Source::Microphone, index)
+            .unwrap();
+        assert!(
+            crate::adapters::track::Track::open(pending_path.clone(), 16_000, 1, Box::new(|_| {}))
+                .is_err()
+        );
+        assert_eq!(fs::read(pending_path).unwrap(), vec![0xff_u8; 32_000]);
         let mut recovered = scratch.read(&manifest.id).unwrap();
         scratch.recover(&mut recovered).unwrap();
         assert_eq!(recovered.state, DraftState::Interrupted);
         assert!(recovered.later_segments.is_empty());
+        assert!(!recovered.can_reserve_mic());
         assert_eq!(recovered.duration_frames(), 160);
         assert_eq!(recovered.segments(Source::Microphone).count(), 1);
         let _ = fs::remove_dir_all(root);
@@ -1323,6 +1336,11 @@ mod tests {
         // contains an odd/truncated tail. A stray unlisted file is never read.
         fs::write(first, vec![0_u8; 640]).unwrap();
         fs::write(&resumed, vec![0_u8; 161]).unwrap();
+        let mut lower = manifest.later_segments[0].track.clone();
+        lower.frames = 80;
+        lower.gaps.clear();
+        assert!(!manifest.checkpoint_mic_segment(1, lower));
+        assert_eq!(manifest.later_segments[0].track.frames, 160);
         assert!(
             scratch
                 .read_segment_frames(&manifest.id, &manifest.later_segments[0], 0, 160)

@@ -2117,6 +2117,52 @@ fn meeting_mic_controls_show_acknowledged_state_and_caption_notice_in_both_langu
 }
 
 #[test]
+#[ignore = "requires GPU; set MURMUR_PREVIEW_DIR to existing scratch directory"]
+fn render_meeting_mic_muted_preview() {
+    use murmur_runtime::meetings::MicMode;
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+    let out = std::path::PathBuf::from(
+        std::env::var_os("MURMUR_PREVIEW_DIR").expect("preview directory"),
+    );
+    let (w, h) = (720, 480);
+    let gpu = Gpu::headless();
+    let target = Offscreen::new(&gpu.device, w, h);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    for (japanese, name) in [
+        (true, "Murmur-Mic-Muted-JA.png"),
+        (false, "Murmur-Mic-Muted-EN.png"),
+    ] {
+        let mut screen = meetings_screen(
+            "meeting-mic-muted-render",
+            true,
+            japanese,
+            (w as f32, h as f32),
+        );
+        screen.press("nav-meetings");
+        fake_recording(&mut screen, "mic-muted-render-fixture", 74_000);
+        screen.update(|main| {
+            let s = &mut main
+                .snapshot
+                .as_mut()
+                .unwrap()
+                .meetings
+                .as_mut()
+                .unwrap()
+                .snapshot;
+            s.mic_mode = Some(MicMode::Muted);
+            s.mic_control_ready = true;
+            s.preview_blocked = true;
+            s.levels = [0.0, 0.65];
+        });
+        let transcript = format!("tab-{}", screen.rt.state.t().meetings.active_transcript);
+        screen.press(&transcript);
+        screen.settle();
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut screen.rt);
+        write_png(&out.join(name), w, h, &target.read(&gpu.device)).unwrap();
+    }
+}
+
+#[test]
 fn meeting_memo_survives_switching_panes_but_only_appears_in_its_own_record() {
     let mut screen = meetings_screen("meetings-02b-memo", true, true, SIZE);
     let same = seed_meeting(&screen, 5);

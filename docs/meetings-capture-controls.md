@@ -53,11 +53,15 @@ A compatible version is needed to inspect or recover those private files.
 A microphone-only mute synchronously fences the input callback and asynchronously closes
 the actual CPAL owner, seals its current segment and writes a durable manifest. Muted status
 is acknowledged only after both close and checkpoint. Reopening requires an explicit request,
-durably reserves the next v2 index, checks current permission and opens CPAL disarmed.
+durably reserves the next v2 index, checks current permission and opens CPAL disarmed. An explicitly selected named input must
+still exist and have a unique name; it never silently falls back. A system-default selection
+intentionally follows the system default. Physical route behavior remains to be tested.
 Only the current recording accepts and arms it; the badge remains Resuming until a flushed
 and synced count and accepted first host clock are persisted. The converter publishes
 resumed counts atomically after periodic sync, without disk reads under the session mutex.
-Uncheckpointed reserved files are excluded from recovery. The Mac track keeps running and
+Uncheckpointed reserved files are excluded from recovery and never overwritten. Final or
+periodic admitted counts cannot regress; explicit interrupted recovery may clamp to actual
+complete bytes. The Mac track keeps running and
 the microphone lease remains held by this meeting. Stop/disable fences in-flight opens;
 a missing acknowledgement or failed checkpoint interrupts rather than claims successful control.
 Preview explicitly stays disabled after the first microphone operation; final transcription

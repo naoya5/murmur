@@ -1273,6 +1273,32 @@ fn wait_for_meeting_owner(
     }
 }
 
+/// A meeting with an explicit configured microphone may not silently switch to
+/// the default on resume (or at initial open). None intentionally follows the
+/// system default; ordinary dictation keeps its existing selection policy.
+fn select_meeting_device(
+    host: &cpal::Host,
+    name: Option<&str>,
+) -> Result<cpal::Device, AudioError> {
+    let Some(name) = name else {
+        return host.default_input_device().ok_or(AudioError::NoDevice);
+    };
+    let devices = host.input_devices().map_err(|_| AudioError::NoDevice)?;
+    unique_meeting_input(
+        devices.filter(|device| device.description().is_ok_and(|d| d.name() == name)),
+    )
+}
+
+fn unique_meeting_input<T>(mut matching: impl Iterator<Item = T>) -> Result<T, AudioError> {
+    let selected = matching.next().ok_or(AudioError::NoDevice)?;
+    if matching.next().is_some() {
+        return Err(AudioError::Device(
+            "the configured meeting microphone is ambiguous".into(),
+        ));
+    }
+    Ok(selected)
+}
+
 /// The owner thread: open the device, create the track, run the stream, then drop it.
 fn meeting_mic_owner(
     device: Option<String>,
@@ -1288,7 +1314,7 @@ fn meeting_mic_owner(
         return;
     }
     let host = cpal::default_host();
-    let selected = match select_device(&host, device.as_deref()) {
+    let selected = match select_meeting_device(&host, device.as_deref()) {
         Ok(device) => device,
         Err(error) => {
             let _ = open_tx.send(Err(error));
@@ -1971,6 +1997,28 @@ mod tests {
         assert!(matches!(result, Err(AudioError::Io(_))));
         assert!(!dir.join("rec.pcm").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn meeting_named_microphone_requires_an_unambiguous_exact_match() {
+        let candidates = ["Built-in", "USB", "USB"];
+        let matching = |name| {
+            candidates
+                .into_iter()
+                .filter(move |candidate| *candidate == name)
+        };
+        assert_eq!(
+            unique_meeting_input(matching("Built-in")).unwrap(),
+            "Built-in"
+        );
+        assert!(matches!(
+            unique_meeting_input(matching("Missing")),
+            Err(AudioError::NoDevice)
+        ));
+        assert!(matches!(
+            unique_meeting_input(matching("USB")),
+            Err(AudioError::Device(_))
+        ));
     }
 
     #[test]
