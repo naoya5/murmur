@@ -341,6 +341,19 @@ impl Manifest {
                 return false;
             }
         }
+        if self.audio_origin_ns != 0
+            && self.tracks.iter().any(|track| {
+                self.initial_counts_final[usize::from(track.source.order())]
+                    && track.first_host_ns != 0
+                    && track.trim_frames
+                        != meetings::frame_at(
+                            self.audio_origin_ns.saturating_sub(track.first_host_ns) / 1_000_000,
+                        )
+                        .min(track.frames)
+            })
+        {
+            return false;
+        }
         if self.later_segments.is_empty() {
             return true;
         }
@@ -771,14 +784,17 @@ impl Scratch {
         from: u64,
         to: u64,
     ) -> Result<Vec<f32>, ScratchError> {
-        self.read_file_frames(
-            id,
-            segment.track.source,
-            segment.index,
-            from.max(segment.track.trim_frames)
-                .min(segment.track.frames),
-            to.min(segment.track.frames),
-        )
+        let from = from
+            .max(segment.track.trim_frames)
+            .min(segment.track.frames);
+        let to = to.min(segment.track.frames);
+        let pcm = self.read_file_frames(id, segment.track.source, segment.index, from, to)?;
+        // Unlike the live tail reader, a durable sealed count must exist on disk.
+        // Do not finish a successful transcript after silently losing a suffix.
+        if pcm.len() as u64 != to.saturating_sub(from) {
+            return Err(ScratchError::Invalid);
+        }
+        Ok(pcm)
     }
 
     fn read_file_frames(
@@ -1142,6 +1158,11 @@ mod tests {
         // contains an odd/truncated tail. A stray unlisted file is never read.
         fs::write(first, vec![0_u8; 640]).unwrap();
         fs::write(&resumed, vec![0_u8; 161]).unwrap();
+        assert!(
+            scratch
+                .read_segment_frames(&manifest.id, &manifest.later_segments[0], 0, 160)
+                .is_err()
+        );
         fs::write(
             scratch
                 .segment_path(&manifest.id, Source::Microphone, 2)
@@ -1205,6 +1226,9 @@ mod tests {
         let mut bad_origin = manifest.clone();
         bad_origin.audio_origin_ns = 1;
         bad.push(bad_origin);
+        let mut bad_trim = manifest.clone();
+        bad_trim.tracks[0].trim_frames = 80;
+        bad.push(bad_trim);
         let mut legacy_with_segments = manifest.clone();
         legacy_with_segments.schema_version = 1;
         bad.push(legacy_with_segments);

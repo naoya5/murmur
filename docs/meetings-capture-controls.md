@@ -32,6 +32,7 @@ from the validated UUID/source/index, not serialized strings. Invalid overlappin
 segments and link substitution are rejected. The original still-running track recovers full
 complete frames as before; finalized initial tracks and later files recover at most the
 durable admitted count, drop incomplete trailing bytes, and warn if admitted bytes are missing.
+A sealed reader fails rather than silently transcribing a shorter-than-durable file.
 Unknown files are ignored. Manifest replacement syncs both contents and directory entry.
 
 The final reader isolates each segment's requests and maps turns, bookmark offsets, duration and
