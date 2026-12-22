@@ -1871,8 +1871,10 @@ mod tests {
         assert_eq!(bytes.len(), 320);
         assert!(
             bytes
-                .chunks_exact(2)
-                .all(|pair| i16::from_le_bytes([pair[0], pair[1]]) > 0)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| i16::from_le_bytes(*pair) > 0)
         );
         let _ = std::fs::remove_dir_all(dir);
     }
