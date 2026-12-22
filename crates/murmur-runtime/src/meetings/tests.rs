@@ -669,6 +669,225 @@ pub(super) fn write_track(scratch: &Scratch, id: &str, source: Source, samples: 
     std::fs::write(scratch.track_path(id, source), bytes).expect("the track is written");
 }
 
+#[test]
+fn segmented_processing_admits_only_each_durable_file_and_preserves_export_clock() {
+    use crate::meeting_scratch::SegmentInfo;
+    use murmur_core::meetings::SubtitleFormat;
+    use murmur_core::{
+        catalog,
+        ports::{ModelSpec, RawTranscript},
+    };
+
+    let root = temp_root("segments-processing");
+    let (owner, store) = coordinator(&root, true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut manifest = Manifest::new(
+        id.clone(),
+        wall_now_ms(),
+        Language::En,
+        catalog::DEFAULT_EN_MODEL.into(),
+    );
+    manifest.set_track(TrackInfo {
+        source: Source::Microphone,
+        frames: 32_000,
+        trim_frames: 0,
+        first_host_ns: 1_000_000_000,
+        last_host_ns: 3_000_000_000,
+        drift_ms: 0,
+        gaps: Vec::new(),
+    });
+    manifest.set_track(TrackInfo {
+        source: Source::MacAudio,
+        frames: 64_000,
+        trim_frames: 0,
+        first_host_ns: 2_000_000_000,
+        last_host_ns: 6_000_000_000,
+        drift_ms: 0,
+        gaps: Vec::new(),
+    });
+    assert!(manifest.checkpoint_origin());
+    manifest.align();
+    for source in Source::ALL {
+        manifest.finalize_initial_count(source);
+    }
+    // Local microphone is excluded between 1s and 5s, while system output continues.
+    // The resumed mic uses absolute session frame 80,000, not concatenated frame 16,000.
+    manifest.later_segments.push(SegmentInfo {
+        index: 1,
+        offset_frames: 80_000,
+        track: TrackInfo {
+            source: Source::Microphone,
+            frames: 16_000,
+            trim_frames: 0,
+            first_host_ns: 7_000_000_000,
+            last_host_ns: 8_000_000_000,
+            drift_ms: 0,
+            gaps: vec![(160, 320)],
+        },
+    });
+    assert!(manifest.mark(7_500_000_000));
+    manifest.state = DraftState::Sealed;
+    scratch.create(&manifest).unwrap();
+
+    // Negative sentinel stands for excluded/pre-roll/undurable audio. It must not
+    // reach the recognizer. Distinct admitted values identify separate source files.
+    let mut initial_mic = vec![-5_000_i16; 16_000];
+    initial_mic.extend(vec![1_000; 16_000]);
+    initial_mic.extend(vec![-5_000; 160]);
+    write_track(&scratch, &id, Source::Microphone, &initial_mic);
+    write_track(&scratch, &id, Source::MacAudio, &vec![2_000; 64_000]);
+    let mut later_mic = vec![3_000_i16; 16_000];
+    later_mic[160..320].fill(0);
+    later_mic.extend(vec![-5_000; 160]);
+    let later_bytes: Vec<u8> = later_mic
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect();
+    std::fs::write(
+        scratch.segment_path(&id, Source::Microphone, 1).unwrap(),
+        later_bytes,
+    )
+    .unwrap();
+    std::fs::write(
+        scratch.segment_path(&id, Source::Microphone, 2).unwrap(),
+        [(-5_000_i16).to_le_bytes(); 2].concat(),
+    )
+    .unwrap();
+
+    let spec = |id| ModelSpec {
+        entry: catalog::find(id).unwrap(),
+        path: root.join(id), // No model is opened by this deterministic recognizer.
+    };
+    let pipeline = Pipeline {
+        language: Language::En,
+        model: spec(catalog::DEFAULT_EN_MODEL),
+        vad: spec(catalog::VAD_MODEL),
+        vocabulary: Arc::from(Vec::new()),
+        dictionary: Vec::new(),
+        apply_dictionary: false,
+        remove_fillers: false,
+        final_punctuation: false,
+    };
+    let saved = scratch.read(&id).unwrap();
+    assert_eq!(saved.marker_offsets_ms(), [5_500]);
+    assert_eq!(saved.duration_frames(), 96_000);
+    let expected = [
+        vec![1_000_i16; 16_000],
+        later_mic[..16_000].to_vec(),
+        vec![2_000; 64_000],
+    ];
+    let mut seen = 0;
+    let outcome = process_windows(
+        &scratch,
+        &saved,
+        &pipeline,
+        &CancelToken::new(),
+        None,
+        |request| {
+            let expected_pcm = expected[seen]
+                .iter()
+                .map(|sample| f32::from(*sample) / 32768.0)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                request.pcm, expected_pcm,
+                "exact admitted audio, one bounded file per request"
+            );
+            seen += 1;
+            Ok(Some(MeetingWindowText {
+                raw: RawTranscript {
+                    text: "synthetic".into(),
+                    languages: vec![],
+                },
+                span: 0..request.pcm.len(),
+            }))
+        },
+    );
+    assert_eq!(seen, 3);
+    let ProcessOutcome::Turned(rows) = outcome else {
+        panic!("segmented pass did not return turns")
+    };
+    // The same original files as a genuine v1 manifest with the new fields
+    // absent: its exact requests and initial turn offsets must be unchanged.
+    let mut legacy_json = serde_json::to_value(&saved).unwrap();
+    let fields = legacy_json.as_object_mut().unwrap();
+    fields.remove("audio_origin_ns");
+    fields.remove("initial_counts_final");
+    fields.remove("later_segments");
+    fields.insert("schema_version".into(), 1.into());
+    let legacy: Manifest = serde_json::from_value(legacy_json).unwrap();
+    let mut legacy_seen = 0;
+    let old_outcome = process_windows(
+        &scratch,
+        &legacy,
+        &pipeline,
+        &CancelToken::new(),
+        None,
+        |request| {
+            let expected_pcm = expected[[0, 2][legacy_seen]]
+                .iter()
+                .map(|sample| f32::from(*sample) / 32768.0)
+                .collect::<Vec<_>>();
+            assert_eq!(request.pcm, expected_pcm);
+            legacy_seen += 1;
+            Ok(Some(MeetingWindowText {
+                raw: RawTranscript {
+                    text: "synthetic".into(),
+                    languages: vec![],
+                },
+                span: 0..request.pcm.len(),
+            }))
+        },
+    );
+    assert_eq!(legacy_seen, 2);
+    let ProcessOutcome::Turned(legacy_rows) = old_outcome else {
+        panic!("legacy pass did not return turns")
+    };
+    assert_eq!(legacy_rows, rows[..2]);
+
+    let positions: Vec<_> = rows
+        .iter()
+        .map(|turn| (turn.source, turn.start_frame, turn.end_frame))
+        .collect();
+    assert_eq!(
+        positions,
+        [
+            (Source::Microphone, 0, 16_000),
+            (Source::MacAudio, 0, 64_000),
+            (Source::Microphone, 80_000, 96_000)
+        ]
+    );
+    let warnings = manifest_warnings(&saved);
+    assert_eq!(
+        warnings,
+        [Warning::Gap {
+            source: Source::Microphone,
+            from_ms: 5_010,
+            to_ms: 5_020
+        }]
+    );
+    let finished = finished_row(&saved, record_state(&warnings), &warnings, None);
+    assert_eq!(finished.duration_ms, 6_000);
+    owner.set_enabled(true);
+    store
+        .write_meeting(&finished, &rows, &saved.marker_offsets_ms(), true)
+        .unwrap();
+    let path = root.join("segmented.srt");
+    owner
+        .export_transcript(
+            &id,
+            false,
+            ExportFormat::Subtitles(SubtitleFormat::Srt),
+            &path,
+        )
+        .unwrap();
+    let subtitle = std::fs::read_to_string(path).unwrap();
+    assert!(subtitle.contains("00:00:05,000 --> 00:00:06,000"));
+    assert_eq!(store.meeting_markers(&id).unwrap(), [5_500]);
+    owner.set_enabled(false);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// The whole post-stop pass with the real models: the English fixture on both tracks, the Mac's
 /// playback starting six seconds later, through `process` into ordered, source-labelled turns and
 /// the Markdown the screen copies. Opt-in, because it loads Parakeet and Silero (Metal) from

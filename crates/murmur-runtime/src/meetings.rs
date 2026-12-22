@@ -45,7 +45,7 @@ use crate::adapters::system_audio::{self, SystemAudio};
 use crate::adapters::track::{TrackStats, host_now_ns};
 use crate::app::App;
 use crate::host::Host;
-use crate::inference::{Inference, InferenceError, MeetingWindowRequest};
+use crate::inference::{Inference, InferenceError, MeetingWindowRequest, MeetingWindowText};
 use crate::meeting_scratch::{DraftState, Manifest, Scratch, TrackInfo, wall_now_ms};
 use crate::mic_lease::{Holder, MicLease};
 use crate::platform::macos;
@@ -1030,6 +1030,7 @@ impl Meetings {
                     changed = true;
                 }
             }
+            changed |= session.manifest.checkpoint_origin();
             for (source, failed) in Source::ALL.into_iter().zip(lost) {
                 if failed && inner.machine.source_state(source) != meetings::SourceState::Failed {
                     let generation = inner.machine.generation();
@@ -1542,6 +1543,9 @@ fn finish_sealed_tracks(
         });
     }
     manifest.tracks = tracks;
+    for source in Source::ALL {
+        manifest.finalize_initial_count(source);
+    }
     manifest.align();
     for track in &mut manifest.tracks {
         track.gaps.retain_mut(|(from, to)| {
@@ -1607,99 +1611,121 @@ fn process(
     cancel: &CancelToken,
     meetings: Option<&Arc<Meetings>>,
 ) -> ProcessOutcome {
+    process_windows(scratch, manifest, pipeline, cancel, meetings, |request| {
+        inference.meeting_window(request)
+    })
+}
+
+/// One recognizer call never contains audio from two separate capture segments.
+/// The injected recognizer is also used by synthetic tests of the exact PCM requests
+/// and final timestamp/export path without opening a device or downloading models.
+fn process_windows(
+    scratch: &Scratch,
+    manifest: &Manifest,
+    pipeline: &Pipeline,
+    cancel: &CancelToken,
+    meetings: Option<&Arc<Meetings>>,
+    mut recognize: impl FnMut(MeetingWindowRequest) -> Result<Option<MeetingWindowText>, InferenceError>,
+) -> ProcessOutcome {
     let duration = manifest.duration_frames();
     if duration == 0 {
         return ProcessOutcome::Unusable(ErrorCode::AsrFailed);
     }
     let nominal = meetings::frame_at(meetings::SPLIT_NOMINAL_MS);
     let search = meetings::frame_at(meetings::SPLIT_SEARCH_MS);
-    let per_source = duration.div_ceil(nominal).max(1);
-    let total = u32::try_from(per_source.saturating_mul(2))
-        .unwrap_or(u32::MAX)
-        .max(1);
+    let estimated_windows = Source::ALL
+        .iter()
+        .flat_map(|source| manifest.segments(*source))
+        .map(|segment| segment.track.usable_frames().div_ceil(nominal))
+        .fold(0_u64, u64::saturating_add);
+    let total = u32::try_from(estimated_windows).unwrap_or(u32::MAX).max(1);
     let mut done: u32 = 0;
     let mut turns: Vec<Turn> = Vec::new();
     for source in Source::ALL {
-        let track = manifest.track(source);
-        let mut cursor = track.trim_frames;
-        // A shorter or missing source must never consume (or invalidate) its healthy peer.
-        let end = track.frames;
         let mut sequence = 0_u32;
-        while cursor < end {
-            if cancel.is_cancelled() {
-                return ProcessOutcome::Unusable(ErrorCode::Shutdown);
-            }
-            let read_to = (cursor + nominal + search).min(end);
-            let pcm = match scratch.read_frames(&manifest.id, source, cursor, read_to) {
-                Ok(pcm) => pcm,
-                Err(error) => {
-                    tracing::warn!(%error, "a meeting window could not be read");
-                    return ProcessOutcome::Unusable(ErrorCode::Storage);
-                }
-            };
-            if pcm.is_empty() {
-                break;
-            }
-            let take = meetings::split_window(&pcm).clamp(1, pcm.len());
-            let window = &pcm[..take];
-            let request = MeetingWindowRequest {
-                pcm: window.to_vec(),
-                language: pipeline.language,
-                model: pipeline.model.clone(),
-                vad: pipeline.vad.clone(),
-                vocabulary: Arc::clone(&pipeline.vocabulary),
-                cancel: cancel.clone(),
-                deadline: WINDOW_TIMEOUT,
-            };
-            match inference.meeting_window(request) {
-                Ok(Some(window)) => {
-                    let opts = FormatOptions {
-                        remove_fillers: pipeline.remove_fillers,
-                        add_final_punctuation: pipeline.final_punctuation,
-                        apply_dictionary: pipeline.apply_dictionary,
-                    };
-                    let formatted = murmur_core::text::format(
-                        &window.raw.text,
-                        pipeline.language,
-                        &opts,
-                        &pipeline.dictionary,
-                    );
-                    if !formatted.trim().is_empty() {
-                        // Disk offsets include pre-roll; displayed turns use the shared origin.
-                        let session_cursor = cursor.saturating_sub(track.trim_frames);
-                        let (start, end) = turn_interval(session_cursor, &window.span, take);
-                        turns.push(Turn {
-                            source,
-                            start_frame: start,
-                            end_frame: end,
-                            sequence,
-                            text: formatted,
-                        });
-                        sequence = sequence.saturating_add(1);
-                    }
-                }
-                Ok(None) => {}
-                Err(InferenceError::Cancelled) => {
-                    return ProcessOutcome::Unusable(ErrorCode::Shutdown);
-                }
-                Err(InferenceError::ModelMissing) => {
-                    return ProcessOutcome::Unusable(ErrorCode::ModelMissing);
-                }
-                Err(InferenceError::Audio(_)) | Err(InferenceError::Engine(_)) => {
-                    return ProcessOutcome::Unusable(ErrorCode::AsrFailed);
-                }
-                Err(_) => return ProcessOutcome::Unusable(ErrorCode::AsrTimeout),
-            }
-            cursor = cursor.saturating_add(u64::try_from(take).unwrap_or(0));
-            done = done.saturating_add(1);
-            if let Some(meetings) = meetings {
-                let mut inner = meetings.lock();
+        for segment in manifest.segments(source) {
+            let mut cursor = segment.track.trim_frames;
+            // A shorter or missing segment must never consume its healthy peer or
+            // merge it with an intentional discontinuity.
+            let end = segment.track.frames;
+            while cursor < end {
                 if cancel.is_cancelled() {
                     return ProcessOutcome::Unusable(ErrorCode::Shutdown);
                 }
-                inner.progress = Some((done, total.max(done)));
-                drop(inner);
-                meetings.notify();
+                let read_to = (cursor + nominal + search).min(end);
+                let pcm = match scratch.read_segment_frames(&manifest.id, &segment, cursor, read_to)
+                {
+                    Ok(pcm) => pcm,
+                    Err(error) => {
+                        tracing::warn!(%error, "a meeting window could not be read");
+                        return ProcessOutcome::Unusable(ErrorCode::Storage);
+                    }
+                };
+                if pcm.is_empty() {
+                    break;
+                }
+                let take = meetings::split_window(&pcm).clamp(1, pcm.len());
+                let window = &pcm[..take];
+                let request = MeetingWindowRequest {
+                    pcm: window.to_vec(),
+                    language: pipeline.language,
+                    model: pipeline.model.clone(),
+                    vad: pipeline.vad.clone(),
+                    vocabulary: Arc::clone(&pipeline.vocabulary),
+                    cancel: cancel.clone(),
+                    deadline: WINDOW_TIMEOUT,
+                };
+                match recognize(request) {
+                    Ok(Some(window)) => {
+                        let opts = FormatOptions {
+                            remove_fillers: pipeline.remove_fillers,
+                            add_final_punctuation: pipeline.final_punctuation,
+                            apply_dictionary: pipeline.apply_dictionary,
+                        };
+                        let formatted = murmur_core::text::format(
+                            &window.raw.text,
+                            pipeline.language,
+                            &opts,
+                            &pipeline.dictionary,
+                        );
+                        if !formatted.trim().is_empty() {
+                            // Disk offsets include pre-roll; each segment maps onto
+                            // the original shared clock rather than concatenation.
+                            let session_cursor = segment.session_frame(cursor);
+                            let (start, end) = turn_interval(session_cursor, &window.span, take);
+                            turns.push(Turn {
+                                source,
+                                start_frame: start,
+                                end_frame: end,
+                                sequence,
+                                text: formatted,
+                            });
+                            sequence = sequence.saturating_add(1);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(InferenceError::Cancelled) => {
+                        return ProcessOutcome::Unusable(ErrorCode::Shutdown);
+                    }
+                    Err(InferenceError::ModelMissing) => {
+                        return ProcessOutcome::Unusable(ErrorCode::ModelMissing);
+                    }
+                    Err(InferenceError::Audio(_)) | Err(InferenceError::Engine(_)) => {
+                        return ProcessOutcome::Unusable(ErrorCode::AsrFailed);
+                    }
+                    Err(_) => return ProcessOutcome::Unusable(ErrorCode::AsrTimeout),
+                }
+                cursor = cursor.saturating_add(u64::try_from(take).unwrap_or(0));
+                done = done.saturating_add(1);
+                if let Some(meetings) = meetings {
+                    let mut inner = meetings.lock();
+                    if cancel.is_cancelled() {
+                        return ProcessOutcome::Unusable(ErrorCode::Shutdown);
+                    }
+                    inner.progress = Some((done, total.max(done)));
+                    drop(inner);
+                    meetings.notify();
+                }
             }
         }
     }
@@ -1720,17 +1746,21 @@ fn process(
 fn manifest_warnings(manifest: &Manifest) -> Vec<Warning> {
     let mut warnings = manifest.warnings.clone();
     for source in Source::ALL {
-        let track = manifest.track(source);
-        if track.usable_frames() == 0 {
+        if !manifest
+            .segments(source)
+            .any(|segment| segment.track.usable_frames() > 0)
+        {
             warnings.push(Warning::SourceMissing { source });
             continue;
         }
-        for (from, to) in &track.gaps {
-            warnings.push(Warning::Gap {
-                source,
-                from_ms: meetings::ms_at_frame(*from),
-                to_ms: meetings::ms_at_frame(*to),
-            });
+        for segment in manifest.segments(source) {
+            for (from, to) in &segment.track.gaps {
+                warnings.push(Warning::Gap {
+                    source,
+                    from_ms: meetings::ms_at_frame(segment.offset_frames.saturating_add(*from)),
+                    to_ms: meetings::ms_at_frame(segment.offset_frames.saturating_add(*to)),
+                });
+            }
         }
     }
     if manifest.duration_frames() >= meetings::frame_at(meetings::MAX_CAPTURE_MS)

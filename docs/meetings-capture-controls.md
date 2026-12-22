@@ -1,8 +1,9 @@
 # Meeting pause / microphone mute: prerequisites and acceptance
 
-This branch repairs meeting microphone lease lifetime and reports hardware close
-acknowledgment, and fences a pending microphone open when its session is stopped,
-disabled, stale or timed out. It does **not** implement or expose pause, mute, or concurrent dictation.
+The preceding ownership fix (#41) repairs meeting microphone lease lifetime, reports hardware
+close acknowledgment and fences pending microphone opens. This next slice adds a durable
+scratch manifest and segment-aware **final** processing; it does **not** reopen devices,
+implement or expose pause/mute controls, or support concurrent dictation.
 
 ## Current capture audit (v0.3.0)
 
@@ -19,18 +20,35 @@ disabled, stale or timed out. It does **not** implement or expose pause, mute, o
   per source; neither handles resumed segments. `meetings/preview.rs` and final
   processing likewise assume original continuous frame coordinates.
 
-## Next bounded slice
+## Segment persistence and final reader
 
-Implement a versioned segment manifest, segment writer, and reader before any UI:
-one source, monotonic index, accepted first/last host ns, frame count, transport gaps,
-offset on the fixed original shared host time. File names derived from validated UUID,
-source, and bounded index; private 0700/0600, create-new/no symlinks. Persist intent before
-arming and admitted counts/close checkpoint on seal. Legacy one-file manifests remain
-readable. Crash recovery accepts admitted complete frames only, never reopens capture.
-Validate original continuous-audio turn/export/marker offsets exactly against baseline.
-New segment offsets remain absolute elapsed time; clip overlapping timestamps, reject
-overflow, and never send intentionally excluded intervals to ASR. The one-hour cap
-includes paused time.
+Scratch v2 is distinct from the unchanged SQLite/CLI schema. It accepts v1 legacy drafts.
+The original two filenames remain implicit segment zero. Its original later-first-callback
+origin is checkpointed once; finalized counts are explicit. Resumed files have a bounded
+per-source sequential index, first/last host ns, admitted frame count, transport gaps, and
+an offset checked against the fixed original host origin. Additional file paths are derived
+from the validated UUID/source/index, not serialized strings. Invalid overlapping or out-of-cap
+segments and link substitution are rejected. The original still-running track recovers full
+complete frames as before; finalized initial tracks and later files recover at most the
+durable admitted count, drop incomplete trailing bytes, and warn if admitted bytes are missing.
+Unknown files are ignored. Manifest replacement syncs both contents and directory entry.
+
+The final reader isolates each segment's requests and maps turns, bookmark offsets, duration and
+transport-gap warnings to the fixed shared timeline. Deliberate holes between files require no
+silence allocation or ASR request. Live preview refuses multi-segment state until its reader is
+updated. Tests use the production processing and export code with an injected deterministic
+recognizer and public synthetic samples; no physical microphone or inference quality claim.
+Do not open v2 scratch drafts in older app builds that only understand v1; downgrade can
+discard unrecognized drafts.
+
+## Remaining bounded writer and device transitions
+
+Build the additional segment writer before any UI, with 0700/0600 and create-new/no symlinks.
+Persist opening intent before arming; durably checkpoint first host clock and admitted prefix
+before an additional segment becomes eligible for reading. An uncheckpointed or unlisted
+segment's bytes must remain excluded. Finalize the previous source count before admitting
+another file for that source; never modify the original clock. Explicitly close/checkpoint
+segments on pause/mute. The one-hour cap includes paused time.
 
 Then introduce generation-fenced state transitions bound to meeting UUID, capture
 generation and transition sequence. Mute fences and closes **Murmur's own** local mic
