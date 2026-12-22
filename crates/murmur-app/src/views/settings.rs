@@ -1035,6 +1035,8 @@ fn annotations_permission_row(main: &Main, t: Tokens) -> El {
         Some(s.settings.annotations_permission_hint),
         control,
     )
+    .focusable(granted)
+    .label(s.settings.annotations_permission)
 }
 
 /// The Output tab: what happens to the text once it is transcribed.
@@ -1203,14 +1205,18 @@ fn privacy(main: &Main, t: Tokens) -> El {
             true,
         ),
     ];
-    let data = vec![ui::card_row(
-        t,
-        "settings-data-dir",
-        s.settings.data_dir,
-        main.data_dir()
-            .map(|dir| dir.display().to_string())
-            .unwrap_or_default(),
-    )];
+    let data = vec![
+        ui::card_row(
+            t,
+            "settings-data-dir",
+            s.settings.data_dir,
+            main.data_dir()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_default(),
+        )
+        .focusable(true)
+        .label(s.settings.data_dir),
+    ];
     col()
         .key("settings-tab-panel")
         .w_full()
@@ -1263,7 +1269,9 @@ fn permission_row(
             label,
             detail,
             ui::badge(t, format!("{key}-state"), state, crate::theme::Tone::Ok),
-        );
+        )
+        .focusable(true)
+        .label(label);
     }
     let control = if open_pane {
         ui::button(
@@ -1302,7 +1310,9 @@ fn about(main: &Main, t: Tokens) -> El {
     let engine = murmur_runtime::adapters::engine::ENGINE_NAME;
     let schema = main.settings().schema_version.to_string();
     let credits = vec![
-        ui::card_row(t, "about-version", s.settings.version, version),
+        ui::card_row(t, "about-version", s.settings.version, version)
+            .focusable(true)
+            .label(s.settings.version),
         ui::card_row(t, "about-engine", s.settings.engine, engine),
         ui::card_row(t, "about-schema", s.settings.schema, schema),
     ];
@@ -1438,17 +1448,20 @@ fn updates_group(main: &Main, t: Tokens) -> El {
             |main: &mut Main| main.install_update(),
         ));
     }
-    let mut rows = vec![ui::setting_row_with_icon(
-        t,
-        Some(ui::Icon::RefreshCw),
-        "settings-updates",
-        s.settings.updates.to_owned(),
-        status,
-        error,
-        None,
-        control,
-        no_press::<Main>(),
-    )];
+    let mut rows = vec![
+        ui::setting_row_with_icon(
+            t,
+            Some(ui::Icon::RefreshCw),
+            "settings-updates",
+            s.settings.updates.to_owned(),
+            status,
+            error,
+            None,
+            control,
+            no_press::<Main>(),
+        )
+        .focusable(updates.busy() && updates.info().is_none()),
+    ];
     if let Some(notes) = updates.info().and_then(|info| info.notes.clone()) {
         rows.push(
             text(notes)

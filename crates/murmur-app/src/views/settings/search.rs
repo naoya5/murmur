@@ -157,13 +157,55 @@ const ENTRIES: &[Entry] = &[
         annotations_toggle,
         "screen annotation 画面 注釈"
     ),
+    entry!(
+        Recording,
+        "settings-annotations-hotkey",
+        annotations_hotkey,
+        "annotation shortcut 注釈 キー"
+    ),
+    entry!(
+        Recording,
+        "settings-annotations-retention",
+        annotations_retention,
+        "annotation retention 画像 保存"
+    ),
+    entry!(
+        Recording,
+        "settings-annotations-permission",
+        annotations_permission,
+        "screen recording permission 画面収録 権限"
+    ),
     entry!(Recording, "settings-refine", refine, "cleanup llm 整形"),
+    entry!(
+        Recording,
+        "settings-refine-lists",
+        refine_lists,
+        "cleanup lists list 箇条書き"
+    ),
+    Entry {
+        tab: Recording,
+        key: "settings-cleanup-model",
+        label: |s| s.settings_search().cleanup_model,
+        aliases: "cleanup model 整形 モデル",
+    },
     entry!(
         Recording,
         "settings-translate",
         translate,
         "translation 翻訳"
     ),
+    entry!(
+        Recording,
+        "settings-translate-hotkey",
+        translate_hotkey,
+        "translation shortcut 翻訳 キー"
+    ),
+    Entry {
+        tab: Recording,
+        key: "settings-translate-models",
+        label: |s| s.settings_search().translation_models,
+        aliases: "translation model 翻訳 モデル",
+    },
     entry!(
         Output,
         "settings-auto-paste",
@@ -204,7 +246,13 @@ const ENTRIES: &[Entry] = &[
         Privacy,
         "settings-retention",
         retention,
-        "history retention keep days 保持期間 保存期間 履歴"
+        "retention history keep days 保持期間 保存期間 履歴"
+    ),
+    entry!(
+        Privacy,
+        "settings-retention-days",
+        days,
+        "history day count 日数"
     ),
     Entry {
         tab: Privacy,
@@ -273,8 +321,10 @@ fn matches(query: &str) -> Vec<Entry> {
                 1
             } else if en.contains(&query) || ja.contains(&query) {
                 2
-            } else if query.split_whitespace().all(|word| haystack.contains(word)) {
+            } else if entry.aliases.starts_with(&query) {
                 3
+            } else if query.split_whitespace().all(|word| haystack.contains(word)) {
+                4
             } else {
                 return None;
             };
@@ -303,6 +353,29 @@ fn destination(main: &Main, entry: Entry) -> &'static str {
         "settings-meetings-agent-access" if !main.settings().meetings_enabled => {
             "settings-meetings"
         }
+        "settings-annotations-hotkey"
+        | "settings-annotations-retention"
+        | "settings-annotations-permission"
+            if !main.settings().annotations_enabled =>
+        {
+            "settings-annotations"
+        }
+        "settings-refine-lists" | "settings-cleanup-model" if !main.settings().refine_enabled => {
+            "settings-refine"
+        }
+        "settings-translate-hotkey" | "settings-translate-models"
+            if !main.settings().translate_enabled =>
+        {
+            "settings-translate"
+        }
+        "settings-retention-days"
+            if !matches!(
+                main.settings().history_retention,
+                murmur_core::settings::HistoryRetention::Days { .. }
+            ) =>
+        {
+            "settings-retention"
+        }
         _ => entry.key,
     }
 }
@@ -312,7 +385,14 @@ fn jump(main: &mut Main, tx: &mut Tx, entry: Entry) {
     main.settings_ui.search.close();
     main.settings_ui.tab = entry.tab;
     tx.scroll_into_view_in("settings-tab-panel", key);
-    tx.focus(key, true);
+    tx.focus(
+        if key == "settings-meetings-export-folder" {
+            "settings-meetings-export-choose"
+        } else {
+            key
+        },
+        true,
+    );
 }
 
 fn open(main: &mut Main, tx: &mut Tx) {
@@ -345,7 +425,10 @@ pub(crate) fn shortcut(main: &mut Main, event: &KeyEvent, tx: &mut Tx) -> bool {
         open(main, tx);
         return true;
     }
-    if main.settings_ui.search.open && event.key == Key::Escape {
+    if main.settings_ui.search.open
+        && main.settings_ui.search.query.preedit().is_none()
+        && event.key == Key::Escape
+    {
         close(main, tx);
         return true;
     }
@@ -376,12 +459,26 @@ pub(super) fn view(main: &Main, t: Tokens) -> El {
     let s = main.t();
     let words = s.settings_search();
     let search = &main.settings_ui.search;
+    let entries = matches(&search.query.text);
     let input = TextInput::new(&search.query)
         .label(words.placeholder)
         .placeholder(words.placeholder)
         .width(None)
+        .active_descendant(
+            entries
+                .get(search.selected)
+                .map(|entry| format!("setting-result-{}", entry.key)),
+        )
         .on_edit(|main: &mut Main| &mut main.settings_ui.search.query)
-        .on_change(|main: &mut Main, _| main.settings_ui.search.selected = 0)
+        .on_change(|main: &mut Main, tx| {
+            main.settings_ui.search.selected = 0;
+            if let Some(entry) = matches(&main.settings_ui.search.query.text).first() {
+                tx.scroll_into_view_in(
+                    "settings-search-results",
+                    format!("setting-result-{}", entry.key),
+                );
+            }
+        })
         .on_key(|main: &mut Main, event, tx| {
             if main.settings_ui.search.query.preedit().is_some() {
                 return false;
@@ -414,16 +511,17 @@ pub(super) fn view(main: &Main, t: Tokens) -> El {
         .min_h(0.0)
         .gap(space::S1)
         .scroll(rune::ScrollSpec::default());
-    let entries = matches(&search.query.text);
     if entries.is_empty() {
         results = results.child(text(words.empty).font(type_::BODY).color(t.ink2));
     }
     for (index, entry) in entries.into_iter().enumerate() {
         let selected = index == search.selected;
-        let detail = if entry.key == "settings-meetings-export-folder"
-            && destination(main, entry) != entry.key
-        {
-            words.unavailable
+        let detail = if destination(main, entry) != entry.key {
+            if entry.key == "settings-meetings-export-folder" {
+                words.unavailable
+            } else {
+                words.parent_setting
+            }
         } else {
             tab_label(s, entry.tab)
         };
@@ -439,7 +537,7 @@ pub(super) fn view(main: &Main, t: Tokens) -> El {
                 .hover(t.fill_hover)
                 .focusable(true)
                 .role("button")
-                .label((entry.label)(s))
+                .label(format!("{} · {detail}", (entry.label)(s)))
                 .on_press_tx(move |main: &mut Main, tx| jump(main, tx, entry))
                 .child(
                     text((entry.label)(s))

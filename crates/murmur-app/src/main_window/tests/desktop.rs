@@ -210,6 +210,11 @@ fn settings_search_navigation_never_changes_settings() {
             screen.has("settings-search-input"),
             "IME Enter must not navigate"
         );
+        screen.key(Key::Escape);
+        assert!(
+            screen.has("settings-search-input"),
+            "IME Escape must not dismiss the search"
+        );
         screen.rt.ime(Ime::Commit("保存先".into()));
         screen.settle();
         assert!(screen.has("setting-result-settings-meetings-export-folder"));
@@ -220,14 +225,29 @@ fn settings_search_navigation_never_changes_settings() {
             screen.rt.state.settings_ui.tab,
             settings::SettingsTab::Recording
         );
+        let supported = screen
+            .rt
+            .state
+            .snapshot()
+            .and_then(|s| s.meetings.as_ref())
+            .is_some_and(|view| view.snapshot.supported);
+        #[cfg(target_os = "macos")]
+        assert!(
+            supported,
+            "Mac fixture must exercise the real enabled export destination"
+        );
+        let expected = if supported {
+            "settings-meetings-export-choose"
+        } else {
+            "settings-meetings"
+        };
         let elements = screen.rt.elements();
-        assert!(elements.iter().any(|el| {
-            matches!(
-                el.key.as_deref(),
-                Some("settings-meetings-export-choose" | "settings-meetings")
-            ) && el.focused
-                && el.focus_visible
-        }));
+        assert!(
+            elements.iter().any(|el| {
+                el.key.as_deref() == Some(expected) && el.focused && el.focus_visible
+            }),
+            "setting destination did not receive visible focus: {expected}"
+        );
         for (query, tab, key) in [
             (
                 "Markdown",
@@ -258,6 +278,46 @@ fn settings_search_navigation_never_changes_settings() {
         screen.settle();
         assert!(!screen.has("settings-search-input"));
         assert!(screen.has("settings-profiles"));
+
+        open(&mut screen);
+        screen.rt.ime(Ime::Commit("model".into()));
+        screen.settle();
+        screen.key(Key::Down);
+        screen.key(Key::Enter);
+        screen.settle();
+        assert!(
+            screen.rt.elements().iter().any(|el| {
+                el.key.as_deref() == Some("settings-unload-dropdown-trigger")
+                    && el.focused
+                    && el.focus_visible
+            }),
+            "Down then Enter must jump to the second search result"
+        );
+        assert!(
+            screen.rt.state.settings_ui.open.is_none(),
+            "navigation must not open the model dropdown"
+        );
+        open(&mut screen);
+        screen.rt.ime(Ime::Commit("アプリ別".into()));
+        screen.settle();
+        screen.press("setting-result-settings-profiles");
+        assert!(screen.has("settings-profiles"));
+        assert!(
+            !screen.has("settings-profile-add-form"),
+            "clicking the result must not enable app profiles"
+        );
+
+        open(&mut screen);
+        screen.rt.ime(Ime::Commit("data directory".into()));
+        screen.settle();
+        screen.key(Key::Enter);
+        screen.settle();
+        assert!(
+            screen.rt.elements().iter().any(|el| {
+                el.key.as_deref() == Some("settings-data-dir") && el.focused && el.focus_visible
+            }),
+            "read-only row must still be keyboard-focusable"
+        );
         assert_eq!(
             serde_json::to_value(&*screen.services.settings()).unwrap(),
             before
@@ -273,7 +333,7 @@ fn render_settings_search_fixture() {
     let out = std::path::PathBuf::from(std::env::var_os("MURMUR_DESKTOP_SHOTS").unwrap());
     for (name, size, japanese, query) in [
         ("settings-search-ja", "1040x740", true, "保存先"),
-        ("settings-search-en-minimum", "720x480", false, "retention"),
+        ("settings-search-en-minimum", "720x480", false, "model"),
         ("settings-search-ja-minimum", "720x480", true, "アプリ別"),
     ] {
         let screen = meetings_screen("search-fixture", true, japanese, SIZE);
@@ -306,4 +366,20 @@ fn render_settings_search_fixture() {
         })
         .unwrap();
     }
+}
+
+#[test]
+fn settings_search_unavailable_meetings_does_not_enable_them() {
+    let mut screen = meetings_screen("settings-find-disabled", false, true, (720.0, 480.0));
+    screen.press("nav-settings");
+    screen.press("settings-search-open");
+    screen.rt.ime(Ime::Commit("Markdown".into()));
+    screen.settle();
+    screen.key(Key::Enter);
+    screen.settle();
+    assert!(!screen.services.settings().meetings_enabled);
+    assert!(!screen.has("settings-meetings-export-folder"));
+    assert!(screen.rt.elements().iter().any(|el| {
+        el.key.as_deref() == Some("settings-meetings") && el.focused && el.focus_visible
+    }));
 }

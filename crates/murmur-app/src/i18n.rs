@@ -2081,6 +2081,9 @@ pub struct SettingsSearchText {
     pub close: &'static str,
     pub hint: &'static str,
     pub unavailable: &'static str,
+    pub parent_setting: &'static str,
+    pub cleanup_model: &'static str,
+    pub translation_models: &'static str,
 }
 
 impl Strings {
@@ -2092,7 +2095,10 @@ impl Strings {
                 empty: "一致する設定がありません",
                 close: "閉じる Esc",
                 hint: "↑ ↓ で選択 · Enter で移動",
-                unavailable: "会議の設定に移動（保存先は会議を有効にすると表示）",
+                unavailable: "会議の設定に移動（保存先は対応環境で会議を有効にすると表示）",
+                parent_setting: "この項目は現在非表示です。親設定に移動します",
+                cleanup_model: "整形モデル",
+                translation_models: "翻訳モデル",
             }
         } else {
             SettingsSearchText {
@@ -2102,6 +2108,9 @@ impl Strings {
                 close: "Close Esc",
                 hint: "↑ ↓ to select · Enter to jump",
                 unavailable: "Go to Meetings settings (save folder appears when enabled and supported)",
+                parent_setting: "This setting is currently hidden. Go to its parent setting instead.",
+                cleanup_model: "Cleanup model",
+                translation_models: "Translation models",
             }
         }
     }
