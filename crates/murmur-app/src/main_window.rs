@@ -325,6 +325,9 @@ impl Main {
         if self.tab == Tab::Meetings {
             self.library.clear();
         }
+        if self.tab == Tab::Settings {
+            self.settings_ui.search.close();
+        }
         self.meeting_records_hidden = false;
         self.tab = tab;
         self.sync_meeting_edge();
@@ -1442,6 +1445,7 @@ pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
     let t = main.tokens();
     let mut root = col()
         .key("window")
+        .on_key_preview(settings::search::shortcut)
         .w_full()
         .h_full()
         .fill(t.page())
@@ -1744,7 +1748,9 @@ fn banner_of(main: &Main) -> Option<ui::Banner> {
 /// The window's specification: a title, a size and a view. The shell attaches the services with
 /// `App::init`, which is what `AppSpec::init` cannot do (it is a plain `fn`).
 pub fn spec() -> rune::AppSpec<Main> {
-    rune::AppSpec::new("Murmur", SIZE, Main::unstarted, view)
+    let mut spec = rune::AppSpec::new("Murmur", SIZE, Main::unstarted, view);
+    spec.on_key = Some(settings::search::shortcut);
+    spec
 }
 
 #[cfg(test)]

@@ -32,6 +32,7 @@ use crate::ui::{self, Confirm, Recorded};
 use crate::updater;
 
 mod profiles;
+pub(crate) mod search;
 
 /// The value the microphone dropdown uses for "follow the system".
 const SYSTEM_DEFAULT: &str = "__system_default__";
@@ -101,6 +102,7 @@ pub struct State {
     /// The days the retention field shows before the setting is switched to "days".
     pub retention_days: u32,
     profile_bundle: rune::TextEdit,
+    pub(crate) search: search::Search,
     profile_style: murmur_core::settings::DictationStyle,
     /// The input devices, read on the first look at the Recording tab.
     devices: OnceLock<Vec<InputDevice>>,
@@ -114,6 +116,7 @@ impl Default for State {
             listening: None,
             retention_days: 30,
             profile_bundle: rune::TextEdit::default(),
+            search: search::Search::default(),
             profile_style: Default::default(),
             devices: OnceLock::new(),
         }
@@ -138,6 +141,9 @@ pub fn view(main: &Main, t: Tokens) -> El {
         s.settings.privacy_tab,
         s.settings.about,
     ];
+    if state.search.open {
+        return search::view(main, t);
+    }
     let body = match state.tab {
         SettingsTab::General => general(main, t),
         SettingsTab::Recording => recording(main, t),
@@ -151,7 +157,11 @@ pub fn view(main: &Main, t: Tokens) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(space::S3)
-        .child(ui::view_header(t, s.settings.title.to_owned(), None))
+        .child(ui::view_header(
+            t,
+            s.settings.title.to_owned(),
+            Some(search::trigger(main, t)),
+        ))
         .child(ui::tabs(
             t,
             "settings-tabs",

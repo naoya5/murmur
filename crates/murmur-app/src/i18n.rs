@@ -2072,3 +2072,37 @@ mod tests {
         ));
     }
 }
+
+/// Settings command palette copy. Aliases remain local, not user data.
+pub struct SettingsSearchText {
+    pub open: &'static str,
+    pub placeholder: &'static str,
+    pub empty: &'static str,
+    pub close: &'static str,
+    pub hint: &'static str,
+    pub unavailable: &'static str,
+}
+
+impl Strings {
+    pub fn settings_search(&self) -> SettingsSearchText {
+        if self.locale.tight() {
+            SettingsSearchText {
+                open: "設定を検索 ⌘K",
+                placeholder: "設定名やキーワードを入力",
+                empty: "一致する設定がありません",
+                close: "閉じる Esc",
+                hint: "↑ ↓ で選択 · Enter で移動",
+                unavailable: "会議の設定に移動（保存先は会議を有効にすると表示）",
+            }
+        } else {
+            SettingsSearchText {
+                open: "Find settings ⌘K",
+                placeholder: "Find a setting by name or keyword",
+                empty: "No matching settings",
+                close: "Close Esc",
+                hint: "↑ ↓ to select · Enter to jump",
+                unavailable: "Go to Meetings settings (save folder appears when enabled and supported)",
+            }
+        }
+    }
+}

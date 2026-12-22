@@ -183,3 +183,127 @@ fn desktop_navigation_and_history_search_at_minimum_size_in_both_languages() {
         assert!(!screen.text().contains("青いりんご"));
     }
 }
+
+#[test]
+fn settings_search_navigation_never_changes_settings() {
+    for japanese in [false, true] {
+        let mut screen = meetings_screen("settings-find", true, japanese, (720.0, 480.0));
+        screen.press("nav-settings");
+        let before = serde_json::to_value(&*screen.services.settings()).unwrap();
+        let open = |screen: &mut Screen| {
+            screen.rt.key(KeyEvent {
+                key: Key::Command('k'),
+                mods: rune::Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            });
+            screen.settle();
+            assert!(screen.has("settings-search-input"));
+        };
+        open(&mut screen);
+        screen
+            .rt
+            .ime(Ime::Preedit("ほぞんさき".into(), None, Vec::new()));
+        screen.key(Key::Enter);
+        assert!(
+            screen.has("settings-search-input"),
+            "IME Enter must not navigate"
+        );
+        screen.rt.ime(Ime::Commit("保存先".into()));
+        screen.settle();
+        assert!(screen.has("setting-result-settings-meetings-export-folder"));
+        screen.key(Key::Enter);
+        screen.settle();
+        assert!(!screen.has("settings-search-input"));
+        assert_eq!(
+            screen.rt.state.settings_ui.tab,
+            settings::SettingsTab::Recording
+        );
+        let elements = screen.rt.elements();
+        assert!(elements.iter().any(|el| {
+            matches!(
+                el.key.as_deref(),
+                Some("settings-meetings-export-choose" | "settings-meetings")
+            ) && el.focused
+                && el.focus_visible
+        }));
+        for (query, tab, key) in [
+            (
+                "Markdown",
+                settings::SettingsTab::Recording,
+                "settings-meetings",
+            ),
+            (
+                "保持期間",
+                settings::SettingsTab::Privacy,
+                "settings-retention",
+            ),
+            (
+                "アプリ別",
+                settings::SettingsTab::Output,
+                "settings-profiles",
+            ),
+        ] {
+            open(&mut screen);
+            screen.rt.ime(Ime::Commit(query.into()));
+            screen.settle();
+            screen.key(Key::Enter);
+            screen.settle();
+            assert_eq!(screen.rt.state.settings_ui.tab, tab);
+            assert!(screen.has(key));
+        }
+        open(&mut screen);
+        screen.key(Key::Escape);
+        screen.settle();
+        assert!(!screen.has("settings-search-input"));
+        assert!(screen.has("settings-profiles"));
+        assert_eq!(
+            serde_json::to_value(&*screen.services.settings()).unwrap(),
+            before
+        );
+    }
+}
+
+/// Synthetic native captures: no live app, recording, personal settings or paths.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "renders PNGs through the native Rune GPU window path"]
+fn render_settings_search_fixture() {
+    let out = std::path::PathBuf::from(std::env::var_os("MURMUR_DESKTOP_SHOTS").unwrap());
+    for (name, size, japanese, query) in [
+        ("settings-search-ja", "1040x740", true, "保存先"),
+        ("settings-search-en-minimum", "720x480", false, "retention"),
+        ("settings-search-ja-minimum", "720x480", true, "アプリ別"),
+    ] {
+        let screen = meetings_screen("search-fixture", true, japanese, SIZE);
+        let args = [
+            "--size".into(),
+            size.to_owned(),
+            "--theme".into(),
+            "dark".into(),
+            "--scale".into(),
+            "1.5".into(),
+            "--snap".into(),
+            out.join(format!("{name}.png")).to_str().unwrap().into(),
+            "--settle".into(),
+        ];
+        let host = Arc::downgrade(&screen._host);
+        let services = screen.services.clone();
+        rune::try_run_windows_with_args(rune::RunOptions { accessory: true }, args, move |_| {
+            let app = rune::App::new(spec())
+                .titlebar(rune::Titlebar::new(30.0))
+                .init(move || {
+                    let mut main = Main::attached(services.clone(), host.clone());
+                    main.set_tab(Tab::Settings);
+                    main.settings_ui.search.show_fixture(query);
+                    main
+                });
+            vec![rune::AnyWindowSpec::from(rune::WindowSpec::from_app(
+                "murmur-search-fixture",
+                app,
+            ))]
+        })
+        .unwrap();
+    }
+}
