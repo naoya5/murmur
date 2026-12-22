@@ -186,7 +186,7 @@ struct Session {
     mac: Option<SystemAudio>,
     manifest: Manifest,
     /// Held while the capture is live: the microphone is not available to a dictation.
-    lease: Option<MicLease>,
+    lease: Option<Arc<MicLease>>,
     started_at: Instant,
     ticking: Arc<AtomicBool>,
     ticker: Option<JoinHandle<()>>,
@@ -785,12 +785,15 @@ impl Meetings {
             }
             let mic_path = scratch.track_path(&id, Source::Microphone);
             let open = task::spawn_blocking(move || {
-                // Move the lease into the open job so a timeout cannot release it early.
+                // The actual hardware owner holds a clone until its stream is down,
+                // even when the blocking open/close job times out.
+                let lease = Arc::new(lease);
                 let mic = open_meeting_microphone(
                     MeetingMicConfig {
                         device,
                         path: mic_path,
                     },
+                    Arc::clone(&lease),
                     Box::new(|_event| {}),
                 );
                 (mic, lease)
@@ -846,7 +849,7 @@ impl Meetings {
         mac: SystemAudio,
         mut manifest: Manifest,
         generation: Generation,
-        lease: MicLease,
+        lease: Arc<MicLease>,
     ) {
         let mut inner = self.lock();
         if !inner.enabled
@@ -1456,15 +1459,22 @@ fn seal_session(
         });
         let _ = rx.recv_timeout(SEAL_TIMEOUT);
     }
-    let mic_stats = match session.mic.take() {
-        Some(mic) => mic.stop(SEAL_TIMEOUT),
-        None => TrackStats::empty(),
+    let (mic_stats, mic_closed) = match session.mic.take() {
+        Some(mic) => {
+            let sealed = mic.stop(SEAL_TIMEOUT);
+            (sealed.stats, sealed.closed)
+        }
+        None => (TrackStats::empty(), true),
     };
+    // A missing microphone closure acknowledgment is not a successful stop.
+    // Preserve admitted audio as an interrupted draft; the owner still holds its lease.
+    let reason = reason.or((!mic_closed).then_some(ErrorCode::SourceLost));
     let mac_stats = match session.mac.take() {
         Some(mac) => mac.stop(),
         None => TrackStats::empty(),
     };
-    // Both streams are down: the microphone lease goes with them.
+    // The session is finished. An unacknowledged microphone owner retains its
+    // own lease until the actual stream exits, so no competing feature can open.
     drop(session.lease.take());
     let mut manifest = session.manifest.clone();
     let mut tracks = Vec::new();

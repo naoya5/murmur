@@ -1062,8 +1062,15 @@ pub struct MeetingMicConfig {
     pub path: PathBuf,
 }
 
+/// Result of stopping one microphone segment. A sealed track is not proof the
+/// hardware owner released its stream; the coordinator must distinguish the two.
+pub(crate) struct MeetingMicStop {
+    pub(crate) stats: crate::adapters::track::TrackStats,
+    pub(crate) closed: bool,
+}
+
 /// One open meeting microphone. The cpal stream lives on the owner thread; `stop` seals the
-/// track and returns what reached the disk.
+/// track and reports whether the hardware owner acknowledged closure.
 pub struct MeetingMic {
     stop_owner: Arc<AtomicBool>,
     lost: Arc<AtomicBool>,
@@ -1109,24 +1116,28 @@ impl MeetingMic {
         self.lost.load(Ordering::Acquire)
     }
 
-    /// Closes the stream, then seals the track. Bounded: a stuck device call cannot hang the
-    /// session.
-    pub fn stop(mut self, timeout: Duration) -> crate::adapters::track::TrackStats {
+    /// Fences input, waits for a hardware-owner acknowledgment, then seals the track.
+    /// A timeout detaches the owner without freeing its microphone lease.
+    pub(crate) fn stop(mut self, timeout: Duration) -> MeetingMicStop {
         self.stop_inner(timeout)
     }
 
-    fn stop_inner(&mut self, timeout: Duration) -> crate::adapters::track::TrackStats {
+    fn stop_inner(&mut self, timeout: Duration) -> MeetingMicStop {
+        self.stop_input();
         self.stop_owner.store(true, Ordering::Release);
-        if let Some(owner) = self.owner.take() {
-            owner.thread().unpark();
-            if self.owner_done.recv_timeout(MEETING_CLOSE_TIMEOUT).is_ok() {
-                let _ = owner.join();
-            }
-        }
-        match self.track.take() {
+        let closed = self.owner.take().is_some_and(|owner| {
+            wait_for_meeting_owner(owner, &self.owner_done, MEETING_CLOSE_TIMEOUT)
+        });
+        let mut stats = match self.track.take() {
             Some(track) => track.stop(timeout),
             None => crate::adapters::track::TrackStats::empty(),
+        };
+        if !closed {
+            stats.error.get_or_insert_with(|| {
+                "meeting microphone owner did not acknowledge closure".into()
+            });
         }
+        MeetingMicStop { stats, closed }
     }
 }
 
@@ -1139,8 +1150,9 @@ impl Drop for MeetingMic {
 }
 
 /// Opens the microphone for a meeting. Does not check permissions (the coordinator does, G8).
-pub fn open_meeting_microphone(
+pub(crate) fn open_meeting_microphone(
     cfg: MeetingMicConfig,
+    lease: Arc<crate::mic_lease::MicLease>,
     on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
 ) -> Result<MeetingMic, AudioError> {
     use crate::adapters::track::Track;
@@ -1156,8 +1168,9 @@ pub fn open_meeting_microphone(
         thread::Builder::new()
             .name("murmur-meeting-mic".into())
             .spawn(move || {
-                meeting_mic_owner(device, path, &stop_owner, &lost, &open_tx, on_event);
-                let _ = done_tx.send(());
+                meeting_owner_with_lease(lease, done_tx, || {
+                    meeting_mic_owner(device, path, &stop_owner, &lost, &open_tx, on_event);
+                });
             })
             .map_err(|e| AudioError::Device(e.to_string()))?
     };
@@ -1183,6 +1196,32 @@ pub fn open_meeting_microphone(
             owner.thread().unpark();
             Err(AudioError::OpenTimeout)
         }
+    }
+}
+
+/// The owner itself holds the lease from before device open until the stream has
+/// been dropped. Closing the controller or timing out the join cannot release it.
+fn meeting_owner_with_lease(
+    lease: Arc<crate::mic_lease::MicLease>,
+    done: mpsc::Sender<()>,
+    run: impl FnOnce(),
+) {
+    run();
+    drop(lease);
+    let _ = done.send(());
+}
+
+fn wait_for_meeting_owner(
+    owner: JoinHandle<()>,
+    done: &mpsc::Receiver<()>,
+    timeout: Duration,
+) -> bool {
+    owner.thread().unpark();
+    if done.recv_timeout(timeout).is_ok() {
+        owner.join().is_ok()
+    } else {
+        // Dropping the handle does not terminate the owner. Its lease remains alive.
+        false
     }
 }
 
@@ -1237,6 +1276,11 @@ fn meeting_mic_owner(
                 return;
             }
         };
+    // Device calls can return after the caller's open timeout. Do not start a stream
+    // when an already observed timeout cancelled its owner.
+    if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
     if let Err(error) = stream.play() {
         let _ = open_tx.send(Err(device_err(&error)));
         return;
@@ -1762,6 +1806,69 @@ mod tests {
         );
         assert!(matches!(result, Err(AudioError::Io(_))));
         assert!(!dir.join("rec.pcm").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn meeting_owner_timeout_keeps_microphone_reserved_until_actual_exit() {
+        use crate::mic_lease::{Holder, MicArbiter};
+        let arbiter = MicArbiter::new();
+        let lease = Arc::new(arbiter.try_acquire(Holder::Meeting).unwrap());
+        let held = Arc::clone(&lease);
+        let (started_tx, started) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let owner = thread::spawn(move || {
+            meeting_owner_with_lease(held, done_tx, || {
+                started_tx.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The coordinator's stop has expired and its session is gone.
+        assert!(!wait_for_meeting_owner(owner, &done, Duration::ZERO));
+        drop(lease);
+        assert_eq!(arbiter.current(), Some(Holder::Meeting));
+        assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+        release_tx.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(arbiter.try_acquire(Holder::Dictation).is_some());
+    }
+
+    #[test]
+    fn meeting_owner_acknowledges_exit_after_releasing_its_lease() {
+        use crate::mic_lease::{Holder, MicArbiter};
+        let arbiter = MicArbiter::new();
+        let lease = Arc::new(arbiter.try_acquire(Holder::Meeting).unwrap());
+        let (done_tx, done) = mpsc::channel();
+        let owner = thread::spawn(move || meeting_owner_with_lease(lease, done_tx, || {}));
+        assert!(wait_for_meeting_owner(owner, &done, Duration::from_secs(5)));
+        assert_eq!(arbiter.current(), None);
+    }
+
+    #[test]
+    fn meeting_stop_seals_admitted_audio_but_reports_missing_ack() {
+        use crate::adapters::track::Track;
+        let dir = temp_dir("meeting-close");
+        let (mut producer, track) =
+            Track::open(dir.join("mic.pcm"), 16_000, 1, Box::new(|_| {})).unwrap();
+        producer.push(&[0.25; 160], 1_000_000_000);
+        let (done_tx, owner_done) = mpsc::channel();
+        // Model an owner failure that disconnects without acknowledging closure.
+        let owner = thread::spawn(move || drop(done_tx));
+        let mic = MeetingMic {
+            stop_owner: Arc::default(),
+            lost: Arc::default(),
+            owner: Some(owner),
+            owner_done,
+            track: Some(track),
+            rate: 16_000,
+            channels: 1,
+        };
+        let sealed = mic.stop(Duration::from_secs(5));
+        assert!(!sealed.closed);
+        assert_eq!(sealed.stats.frames, 160);
+        assert!(sealed.stats.error.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 
