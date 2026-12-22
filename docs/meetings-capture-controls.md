@@ -116,3 +116,42 @@ continues, click Resume and wait for Recording, speak again and Stop. Compare so
 labels/absolute timestamps; also Stop while Resuming and while muted, and test permission
 denial/route change. Verify preview remains explicitly disabled and no personal audio
 is touched. No physical recording tests are implied by synthetic owner/PCM regressions.
+
+## System audio lifecycle prerequisite (no all-source Pause button yet)
+
+The playback opener now has its own generation-bound cancellation fence, independent
+of microphone mute. Cancellation is checked between HAL setup calls and before probe
+or recording admission. A HAL call already executing cannot be interrupted by an
+atomic flag; the still-running owner remains reserved. Start, Stop, disable, a stale
+generation and the outer open timeout cannot authorize late capture.
+
+Stop fences callbacks immediately, waits at most five seconds for the private HAL
+close worker, and separately seals the admitted PCM with the existing converter
+deadline. Require successful status from DeviceStop, DestroyIOProcID, DestroyAggregate,
+and DestroyProcessTap (skipping resources never acquired). An error or timeout is
+not an acknowledgement; an otherwise usable prefix remains an interrupted draft.
+DestroyIOProcID failure or a registration without a usable returned ID keeps the
+fenced callback Box allocated until process exit, rather than freeing potentially
+HAL-owned user data. Only one process-local tap attempt is admitted at a time;
+a failed teardown quarantines the reservation until restart. A late successful
+close after timeout can release the reservation but cannot relabel the interrupted
+record as a success. A failed worker launch likewise leaves the fenced owner
+quarantined. No permissions are requested by these regression tests.
+
+Apple documents that aggregate destruction itself can complete asynchronously
+after a successful return; the close acknowledgement here is specifically successful
+I/O stop, IOProc removal, aggregate destroy request and tap destruction, not proof
+that an asynchronous aggregate object already disappeared from the device list.
+See [AudioDeviceStop](https://developer.apple.com/documentation/coreaudio/audiodevicestop(_:_:)),
+[AudioDeviceDestroyIOProcID](https://developer.apple.com/documentation/coreaudio/audiodevicedestroyioprocid(_:_:)),
+[AudioHardwareDestroyAggregateDevice](https://developer.apple.com/documentation/coreaudio/audiohardwaredestroyaggregatedevice(_:)),
+and [AudioHardwareDestroyProcessTap](https://developer.apple.com/documentation/coreaudio/audiohardwaredestroyprocesstap(_:)).
+Real device-close behavior remains a manual Mac acceptance requirement.
+
+All-source Pause/Resume remains deliberately hidden. Unlike the microphone,
+a new process tap may deliver silent buffers when authorization is refused.
+The existing initial consent flow verifies the tap using an audible, known signal;
+a resumed source must not silently replay that signal or pretend silent buffers
+prove permission. Future work needs an explicit user-authorized verification
+flow for Resume, source-symmetric durable reservations/checkpoints, atomic
+both-source admission, and generation-fenced pause status across every surface.

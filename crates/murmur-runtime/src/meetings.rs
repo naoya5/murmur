@@ -43,7 +43,7 @@ use crate::adapters::audio::{
     MeetingMic, MeetingMicConfig, open_meeting_microphone, open_meeting_microphone_disarmed,
 };
 use crate::adapters::store::{MeetingRow, Store, StoreError, TurnRow};
-use crate::adapters::system_audio::{self, SystemAudio};
+use crate::adapters::system_audio::{self, SystemAudio, SystemAudioStop};
 use crate::adapters::track::{TrackStats, host_now_ns};
 use crate::app::App;
 use crate::host::Host;
@@ -265,6 +265,8 @@ struct Inner {
     session: Option<Session>,
     /// The current start's input-admission fence, shared with its eventual device owner.
     opening_mic: Option<(Generation, Arc<AtomicBool>)>,
+    /// Separate from the mic fence: intentionally muting the mic must not stop Mac audio.
+    opening_mac: Option<(Generation, Arc<AtomicBool>)>,
     processing: Option<CancelToken>,
     worker: Option<JoinHandle<()>>,
     notes: Option<notes::Attempt>,
@@ -309,6 +311,7 @@ impl Meetings {
                 interrupted: 0,
                 session: None,
                 opening_mic: None,
+                opening_mac: None,
                 processing: None,
                 worker: None,
                 notes: None,
@@ -385,6 +388,9 @@ impl Meetings {
             }
             inner.enabled = enabled;
             if !enabled && let Some((_, stop)) = inner.opening_mic.take() {
+                stop.store(true, Ordering::Release);
+            }
+            if !enabled && let Some((_, stop)) = inner.opening_mac.take() {
                 stop.store(true, Ordering::Release);
             }
             if !enabled && let Some(session) = inner.session.as_ref() {
@@ -812,6 +818,8 @@ impl Meetings {
         let generation = inner.machine.generation();
         let stop_owner = Arc::new(AtomicBool::new(false));
         inner.opening_mic = Some((generation, Arc::clone(&stop_owner)));
+        let stop_tap = Arc::new(AtomicBool::new(false));
+        inner.opening_mac = Some((generation, Arc::clone(&stop_tap)));
         inner.started_at_epoch_ms = started_at_ms;
         inner.levels = [0.0, 0.0];
         inner.progress = None;
@@ -847,17 +855,19 @@ impl Meetings {
             }
             let mac_path = scratch.track_path(&id, Source::MacAudio);
             let check = Arc::clone(&arc);
+            let tap_fence = Arc::clone(&stop_tap);
             let mac = tokio::time::timeout(
                 OPEN_TIMEOUT + Duration::from_secs(5),
                 task::spawn_blocking(move || {
                     let tone_path = mac_path.with_file_name("output-check.wav");
-                    let mac = SystemAudio::open(mac_path).ok()?;
+                    let mac = SystemAudio::open_fenced(mac_path, tap_fence).ok()?;
                     mac.verify_output(&tone_path, || !check.is_starting(generation))
                         .then_some(mac)
                 }),
             )
             .await;
             let Ok(Ok(Some(mac))) = mac else {
+                stop_tap.store(true, Ordering::Release);
                 arc.fail_start(&id, generation, ErrorCode::SystemAudioUnavailable);
                 return;
             };
@@ -926,6 +936,14 @@ impl Meetings {
         {
             stop.store(true, Ordering::Release);
         }
+        if inner
+            .opening_mac
+            .as_ref()
+            .is_some_and(|(attempt, _)| *attempt == generation)
+            && let Some((_, stop)) = inner.opening_mac.take()
+        {
+            stop.store(true, Ordering::Release);
+        }
         drop(inner);
         let _ = self.scratch.delete(id);
         let mut inner = self.lock();
@@ -966,6 +984,9 @@ impl Meetings {
             || !inner.opening_mic.as_ref().is_some_and(|(attempt, stop)| {
                 *attempt == generation && !stop.load(Ordering::Acquire)
             })
+            || !inner.opening_mac.as_ref().is_some_and(|(attempt, stop)| {
+                *attempt == generation && !stop.load(Ordering::Acquire)
+            })
         {
             drop(inner);
             let _ = mic.stop(SEAL_TIMEOUT);
@@ -990,6 +1011,7 @@ impl Meetings {
             return;
         }
         inner.opening_mic = None;
+        inner.opening_mac = None;
         inner.started_at_epoch_ms = manifest.started_at_ms;
         mac.arm();
         for source in Source::ALL {
@@ -1407,6 +1429,9 @@ impl Meetings {
                 return;
             }
             if let Some((_, stop)) = inner.opening_mic.take() {
+                stop.store(true, Ordering::Release);
+            }
+            if let Some((_, stop)) = inner.opening_mac.take() {
                 stop.store(true, Ordering::Release);
             }
             if matches!(inner.machine.state(), State::Starting | State::Recording) {
@@ -1849,7 +1874,7 @@ fn seal_session(
         }
     }
     let mac_stats = match session.mac.take() {
-        Some(mac) => mac.stop(),
+        Some(mac) => mac_seal_stats(mac.stop_with_ack(), &mut reason),
         None => TrackStats::empty(),
     };
     drop(session.lease.take());
@@ -1859,6 +1884,18 @@ fn seal_session(
         return FinishOutcome::Empty;
     }
     finish_session_tracks(scratch, session.manifest, mic, mac_stats, reason)
+}
+
+/// A usable PCM prefix does not imply that HAL released its capture. Keep
+/// that prefix explicitly interrupted rather than publish a successful stop.
+fn mac_seal_stats(mut sealed: SystemAudioStop, reason: &mut Option<ErrorCode>) -> TrackStats {
+    if !sealed.closed {
+        *reason = reason.or(Some(ErrorCode::SourceLost));
+        if sealed.stats.error.is_none() {
+            sealed.stats.error = Some("system audio close was not acknowledged".into());
+        }
+    }
+    sealed.stats
 }
 
 #[cfg(test)]

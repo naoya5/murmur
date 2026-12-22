@@ -510,6 +510,7 @@ fn stop_fences_pending_mic_owner_without_waiting_for_device_open() {
     let (owner, _) = coordinator(&root, true);
     owner.set_enabled(true);
     let stop = Arc::new(AtomicBool::new(false));
+    let stop_mac = Arc::new(AtomicBool::new(false));
     let generation = {
         let mut inner = owner.lock();
         let old = inner.machine.generation();
@@ -525,6 +526,7 @@ fn stop_fences_pending_mic_owner_without_waiting_for_device_open() {
             .unwrap();
         let generation = inner.machine.generation();
         inner.opening_mic = Some((generation, Arc::clone(&stop)));
+        inner.opening_mac = Some((generation, Arc::clone(&stop_mac)));
         generation
     };
     // An old startup error must not fence the newer pending owner.
@@ -534,9 +536,12 @@ fn stop_fences_pending_mic_owner_without_waiting_for_device_open() {
         ErrorCode::Shutdown,
     );
     assert!(!stop.load(Ordering::Acquire));
+    assert!(!stop_mac.load(Ordering::Acquire));
     owner.stop();
     assert!(stop.load(Ordering::Acquire));
+    assert!(stop_mac.load(Ordering::Acquire));
     assert!(owner.lock().opening_mic.is_none());
+    assert!(owner.lock().opening_mac.is_none());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -578,6 +583,52 @@ fn unacknowledged_mic_closure_persists_usable_capture_as_interrupted_draft() {
         warning,
         Warning::SourceLost {
             source: Source::Microphone,
+            ..
+        }
+    )));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn unacknowledged_mac_closure_persists_usable_prefix_as_interrupted_draft() {
+    let root = temp_root("unacknowledged-mac-close");
+    let scratch = Scratch::new(root.join("meetings"));
+    let id = uuid::Uuid::new_v4().to_string();
+    let manifest = draft(&scratch, &id, wall_now_ms(), 0);
+    write_track(&scratch, &id, Source::MacAudio, &[123; 160]);
+    let mut reason = None;
+    let stats = mac_seal_stats(
+        SystemAudioStop {
+            closed: false,
+            stats: TrackStats {
+                frames: 160,
+                first_host_ns: 1_000_000_000,
+                last_host_ns: 1_010_000_000,
+                ..TrackStats::empty()
+            },
+        },
+        &mut reason,
+    );
+    let outcome = finish_sealed_tracks(&scratch, manifest, None, stats, reason);
+    assert!(matches!(
+        outcome,
+        FinishOutcome::Draft {
+            code: ErrorCode::SourceLost,
+            ..
+        }
+    ));
+    let saved = scratch.read(&id).unwrap();
+    assert_eq!(saved.state, DraftState::Interrupted);
+    assert_eq!(
+        saved.stop_reason.as_deref(),
+        Some(ErrorCode::SourceLost.code())
+    );
+    assert!(saved.usable());
+    assert_eq!(saved.track(Source::MacAudio).frames, 160);
+    assert!(saved.warnings.iter().any(|warning| matches!(
+        warning,
+        Warning::SourceLost {
+            source: Source::MacAudio,
             ..
         }
     )));
