@@ -2230,13 +2230,20 @@ async fn open_microphone(
         spool_path,
         tap,
     };
+    let open_cancel = owner.cancel.clone();
     let job = task::spawn_blocking(move || {
         Recorder::start_with_lease(cfg, on_event, owner.lease, owner.cancel)
     });
     match tokio::time::timeout(OPEN_TIMEOUT + Duration::from_millis(500), job).await {
         Ok(Ok(Ok(recorder))) => Ok(recorder),
         Ok(Ok(Err(AudioError::NoDevice))) => Err(CaptureError::NoDevice),
-        Ok(Ok(Err(AudioError::OpenTimeout))) | Err(_) => Err(CaptureError::OpenTimeout),
+        Ok(Ok(Err(AudioError::OpenTimeout))) | Err(_) => {
+            // The blocking job may start late or still be in an OS call. Revoke its
+            // admission immediately, rather than waiting for the controller to handle
+            // the failed-open message. The owner itself still retains the lease.
+            open_cancel.cancel();
+            Err(CaptureError::OpenTimeout)
+        }
         Ok(Ok(Err(_))) | Ok(Err(_)) => Err(CaptureError::DeviceError),
     }
 }
