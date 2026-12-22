@@ -128,7 +128,8 @@ generation and the outer open timeout cannot authorize late capture.
 Stop fences callbacks immediately, waits at most five seconds for the private HAL
 close worker, and separately seals the admitted PCM with the existing converter
 deadline. Require successful status from DeviceStop, DestroyIOProcID, DestroyAggregate,
-and DestroyProcessTap (skipping resources never acquired). An error or timeout is
+and DestroyProcessTap (skipping resources never acquired). Stop is required even
+if the preceding Start call was attempted but returned an error. An error or timeout is
 not an acknowledgement; an otherwise usable prefix remains an interrupted draft.
 A DeviceStop or DestroyIOProcID failure, or registration without a usable returned ID, keeps the
 fenced callback Box allocated until process exit, rather than freeing potentially

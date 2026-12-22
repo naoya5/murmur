@@ -148,7 +148,7 @@ struct Hardware {
     tap: AudioObjectID,
     io_proc: objc2_core_audio::AudioDeviceIOProcID,
     client: *mut ClientData,
-    started: bool,
+    start_attempted: bool,
     /// The create call was made but returned no usable IOProc ID. No API proof
     /// exists that a callback registered by that failed call is gone.
     proc_uncertain: bool,
@@ -236,13 +236,14 @@ impl Hardware {
     fn close_with(mut self, mut call: impl FnMut(&Self, CloseStep) -> i32) -> bool {
         self.gate.fence();
         self.reservation.quarantine();
-        let (ack, callback_quiesced) = ack_steps(self.started, self.io_proc.is_some(), |step| {
-            let status = call(&self, step);
-            if status != 0 {
-                tracing::warn!(?step, status, "system audio teardown not acknowledged");
-            }
-            status
-        });
+        let (ack, callback_quiesced) =
+            ack_steps(self.start_attempted, self.io_proc.is_some(), |step| {
+                let status = call(&self, step);
+                if status != 0 {
+                    tracing::warn!(?step, status, "system audio teardown not acknowledged");
+                }
+                status
+            });
         if callback_quiesced && !self.proc_uncertain && !self.client.is_null() {
             // SAFETY: I/O stop and IOProc destruction both acknowledged (or
             // not acquired). On failure intentionally quarantine the one fenced
@@ -342,7 +343,7 @@ impl SystemAudio {
             aggregate,
             io_proc: None,
             client: std::ptr::null_mut(),
-            started: false,
+            start_attempted: false,
             proc_uncertain: false,
             reservation,
             gate: Arc::clone(&gate),
@@ -396,8 +397,10 @@ impl SystemAudio {
             let _ = hardware.close();
             return Err(SystemAudioError::Cancelled);
         }
+        // A failed Start call is not proof it performed no partial work.
+        // Require a Stop acknowledgement even in that failure path.
+        hardware.start_attempted = true;
         let status = unsafe { AudioDeviceStart(aggregate, hardware.io_proc) };
-        hardware.started = status == 0;
         if status != 0 {
             let _ = hardware.close();
             return Err(SystemAudioError::Start);
@@ -1002,7 +1005,7 @@ mod tests {
             aggregate: 2,
             io_proc: Some(io_proc_callback),
             client,
-            started: true,
+            start_attempted: true,
             proc_uncertain: false,
             reservation: TapReservation::acquire(&BUSY).expect("fake owner"),
             gate: Arc::clone(&gate),
