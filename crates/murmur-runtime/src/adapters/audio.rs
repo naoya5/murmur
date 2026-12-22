@@ -1091,6 +1091,7 @@ impl MeetingMic {
     }
 
     pub(crate) fn stop_input(&self) {
+        self.stop_owner.store(true, Ordering::Release);
         if let Some(track) = &self.track {
             track.stop_input();
         }
@@ -1153,10 +1154,13 @@ impl Drop for MeetingMic {
 pub(crate) fn open_meeting_microphone(
     cfg: MeetingMicConfig,
     lease: Arc<crate::mic_lease::MicLease>,
+    stop_owner: Arc<AtomicBool>,
     on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
 ) -> Result<MeetingMic, AudioError> {
     use crate::adapters::track::Track;
-    let stop_owner = Arc::new(AtomicBool::new(false));
+    if stop_owner.load(Ordering::Acquire) {
+        return Err(AudioError::OpenTimeout);
+    }
     let lost = Arc::new(AtomicBool::new(false));
     let (open_tx, open_rx) = mpsc::channel::<Result<(Track, u32, usize), AudioError>>();
     let (done_tx, done) = mpsc::channel::<()>();
@@ -1235,6 +1239,9 @@ fn meeting_mic_owner(
     on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
 ) {
     use crate::adapters::track::Track;
+    if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
     let host = cpal::default_host();
     let selected = match select_device(&host, device.as_deref()) {
         Ok(device) => device,
@@ -1243,6 +1250,9 @@ fn meeting_mic_owner(
             return;
         }
     };
+    if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
     let supported = match selected.default_input_config() {
         Ok(supported) => supported,
         Err(error) => {
@@ -1257,6 +1267,9 @@ fn meeting_mic_owner(
         let _ = open_tx.send(Err(AudioError::Device("device reports no channels".into())));
         return;
     }
+    if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
     let config = supported.config();
     // The track's events are forwarded through a channel-free closure: the level meter is the
     // only producer, on the converter thread.
@@ -1267,15 +1280,25 @@ fn meeting_mic_owner(
             return;
         }
     };
+    if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
     let lost_flag = Arc::clone(lost);
-    let stream =
-        match build_meeting_stream(&selected, config, format, channels, producer, lost_flag) {
-            Ok(stream) => stream,
-            Err(error) => {
-                let _ = open_tx.send(Err(device_err(&error)));
-                return;
-            }
-        };
+    let stream = match build_meeting_stream(
+        &selected,
+        config,
+        format,
+        channels,
+        producer,
+        lost_flag,
+        Arc::clone(stop_owner),
+    ) {
+        Ok(stream) => stream,
+        Err(error) => {
+            let _ = open_tx.send(Err(device_err(&error)));
+            return;
+        }
+    };
     // Device calls can return after the caller's open timeout. Do not start a stream
     // when an already observed timeout cancelled its owner.
     if stop_owner.load(Ordering::Acquire) {
@@ -1283,6 +1306,9 @@ fn meeting_mic_owner(
     }
     if let Err(error) = stream.play() {
         let _ = open_tx.send(Err(device_err(&error)));
+        return;
+    }
+    if stop_owner.load(Ordering::Acquire) {
         return;
     }
     if open_tx.send(Ok((track, rate, channels))).is_err() {
@@ -1295,6 +1321,24 @@ fn meeting_mic_owner(
     drop(stream);
 }
 
+/// Gate each callback block even if a device call returns after startup cancelled.
+/// This is an admission fence, not proof that the OS stream itself has closed.
+fn push_meeting_samples(
+    producer: &mut crate::adapters::track::Producer,
+    samples: &[f32],
+    channels: usize,
+    stop_owner: &AtomicBool,
+    host_ns: u64,
+) {
+    if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
+    let frames = samples.len() / channels.max(1);
+    if frames > 0 {
+        producer.push(&samples[..frames * channels.max(1)], host_ns);
+    }
+}
+
 /// The stream whose callback pushes into the meeting track.
 fn build_meeting_stream(
     device: &cpal::Device,
@@ -1303,17 +1347,16 @@ fn build_meeting_stream(
     channels: usize,
     mut producer: crate::adapters::track::Producer,
     lost: Arc<AtomicBool>,
+    stop_owner: Arc<AtomicBool>,
 ) -> Result<Stream, cpal::Error> {
     use crate::adapters::track::host_now_ns;
     let error_callback = move |_e: cpal::Error| {
         lost.store(true, Ordering::Release);
     };
     // Real-time callback: one host clock read, one lock-free push.
+    let cancelled = Arc::clone(&stop_owner);
     let push = move |producer: &mut crate::adapters::track::Producer, samples: &[f32]| {
-        let frames = samples.len() / channels.max(1);
-        if frames > 0 {
-            producer.push(&samples[..frames * channels.max(1)], host_now_ns());
-        }
+        push_meeting_samples(producer, samples, channels, &cancelled, host_now_ns());
     };
     match format {
         SampleFormat::F32 => device.build_input_stream(
@@ -1329,6 +1372,9 @@ fn build_meeting_stream(
                     // A stack buffer, as the dictation recorder does: no allocation here.
                     let mut buffer = [0.0_f32; 1024];
                     for chunk in data.chunks(buffer.len()) {
+                        if stop_owner.load(Ordering::Acquire) {
+                            return;
+                        }
                         for (dst, src) in buffer.iter_mut().zip(chunk) {
                             *dst = f32::from(*src);
                         }
@@ -1806,6 +1852,50 @@ mod tests {
         );
         assert!(matches!(result, Err(AudioError::Io(_))));
         assert!(!dir.join("rec.pcm").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelled_meeting_callback_does_not_admit_any_more_pcm() {
+        use crate::adapters::track::Track;
+        let dir = temp_dir("meeting-cancelled-callback");
+        let path = dir.join("mic.pcm");
+        let (mut producer, track) = Track::open(path.clone(), 16_000, 1, Box::new(|_| {})).unwrap();
+        let fence = AtomicBool::new(false);
+        push_meeting_samples(&mut producer, &[0.25; 160], 1, &fence, 1_000_000_000);
+        fence.store(true, Ordering::Release);
+        push_meeting_samples(&mut producer, &[-0.75; 160], 1, &fence, 1_010_000_000);
+        let stats = track.stop(Duration::from_secs(5));
+        assert_eq!(stats.frames, 160);
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes.len(), 320);
+        assert!(
+            bytes
+                .chunks_exact(2)
+                .all(|pair| i16::from_le_bytes([pair[0], pair[1]]) > 0)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelled_meeting_open_does_not_create_track_or_hold_lease() {
+        use crate::mic_lease::{Holder, MicArbiter};
+        let arbiter = MicArbiter::new();
+        let lease = Arc::new(arbiter.try_acquire(Holder::Meeting).unwrap());
+        let dir = temp_dir("meeting-cancelled-open");
+        let path = dir.join("mic.pcm");
+        let result = open_meeting_microphone(
+            MeetingMicConfig {
+                device: None,
+                path: path.clone(),
+            },
+            lease,
+            Arc::new(AtomicBool::new(true)),
+            Box::new(|_| {}),
+        );
+        assert!(matches!(result, Err(AudioError::OpenTimeout)));
+        assert!(!path.exists());
+        assert_eq!(arbiter.current(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

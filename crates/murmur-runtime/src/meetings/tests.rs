@@ -503,6 +503,86 @@ fn live_status_is_private_and_a_stale_menu_cannot_stop_a_new_recording() {
 }
 
 #[test]
+fn stop_fences_pending_mic_owner_without_waiting_for_device_open() {
+    let root = temp_root("open-fence");
+    let (owner, _) = coordinator(&root, true);
+    owner.set_enabled(true);
+    let stop = Arc::new(AtomicBool::new(false));
+    let generation = {
+        let mut inner = owner.lock();
+        let old = inner.machine.generation();
+        inner
+            .machine
+            .step(
+                old,
+                meetings::Event::Start {
+                    id: MeetingId(1),
+                    now_ms: 1_000,
+                },
+            )
+            .unwrap();
+        let generation = inner.machine.generation();
+        inner.opening_mic = Some((generation, Arc::clone(&stop)));
+        generation
+    };
+    // An old startup error must not fence the newer pending owner.
+    owner.fail_start(
+        &uuid::Uuid::new_v4().to_string(),
+        Generation(generation.0.wrapping_sub(1)),
+        ErrorCode::Shutdown,
+    );
+    assert!(!stop.load(Ordering::Acquire));
+    owner.stop();
+    assert!(stop.load(Ordering::Acquire));
+    assert!(owner.lock().opening_mic.is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn unacknowledged_mic_closure_persists_usable_capture_as_interrupted_draft() {
+    use crate::adapters::audio::MeetingMicStop;
+    let root = temp_root("unacknowledged-close");
+    let scratch = Scratch::new(root.join("meetings"));
+    let id = uuid::Uuid::new_v4().to_string();
+    let manifest = draft(&scratch, &id, wall_now_ms(), 0);
+    write_track(&scratch, &id, Source::Microphone, &[123; 160]);
+    let mic = MeetingMicStop {
+        closed: false,
+        stats: TrackStats {
+            frames: 160,
+            first_host_ns: 1_000_000_000,
+            last_host_ns: 1_010_000_000,
+            error: Some("owner did not acknowledge".into()),
+            ..TrackStats::empty()
+        },
+    };
+    let outcome = finish_sealed_tracks(&scratch, manifest, Some(mic), TrackStats::empty(), None);
+    assert!(matches!(
+        outcome,
+        FinishOutcome::Draft {
+            code: ErrorCode::SourceLost,
+            ..
+        }
+    ));
+    let saved = scratch.read(&id).unwrap();
+    assert_eq!(saved.state, DraftState::Interrupted);
+    assert_eq!(
+        saved.stop_reason.as_deref(),
+        Some(ErrorCode::SourceLost.code())
+    );
+    assert!(saved.usable());
+    assert_eq!(saved.track(Source::Microphone).frames, 160);
+    assert!(saved.warnings.iter().any(|warning| matches!(
+        warning,
+        Warning::SourceLost {
+            source: Source::Microphone,
+            ..
+        }
+    )));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn stopping_when_nothing_runs_changes_nothing() {
     let root = temp_root("stop-idle");
     let (meetings, _store) = coordinator(&root, true);

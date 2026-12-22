@@ -208,6 +208,8 @@ struct Inner {
     notice: Option<Notice>,
     interrupted: u32,
     session: Option<Session>,
+    /// The current start's input-admission fence, shared with its eventual device owner.
+    opening_mic: Option<(Generation, Arc<AtomicBool>)>,
     processing: Option<CancelToken>,
     worker: Option<JoinHandle<()>>,
     notes: Option<notes::Attempt>,
@@ -251,6 +253,7 @@ impl Meetings {
                 notice: None,
                 interrupted: 0,
                 session: None,
+                opening_mic: None,
                 processing: None,
                 worker: None,
                 notes: None,
@@ -326,6 +329,9 @@ impl Meetings {
                 return;
             }
             inner.enabled = enabled;
+            if !enabled && let Some((_, stop)) = inner.opening_mic.take() {
+                stop.store(true, Ordering::Release);
+            }
             inner.supported
         };
         if enabled {
@@ -724,6 +730,8 @@ impl Meetings {
         };
         inner.pipeline = Some(pipeline);
         let generation = inner.machine.generation();
+        let stop_owner = Arc::new(AtomicBool::new(false));
+        inner.opening_mic = Some((generation, Arc::clone(&stop_owner)));
         inner.started_at_epoch_ms = started_at_ms;
         inner.levels = [0.0, 0.0];
         inner.progress = None;
@@ -784,16 +792,24 @@ impl Meetings {
                 return;
             }
             let mic_path = scratch.track_path(&id, Source::Microphone);
+            let owner_fence = Arc::clone(&stop_owner);
             let open = task::spawn_blocking(move || {
                 // The actual hardware owner holds a clone until its stream is down,
                 // even when the blocking open/close job times out.
                 let lease = Arc::new(lease);
+                if owner_fence.load(Ordering::Acquire)
+                    || macos::microphone_permission() != macos::Permission::Granted
+                {
+                    owner_fence.store(true, Ordering::Release);
+                    return (Err(crate::adapters::audio::AudioError::OpenTimeout), lease);
+                }
                 let mic = open_meeting_microphone(
                     MeetingMicConfig {
                         device,
                         path: mic_path,
                     },
                     Arc::clone(&lease),
+                    owner_fence,
                     Box::new(|_event| {}),
                 );
                 (mic, lease)
@@ -803,6 +819,8 @@ impl Meetings {
                     arc.sources_ready(id, mic, mac, manifest, generation, lease);
                 }
                 _ => {
+                    // The open job may not have started, or may still be in a device call.
+                    stop_owner.store(true, Ordering::Release);
                     drop(mac);
                     arc.fail_start(&id, generation, ErrorCode::MicrophoneUnavailable);
                 }
@@ -819,6 +837,16 @@ impl Meetings {
 
     /// A failed or cancelled start never saves the uncommitted tracks.
     fn fail_start(&self, id: &str, generation: Generation, code: ErrorCode) {
+        let mut inner = self.lock();
+        if inner
+            .opening_mic
+            .as_ref()
+            .is_some_and(|(attempt, _)| *attempt == generation)
+            && let Some((_, stop)) = inner.opening_mic.take()
+        {
+            stop.store(true, Ordering::Release);
+        }
+        drop(inner);
         let _ = self.scratch.delete(id);
         let mut inner = self.lock();
         if !inner.enabled
@@ -855,6 +883,9 @@ impl Meetings {
         if !inner.enabled
             || inner.machine.state() != State::Starting
             || inner.machine.generation() != generation
+            || !inner.opening_mic.as_ref().is_some_and(|(attempt, stop)| {
+                *attempt == generation && !stop.load(Ordering::Acquire)
+            })
         {
             drop(inner);
             let _ = mic.stop(SEAL_TIMEOUT);
@@ -878,6 +909,7 @@ impl Meetings {
             self.fail_start(&id, generation, ErrorCode::Storage);
             return;
         }
+        inner.opening_mic = None;
         inner.started_at_epoch_ms = manifest.started_at_ms;
         mac.arm();
         for source in Source::ALL {
@@ -1054,6 +1086,9 @@ impl Meetings {
                     || inner.machine.generation() != expected)
             {
                 return;
+            }
+            if let Some((_, stop)) = inner.opening_mic.take() {
+                stop.store(true, Ordering::Release);
             }
             if matches!(inner.machine.state(), State::Starting | State::Recording) {
                 let generation = inner.machine.generation();
@@ -1459,16 +1494,7 @@ fn seal_session(
         });
         let _ = rx.recv_timeout(SEAL_TIMEOUT);
     }
-    let (mic_stats, mic_closed) = match session.mic.take() {
-        Some(mic) => {
-            let sealed = mic.stop(SEAL_TIMEOUT);
-            (sealed.stats, sealed.closed)
-        }
-        None => (TrackStats::empty(), true),
-    };
-    // A missing microphone closure acknowledgment is not a successful stop.
-    // Preserve admitted audio as an interrupted draft; the owner still holds its lease.
-    let reason = reason.or((!mic_closed).then_some(ErrorCode::SourceLost));
+    let mic = session.mic.take().map(|mic| mic.stop(SEAL_TIMEOUT));
     let mac_stats = match session.mac.take() {
         Some(mac) => mac.stop(),
         None => TrackStats::empty(),
@@ -1476,7 +1502,22 @@ fn seal_session(
     // The session is finished. An unacknowledged microphone owner retains its
     // own lease until the actual stream exits, so no competing feature can open.
     drop(session.lease.take());
-    let mut manifest = session.manifest.clone();
+    finish_sealed_tracks(scratch, session.manifest.clone(), mic, mac_stats, reason)
+}
+
+fn finish_sealed_tracks(
+    scratch: &Scratch,
+    mut manifest: Manifest,
+    mic: Option<crate::adapters::audio::MeetingMicStop>,
+    mac_stats: TrackStats,
+    reason: Option<ErrorCode>,
+) -> FinishOutcome {
+    let (mic_stats, mic_closed) = mic.map_or((TrackStats::empty(), true), |sealed| {
+        (sealed.stats, sealed.closed)
+    });
+    // A missing microphone closure acknowledgment is not a successful stop.
+    // Preserve admitted audio as an interrupted draft; the owner still holds its lease.
+    let reason = reason.or((!mic_closed).then_some(ErrorCode::SourceLost));
     let mut tracks = Vec::new();
     for (source, stats) in [
         (Source::Microphone, mic_stats),

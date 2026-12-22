@@ -1,7 +1,8 @@
 # Meeting pause / microphone mute: prerequisites and acceptance
 
 This branch repairs meeting microphone lease lifetime and reports hardware close
-acknowledgment. It does **not** implement or expose pause, mute, or concurrent dictation.
+acknowledgment, and fences a pending microphone open when its session is stopped,
+disabled, stale or timed out. It does **not** implement or expose pause, mute, or concurrent dictation.
 
 ## Current capture audit (v0.3.0)
 
