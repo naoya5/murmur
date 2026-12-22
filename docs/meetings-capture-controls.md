@@ -130,7 +130,7 @@ close worker, and separately seals the admitted PCM with the existing converter
 deadline. Require successful status from DeviceStop, DestroyIOProcID, DestroyAggregate,
 and DestroyProcessTap (skipping resources never acquired). An error or timeout is
 not an acknowledgement; an otherwise usable prefix remains an interrupted draft.
-DestroyIOProcID failure or a registration without a usable returned ID keeps the
+A DeviceStop or DestroyIOProcID failure, or registration without a usable returned ID, keeps the
 fenced callback Box allocated until process exit, rather than freeing potentially
 HAL-owned user data. Only one process-local tap attempt is admitted at a time;
 a failed teardown quarantines the reservation until restart. A late successful

@@ -156,8 +156,9 @@ struct Hardware {
     gate: Arc<CaptureGate>,
 }
 
-/// SAFETY: HAL receives the stable Box pointer. Only a successful IOProc
-/// destruction authorizes reclamation; the worker is the exclusive owner.
+/// SAFETY: HAL receives the stable Box pointer. Only acknowledged Stop
+/// (if started) and IOProc destruction authorize reclamation; the worker is
+/// the exclusive owner.
 unsafe impl Send for Hardware {}
 
 struct CaptureGate {
@@ -203,15 +204,13 @@ fn ack_steps(
     has_proc: bool,
     mut call: impl FnMut(CloseStep) -> i32,
 ) -> (bool, bool) {
-    let mut ack = true;
-    if started {
-        ack &= call(CloseStep::Stop) == 0;
-    }
+    let stopped = !started || call(CloseStep::Stop) == 0;
     let proc_destroyed = !has_proc || call(CloseStep::DestroyProc) == 0;
-    ack &= proc_destroyed;
+    let callback_quiesced = stopped && proc_destroyed;
+    let mut ack = callback_quiesced;
     ack &= call(CloseStep::DestroyAggregate) == 0;
     ack &= call(CloseStep::DestroyTap) == 0;
-    (ack, proc_destroyed)
+    (ack, callback_quiesced)
 }
 
 impl Hardware {
@@ -237,16 +236,16 @@ impl Hardware {
     fn close_with(mut self, mut call: impl FnMut(&Self, CloseStep) -> i32) -> bool {
         self.gate.fence();
         self.reservation.quarantine();
-        let (ack, proc_destroyed) = ack_steps(self.started, self.io_proc.is_some(), |step| {
+        let (ack, callback_quiesced) = ack_steps(self.started, self.io_proc.is_some(), |step| {
             let status = call(&self, step);
             if status != 0 {
                 tracing::warn!(?step, status, "system audio teardown not acknowledged");
             }
             status
         });
-        if proc_destroyed && !self.proc_uncertain && !self.client.is_null() {
-            // SAFETY: successful IOProc destruction means HAL no longer owns
-            // this pointer. On failure intentionally quarantine the one fenced
+        if callback_quiesced && !self.proc_uncertain && !self.client.is_null() {
+            // SAFETY: I/O stop and IOProc destruction both acknowledged (or
+            // not acquired). On failure intentionally quarantine the one fenced
             // Box, rather than allow a late callback to use freed memory.
             unsafe { drop(Box::from_raw(self.client)) };
         }
@@ -912,7 +911,7 @@ mod tests {
             assert_eq!(ack, failure.is_none());
             assert_eq!(
                 callback_safe_to_reclaim,
-                failure != Some(CloseStep::DestroyProc)
+                !matches!(failure, Some(CloseStep::Stop | CloseStep::DestroyProc))
             );
         }
         let mut calls = Vec::new();
