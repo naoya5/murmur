@@ -1913,17 +1913,17 @@ fn finish_session_tracks(
     } else if !manifest.initial_count_final(Source::Microphone) {
         // A closing task may miss its deadline. Recover the complete initial
         // prefix through the old length-based recovery rule, never fabricate it.
-        if reason.is_some() && manifest.state == DraftState::Recording {
-            if let Ok(mut recovered) = scratch.read(&manifest.id) {
-                if scratch.recover(&mut recovered).is_ok() {
-                    let mut track = recovered.track(Source::Microphone);
-                    if track.first_host_ns == 0 {
-                        track.first_host_ns = manifest.track(Source::Microphone).first_host_ns;
-                    }
-                    manifest.set_track(track);
-                    manifest.finalize_initial_count(Source::Microphone);
-                }
+        if reason.is_some()
+            && manifest.state == DraftState::Recording
+            && let Ok(mut recovered) = scratch.read(&manifest.id)
+            && scratch.recover(&mut recovered).is_ok()
+        {
+            let mut track = recovered.track(Source::Microphone);
+            if track.first_host_ns == 0 {
+                track.first_host_ns = manifest.track(Source::Microphone).first_host_ns;
             }
+            manifest.set_track(track);
+            manifest.finalize_initial_count(Source::Microphone);
         }
     }
     // Finalize only the system track here; earlier mic segments have already
