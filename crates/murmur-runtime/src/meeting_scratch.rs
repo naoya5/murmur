@@ -35,8 +35,11 @@ pub const MAX_MARKERS: usize = 32;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// Longest a single read of stored frames may be (an hour of one track, clamped by the caller).
 const MAX_READ_FRAMES: u64 = 60 * 60 * 16_000;
-/// This is the scratch file schema, not the SQLite/CLI record schema.
-const SCRATCH_SCHEMA_VERSION: u32 = 2;
+/// Scratch file schemas, independent of the SQLite/CLI record schema. Ordinary
+/// captures retain v1 (additive fields old readers ignore); only resumed files
+/// need v2, which prevents old readers from treating them as contiguous PCM.
+const SCRATCH_SINGLE_SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCRATCH_SEGMENT_SCHEMA_VERSION: u32 = 2;
 const MAX_LATER_SEGMENTS_PER_SOURCE: u16 = 32;
 
 #[derive(Debug, thiserror::Error)]
@@ -166,7 +169,7 @@ pub struct Manifest {
 impl Manifest {
     pub fn new(id: String, started_at_ms: i64, language: Language, model_id: String) -> Manifest {
         Manifest {
-            schema_version: SCRATCH_SCHEMA_VERSION,
+            schema_version: SCRATCH_SINGLE_SCHEMA_VERSION,
             id,
             started_at_ms,
             ended_at_ms: started_at_ms,
@@ -304,7 +307,7 @@ impl Manifest {
     }
 
     fn valid_metadata(&self) -> bool {
-        self.schema_version <= SCRATCH_SCHEMA_VERSION
+        self.schema_version <= SCRATCH_SEGMENT_SCHEMA_VERSION
             && self.tracks.len() == Source::ALL.len()
             && Source::ALL
                 .iter()
@@ -320,13 +323,6 @@ impl Manifest {
     /// no overlapping coordinates, and an uncheckpointed segment cannot be inferred
     /// from stray files. Legacy segment-zero metadata retains its old validation.
     fn valid_segments(&self) -> bool {
-        if self.schema_version < SCRATCH_SCHEMA_VERSION
-            && (self.audio_origin_ns != 0
-                || !neither_final(&self.initial_counts_final)
-                || !self.later_segments.is_empty())
-        {
-            return false;
-        }
         if self.audio_origin_ns != 0 {
             let newest = self
                 .tracks
@@ -344,7 +340,7 @@ impl Manifest {
         if self.later_segments.is_empty() {
             return true;
         }
-        if self.schema_version != SCRATCH_SCHEMA_VERSION
+        if self.schema_version != SCRATCH_SEGMENT_SCHEMA_VERSION
             || self.audio_origin_ns == 0
             || self.later_segments.len()
                 > usize::from(MAX_LATER_SEGMENTS_PER_SOURCE) * Source::ALL.len()
@@ -562,7 +558,6 @@ impl Scratch {
         }
         manifest.align();
         manifest.initial_counts_final = [true; 2];
-        manifest.schema_version = SCRATCH_SCHEMA_VERSION;
         for segment in &mut manifest.later_segments {
             let path = self.segment_path(&manifest.id, segment.track.source, segment.index)?;
             let actual = match open_regular(&path) {
@@ -1014,6 +1009,7 @@ mod tests {
         let mut recovered = scratch.read(&manifest.id).unwrap();
         scratch.recover(&mut recovered).unwrap();
         assert_eq!(recovered.state, DraftState::Interrupted);
+        assert_eq!(recovered.schema_version, SCRATCH_SINGLE_SCHEMA_VERSION);
         assert_eq!(recovered.track(Source::Microphone).trim_frames, 1_600);
         assert_eq!(recovered.duration_frames(), 1_600);
         assert_eq!(recovered.marker_offsets_ms(), [300]);
@@ -1044,6 +1040,7 @@ mod tests {
         });
         assert!(manifest.checkpoint_origin());
         manifest.finalize_initial_count(Source::Microphone);
+        manifest.schema_version = SCRATCH_SEGMENT_SCHEMA_VERSION;
         manifest.later_segments.push(SegmentInfo {
             index: 1,
             offset_frames: 32_000,
@@ -1233,7 +1230,7 @@ mod tests {
         let root = temp_root("schema");
         let scratch = Scratch::new(root.join("meetings"));
         let mut manifest = draft(&scratch);
-        manifest.schema_version = SCRATCH_SCHEMA_VERSION + 1;
+        manifest.schema_version = SCRATCH_SEGMENT_SCHEMA_VERSION + 1;
         let body = serde_json::to_vec(&manifest).expect("the manifest serializes");
         fs::write(
             scratch.root().join(&manifest.id).join("manifest.json"),

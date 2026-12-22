@@ -671,7 +671,7 @@ pub(super) fn write_track(scratch: &Scratch, id: &str, source: Source, samples: 
 
 #[test]
 fn segmented_processing_admits_only_each_durable_file_and_preserves_export_clock() {
-    use crate::meeting_scratch::SegmentInfo;
+    use crate::meeting_scratch::{SCRATCH_SEGMENT_SCHEMA_VERSION, SegmentInfo};
     use murmur_core::meetings::SubtitleFormat;
     use murmur_core::{
         catalog,
@@ -713,6 +713,7 @@ fn segmented_processing_admits_only_each_durable_file_and_preserves_export_clock
     }
     // Local microphone is excluded between 1s and 5s, while system output continues.
     // The resumed mic uses absolute session frame 80,000, not concatenated frame 16,000.
+    manifest.schema_version = SCRATCH_SEGMENT_SCHEMA_VERSION;
     manifest.later_segments.push(SegmentInfo {
         index: 1,
         offset_frames: 80_000,

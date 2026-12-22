@@ -22,9 +22,10 @@ implement or expose pause/mute controls, or support concurrent dictation.
 
 ## Segment persistence and final reader
 
-Scratch v2 is distinct from the unchanged SQLite/CLI schema. It accepts v1 legacy drafts.
-The original two filenames remain implicit segment zero. Its original later-first-callback
-origin is checkpointed once; finalized counts are explicit. Resumed files have a bounded
+Scratch versions are independent of the unchanged SQLite/CLI schema. Ordinary captures
+keep v1-compatible metadata, with additive fields old readers ignore. Only manifests
+containing resumed files require v2. Original two filenames remain implicit segment zero;
+its later-first-callback origin is checkpointed once; finalized counts are explicit. Resumed files have a bounded
 per-source sequential index, first/last host ns, admitted frame count, transport gaps, and
 an offset checked against the fixed original host origin. Additional file paths are derived
 from the validated UUID/source/index, not serialized strings. Invalid overlapping or out-of-cap
@@ -38,8 +39,9 @@ transport-gap warnings to the fixed shared timeline. Deliberate holes between fi
 silence allocation or ASR request. Live preview refuses multi-segment state until its reader is
 updated. Tests use the production processing and export code with an injected deterministic
 recognizer and public synthetic samples; no physical microphone or inference quality claim.
-Do not open v2 scratch drafts in older app builds that only understand v1; downgrade can
-discard unrecognized drafts.
+Ordinary single-file drafts remain readable by v0.3.0. Do not open actual v2 multi-file drafts
+in older builds that only understand v1; downgrade can discard unrecognized drafts. The future
+writer must persist v2 before introducing the first new segment file.
 
 ## Remaining bounded writer and device transitions
 
