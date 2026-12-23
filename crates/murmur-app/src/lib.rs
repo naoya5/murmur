@@ -495,8 +495,10 @@ pub(crate) mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("murmur-app-{name}-{}-{unique}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .expect("scratch parent")
+            .join(format!("murmur-app-{name}-{}-{unique}", std::process::id()));
         let paths = Paths {
             models: dir.join("models"),
             spool: dir.join("spool"),

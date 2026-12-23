@@ -99,3 +99,50 @@ WAV/AAC/ALAC, exact lossless PCM, input preservation and rejection of a
 different signed helper. Protocol tests simulate silence, partial and
 post-terminal stalls, early exits, failed authentication and cancellation,
 and verify the owned PID is reaped on every path.
+## UI
+
+In Meetings, first explicitly reveal the library if arriving from a private
+tray/suggestion entry, then choose **Audio files**. Click **Choose audio…**,
+select a downloaded source in the native AppKit NSOpenPanel, optionally
+enter a title and confirm **Transcribe locally**. The original basename is
+shown only in the confirmation (abbreviated), never used as a default title.
+The UI uses the existing Meetings speech model, which may differ from the
+dictation default. Record detail uses mixed audio labels and source-clock
+time ranges. The library is paged in 50-record blocks so older retained
+imports remain accessible for reading or explicit deletion. No summary,
+markers, captured-meeting search or CLI/MCP grant is introduced by this UI.
+
+The AppKit import picker has its own cancellable lease and is independent of
+the Rune native-file-dialog feature change (#52) and the Haas enrollment
+panel. Leaving the import view, opening a shielded tray/suggestion entry
+or Quick History invalidates old results and cancels only the owned import
+panel. A stale confirmation, cancelled deletion sheet or replaced selection
+cannot act on a different record or dismiss a newer sheet.
+
+The native panel completion starts one background metadata-only descriptor
+pin directly, without an intermediate Rune event hop. No audio is read then,
+and no consent view appears until the identity is pinned. AppKit itself
+returns a path at completion: if another process replaces that path in the
+small interval between the OS selection and the background pin, the old
+click-time inode cannot be guaranteed. The actual processing consent is
+against the pinned descriptor; subsequent replacements or modifications
+are refused. Only one such metadata pin may be outstanding in the app; a
+cooperative ten-second deadline rejects a late result after VFS returns,
+and UI cancellation discards late results. A stalled filesystem metadata
+call can delay a future pin until it returns (or safe app restart), but does
+not hold the capture/PCM lane or the AppKit main queue. Remote/placeholder
+selection and hard metadata cancellation remain additional release-gate
+tests, not a claim of strict filesystem-network isolation.
+
+Copy is an explicit system clipboard action; platform clipboard syncing
+cannot be ruled out after copying, and the user decides where to paste.
+
+The opt-in real Rune test exercises both Japanese and English UI at 720×480
+with synthetic local WAV/AAC, local verified models, title entry, positive
+and negative consent, error/cancel, inode substitution, stale delete sheets,
+privacy-shield navigation and long-basename confirmation. Separate synthetic
+Rune/SQLite tests exercise older-page navigation, deletion and retention cutoff. It drives the actual picker-result/metadata-pin boundary in
+the headless Rune runtime, not a physical desktop panel click. Native
+panel lease logic is separately unit tested. No microphone, system audio,
+personal files, settings or system clipboard changes are made. The physical
+OS consent/picker click remains a release QA item.
