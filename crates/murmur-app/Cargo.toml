@@ -52,6 +52,8 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Tx file requests need a native presenter in the shipping Mac shell, not only a headless fixture.
+rune = { workspace = true, features = ["native-file-dialog"] }
 dispatch2 = "0.3"
 
 [lints]
