@@ -21,17 +21,20 @@
 
 ---
 
-Murmur turns speech into text on your Mac, on the Apple GPU, in well under a second. There is no
-account, no subscription and no usage limit, and no audio or text ever leaves the machine.
+Murmur turns speech into text locally on your Mac. No account, subscription or usage limit.
+Recognition runs on-device; you control where pasted, copied or exported text goes. Latency
+depends on the chosen model, device, recording and whether the model is already loaded.
 
-- **Japanese and English.** Japanese with
-  [Haas-ja-v1.0](https://huggingface.co/third-intelligence/Haas-ja-v1.0), English with
-  [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), both through
+- **Japanese and English.** New compatible installations use
+  [Haas-ja-v1.5 Core ML](https://huggingface.co/third-intelligence/Haas-ja-v1.5-CoreML) for
+  Japanese dictation. The separate [Haas-ja-v1.0](https://huggingface.co/third-intelligence/Haas-ja-v1.0)
+  route remains available and supports the other Japanese workflows. English uses
+  [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) with
   [speech.cpp](https://github.com/nyosegawa/speech.cpp) on Metal.
 - **Stays out of your way.** A small glass pill shows that you are recording. It never takes focus
   from the app you type in.
-- **Never loses a recording.** Every result is kept in a local history. If anything fails after
-  recording, the audio is kept and can be transcribed again. Press `Esc` to cancel, and `Esc`
+- **Local history and recovery.** Results are kept locally, subject to your retention settings.
+  If transcription fails, saved audio may be retried. Press `Esc` to cancel, and `Esc`
   again within 3 seconds to undo the cancel.
 - **Learns your words.** A dictionary teaches it names and terms such as "Claude Code" or "Tauri".
   For a misrecognized name, choose **History > Correct in dictionary** on the dictation,
@@ -60,9 +63,11 @@ account, no subscription and no usage limit, and no audio or text ever leaves th
 
 ## Requirements
 
-- macOS 14 Sonoma or later
-- An Apple silicon Mac (M1 or newer)
-- About 0.7 GB of disk for each language model you download
+- macOS 14 Sonoma or later, Apple silicon (M1 or newer)
+- Haas-ja v1.5 and Meetings require macOS 15 or later; v1.5 also requires the verified packaged
+  Core ML helper. macOS 14 uses the legacy speech.cpp route.
+- Each language model needs its listed storage. Haas-ja v1.5 needs at least 5 GiB free before
+  download (717 MB weights plus working space); the other local models are separate downloads.
 
 ## Install
 
@@ -74,7 +79,10 @@ account, no subscription and no usage limit, and no audio or text ever leaves th
    Security**, scroll down and click **Open Anyway**. You do this once; in-app updates do not ask
    again.
 3. The welcome window walks you through four steps: microphone permission, accessibility
-   permission, the model download for your language, and a test recording.
+   permission, model selection and explicit download, and a test recording. A genuinely fresh
+   supported installation selects Haas-ja v1.5 for Japanese dictation; the guide downloads it
+   and Silero VAD only after you click Download. Choose the legacy Japanese model instead if
+   desired. Existing settings, installed models and selections are not changed on update.
 
 Murmur asks only for the permissions it uses, right before it uses them:
 
@@ -108,13 +116,40 @@ Face and is verified with SHA-256 before use.
 
 | Model | Use | Download | License |
 |---|---|---|---|
-| Haas-ja-v1.0 (Q8_0) | Japanese (default) | 656 MB | Apache-2.0 |
+| Haas-ja-v1.5 (Core ML, int8) | Japanese dictation, fresh compatible default | 717 MB | Apache-2.0 |
+| Haas-ja-v1.0 (Q8_0) | Japanese legacy default; Meetings, translation and annotations | 656 MB | Apache-2.0 |
 | Haas-ja-v1.0 Light (Q5_K) | Japanese, smaller | 428 MB | Apache-2.0 |
 | Parakeet TDT 0.6B v3 (Q8_0) | English (default) | 668 MB | CC-BY-4.0 |
 | Qwen3-ASR 0.6B (Q8_0) | Japanese and English, optional | 842 MB | Apache-2.0 |
 | Silero VAD v6.2 | Finds speech, so silence never reaches a model | 1.2 MB | MIT |
 | Qwen3.5-2B (Q4_K_M) | Cleanup (experimental) | 1.28 GB | Apache-2.0 |
 | LFM2-350M-ENJP-MT (Q4_K_M) | Translation (experimental) | 229 MB | LFM Open License v1.0 |
+
+### Japanese dictation with Haas-ja v1.5
+
+On Apple silicon with macOS 15+ and a verified helper in the signed package, a fresh installation
+selects v1.5 without downloading weights automatically. In **Models**, explicitly download
+Haas-ja v1.5 and Silero VAD if needed. Existing users can select **Use Haas-ja v1.5 for dictation**
+after both assets are verified, or choose **Use other Japanese model** to return to the legacy
+route. A missing or failed v1.5 model is not silently replaced by v1.0. Downloading weights does
+not change a saved explicit selection.
+
+After the exact backend loads, the model-specific settings appear as supported by that backend:
+
+- Verbatim (default) or Intended output style. Intended can remove fillers; output depends on the audio.
+- Live processing Off (default), Stream or Draft. Stream offers Fast, Balanced and Stable
+  latency presets. These modes return the text when you stop, not live subtitles.
+- Core ML compute options (CPU + GPU, CPU only, CPU + Neural Engine, Automatic) and optional
+  Japanese dictionary bias. Compute settings express permitted units, not proof of accelerator use;
+  vocabulary bias does not guarantee a specific word.
+- Optional speaker focus from an explicitly chosen, consenting 2–20 second 16 kHz mono PCM16
+  WAV clip. Create, enable and delete the local voice profile manually. Focus is offline after
+  Stop even when Stream/Draft is selected, and is not diarization or a Meetings feature.
+
+The v1.5 route is specific to Japanese dictation. Meetings, translation and screen annotations
+use the separately selected legacy Japanese model; install it before using those features.
+English and alternate-language routing remain independent. See the
+[Core ML helper documentation](tools/haas-coreml/README.md) for packaging and test details.
 
 ## Experimental features
 
@@ -153,6 +188,13 @@ Murmur does not notify participants. Choose **Meetings > Start recording** and c
 sound checks playback capture before the microphone opens. Use headphones: all Mac playback,
 including notifications, is recorded separately from the microphone. If the check fails, allow
 system audio recording under **System Settings > Privacy & Security**, then try again.
+
+The live meeting canvas has Summary, Memo and Transcript tabs, optional provisional live
+captions, source meters and a compact/expanded layout. Captions are opt-in per recording and
+the final transcript reconciles them after Stop. Memos are editable for the active meeting;
+saved local-model summaries cite original transcript passages. An optional foreground-app
+suggestion may offer to open Meetings for selected calling apps; it never starts capture.
+Saved transcripts can be searched by title, date or utterance.
 
 While a meeting records and its window isn't in focus, a small button on the primary
 display's right edge shows the time. Click it to re-open the live meeting without showing
@@ -214,6 +256,7 @@ Everything Murmur keeps stays on your Mac:
 |---|---|
 | History, statistics and settings | `~/Library/Application Support/io.github.naoya5.murmur/` |
 | Downloaded models | `models/` in the same folder |
+| Optional Haas speaker profile | Private app-owned data, created only by explicit enrollment |
 | Audio of an unfinished recording, kept for recovery | `spool/` in the same folder |
 | Unfinished meeting audio | `meetings/` in the same folder, private to your user account |
 | Screen annotations | `annotations/` in the same folder, private to your user account |
@@ -228,7 +271,8 @@ History is kept until you delete it, unless you set a retention period in Settin
 | macOS says Murmur cannot be opened | Open **System Settings > Privacy & Security** and click **Open Anyway** (see [Install](#install)). |
 | The text is copied but not pasted | Allow Murmur in **System Settings > Privacy & Security > Accessibility**. Secure input fields such as passwords never accept a paste; press `Cmd + V` yourself. |
 | Nothing is recorded | Allow Murmur in **System Settings > Privacy & Security > Microphone**, and check the microphone that Settings uses. |
-| A result failed | Open the History window. A failed recording keeps its audio and can be transcribed again. |
+| Japanese v1.5 unavailable | In Models, install the verified v1.5 weights and Silero VAD, or explicitly choose the other Japanese model. macOS 15+ and the packaged helper are required. |
+| A result failed | Open History and retry if saved audio is available. |
 
 When you [report a bug](https://github.com/naoya5/murmur/issues/new/choose), the logs help. They
 contain no transcript text, but read them before you attach them.
@@ -265,8 +309,18 @@ xcodebuild -downloadComponent MetalToolchain   # if `xcrun metal --version` fail
 bash scripts/build-sidecar.sh                  # the language-model sidecar (Cleanup, Translation)
 bash scripts/check.sh                          # fmt, clippy, tests and guardrails
 cargo run -p murmur-app                        # run the app
-bash scripts/bundle-macos.sh --dmg             # a signed .app and .dmg
+bash scripts/bundle-macos.sh --dmg             # locally signed app/DMG without Core ML helper
 ```
+
+For a compatible v1.5 build, stage the reviewed helper and license, then bundle them:
+
+```sh
+bash tools/haas-coreml/build.sh target/sidecar/murmur-haas-coreml
+bash scripts/bundle-macos.sh --dmg --with-haas-coreml
+```
+
+This needs Apple silicon/macOS 15+ for the helper. The signed releases package it; an unbundled
+developer run cannot select the verified native route.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers signing, end-to-end tests and the pull request flow.
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the map of the code.
@@ -286,7 +340,7 @@ Murmur is [MIT licensed](LICENSE). It bundles or downloads:
 |---|---|
 | [speech.cpp](https://github.com/nyosegawa/speech.cpp) and its ggml fork, built from the fork [naoya5/speech.cpp](https://github.com/naoya5/speech.cpp) | MIT |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp), through the [llama-cpp-2](https://crates.io/crates/llama-cpp-2) crate | MIT |
-| [Haas-ja-v1.0](https://huggingface.co/third-intelligence/Haas-ja-v1.0) by Third Intelligence | Apache-2.0 |
+| [Haas-ja-v1.0](https://huggingface.co/third-intelligence/Haas-ja-v1.0) and [Haas-ja-v1.5 Core ML](https://huggingface.co/third-intelligence/Haas-ja-v1.5-CoreML) by Third Intelligence | Apache-2.0 |
 | [parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) by NVIDIA | CC-BY-4.0 |
 | [Qwen3-ASR](https://huggingface.co/Qwen) by the Qwen team (optional) | Apache-2.0 |
 | [Silero VAD](https://github.com/snakers4/silero-vad) by Silero Team | MIT |

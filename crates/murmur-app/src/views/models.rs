@@ -124,8 +124,8 @@ pub fn view(main: &Main, t: Tokens) -> El {
         let ja = main.t().locale.tight();
         let label = |en, jp| if ja { jp } else { en };
         let helper = label(
-            "Japanese dictation only. Meetings and translation keep your other Japanese model.",
-            "日本語の音声入力のみ。会議と翻訳では今までの日本語モデルを使います。",
+            "Japanese dictation only. Meetings, translation and annotations keep your other Japanese model.",
+            "日本語の音声入力のみ。会議・翻訳・画面アノテーションでは従来の日本語モデルを使います。",
         );
         let action = if enabled {
             label("Use other Japanese model", "従来の日本語モデルを使う")
@@ -154,10 +154,13 @@ pub fn view(main: &Main, t: Tokens) -> El {
             rows.push(ui::note_row(
                 t,
                 "haas-dictation-unavailable",
-                label(
-                    "The verified helper or model is unavailable.",
-                    "検証済みエンジンまたはモデルが見つかりません。",
-                )
+                if snapshot.haas_helper {
+                    label("Selected, but a required model is not installed. Download Haas-ja v1.5 and voice detection, or choose the other Japanese model.",
+                          "選択されていますが、必要なモデルが未取得です。Haas-ja v1.5 と音声検出モデルを取得するか、従来の日本語モデルを選んでください。")
+                } else {
+                    label("The verified helper is unavailable. Choose the other Japanese model or install a compatible build.",
+                          "検証済みエンジンを利用できません。従来の日本語モデルを選ぶか、対応版をインストールしてください。")
+                }
                 .to_owned(),
             ));
         }

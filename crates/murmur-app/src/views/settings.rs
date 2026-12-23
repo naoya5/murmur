@@ -32,6 +32,7 @@ use crate::ui::{self, Confirm, Recorded};
 use crate::updater;
 
 mod profiles;
+pub(crate) mod search;
 
 /// The value the microphone dropdown uses for "follow the system".
 const SYSTEM_DEFAULT: &str = "__system_default__";
@@ -101,6 +102,7 @@ pub struct State {
     /// The days the retention field shows before the setting is switched to "days".
     pub retention_days: u32,
     profile_bundle: rune::TextEdit,
+    pub(crate) search: search::Search,
     profile_style: murmur_core::settings::DictationStyle,
     /// The input devices, read on the first look at the Recording tab.
     devices: OnceLock<Vec<InputDevice>>,
@@ -114,6 +116,7 @@ impl Default for State {
             listening: None,
             retention_days: 30,
             profile_bundle: rune::TextEdit::default(),
+            search: search::Search::default(),
             profile_style: Default::default(),
             devices: OnceLock::new(),
         }
@@ -138,6 +141,9 @@ pub fn view(main: &Main, t: Tokens) -> El {
         s.settings.privacy_tab,
         s.settings.about,
     ];
+    if state.search.open {
+        return search::view(main, t);
+    }
     let body = match state.tab {
         SettingsTab::General => general(main, t),
         SettingsTab::Recording => recording(main, t),
@@ -151,7 +157,11 @@ pub fn view(main: &Main, t: Tokens) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(space::S3)
-        .child(ui::view_header(t, s.settings.title.to_owned(), None))
+        .child(ui::view_header(
+            t,
+            s.settings.title.to_owned(),
+            Some(search::trigger(main, t)),
+        ))
         .child(ui::tabs(
             t,
             "settings-tabs",
@@ -544,19 +554,32 @@ fn recording(main: &Main, t: Tokens) -> El {
             },
         ),
     ));
-    let model = {
-        let id = settings.models.for_language(settings.language);
-        match murmur_core::catalog::find(id) {
-            Some(entry) => entry.display_name,
-            None => id,
+    let model = if settings.language == Language::Ja && settings.haas_v15.dictation_enabled {
+        let label = "Haas-ja-v1.5 (Core ML)";
+        if main.snapshot().is_some_and(|snapshot| snapshot.haas_ready) {
+            label.to_owned()
+        } else {
+            format!(
+                "{label} · {}",
+                if s.locale.tight() {
+                    "準備が必要"
+                } else {
+                    "Setup needed"
+                }
+            )
         }
+    } else {
+        let id = settings.models.for_language(settings.language);
+        murmur_core::catalog::find(id)
+            .map_or(id, |entry| entry.display_name)
+            .to_owned()
     };
     rows.push(ui::link_row_with_icon(
         t,
         Some(ui::Icon::Models),
         "settings-model",
         s.settings.model,
-        Some(model.to_owned()),
+        Some(model),
         s.settings.manage_models,
         |main: &mut Main| main.set_tab(Tab::Models),
     ));
@@ -1025,6 +1048,8 @@ fn annotations_permission_row(main: &Main, t: Tokens) -> El {
         Some(s.settings.annotations_permission_hint),
         control,
     )
+    .focusable(granted)
+    .label(s.settings.annotations_permission)
 }
 
 /// The Output tab: what happens to the text once it is transcribed.
@@ -1193,14 +1218,18 @@ fn privacy(main: &Main, t: Tokens) -> El {
             true,
         ),
     ];
-    let data = vec![ui::card_row(
-        t,
-        "settings-data-dir",
-        s.settings.data_dir,
-        main.data_dir()
-            .map(|dir| dir.display().to_string())
-            .unwrap_or_default(),
-    )];
+    let data = vec![
+        ui::card_row(
+            t,
+            "settings-data-dir",
+            s.settings.data_dir,
+            main.data_dir()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_default(),
+        )
+        .focusable(true)
+        .label(s.settings.data_dir),
+    ];
     col()
         .key("settings-tab-panel")
         .w_full()
@@ -1253,7 +1282,9 @@ fn permission_row(
             label,
             detail,
             ui::badge(t, format!("{key}-state"), state, crate::theme::Tone::Ok),
-        );
+        )
+        .focusable(true)
+        .label(label);
     }
     let control = if open_pane {
         ui::button(
@@ -1292,7 +1323,9 @@ fn about(main: &Main, t: Tokens) -> El {
     let engine = murmur_runtime::adapters::engine::ENGINE_NAME;
     let schema = main.settings().schema_version.to_string();
     let credits = vec![
-        ui::card_row(t, "about-version", s.settings.version, version),
+        ui::card_row(t, "about-version", s.settings.version, version)
+            .focusable(true)
+            .label(s.settings.version),
         ui::card_row(t, "about-engine", s.settings.engine, engine),
         ui::card_row(t, "about-schema", s.settings.schema, schema),
     ];
@@ -1428,17 +1461,20 @@ fn updates_group(main: &Main, t: Tokens) -> El {
             |main: &mut Main| main.install_update(),
         ));
     }
-    let mut rows = vec![ui::setting_row_with_icon(
-        t,
-        Some(ui::Icon::RefreshCw),
-        "settings-updates",
-        s.settings.updates.to_owned(),
-        status,
-        error,
-        None,
-        control,
-        no_press::<Main>(),
-    )];
+    let mut rows = vec![
+        ui::setting_row_with_icon(
+            t,
+            Some(ui::Icon::RefreshCw),
+            "settings-updates",
+            s.settings.updates.to_owned(),
+            status,
+            error,
+            None,
+            control,
+            no_press::<Main>(),
+        )
+        .focusable(updates.busy() && updates.info().is_none()),
+    ];
     if let Some(notes) = updates.info().and_then(|info| info.notes.clone()) {
         rows.push(
             text(notes)

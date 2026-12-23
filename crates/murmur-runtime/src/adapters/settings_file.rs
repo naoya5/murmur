@@ -16,6 +16,18 @@ pub struct Loaded {
     pub settings: Settings,
     /// The existing file could not be used (corrupt or from a newer version).
     pub recovered: bool,
+    /// Only a genuinely missing file, not an old/corrupt/future file.
+    pub first_run: bool,
+}
+
+impl Loaded {
+    /// Keep saved selections intact. The caller checks existing local data and
+    /// platform/helper compatibility before applying the fresh-install default.
+    pub fn prefer_fresh_haas(&mut self, clean_data: bool, compatible: bool) {
+        if self.first_run && clean_data && compatible {
+            self.settings.haas_v15.dictation_enabled = true;
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +55,7 @@ pub fn load(path: &Path) -> Loaded {
             return Loaded {
                 settings: Settings::default(),
                 recovered: false,
+                first_run: true,
             };
         }
         Err(e) => {
@@ -54,6 +67,7 @@ pub fn load(path: &Path) -> Loaded {
             return Loaded {
                 settings: Settings::default(),
                 recovered: true,
+                first_run: false,
             };
         }
     };
@@ -61,6 +75,7 @@ pub fn load(path: &Path) -> Loaded {
         Ok(settings) => Loaded {
             settings: reset_invalid_fields(settings),
             recovered: false,
+            first_run: false,
         },
         Err(SettingsError::FutureVersion(version)) => {
             tracing::warn!(
@@ -69,6 +84,7 @@ pub fn load(path: &Path) -> Loaded {
             Loaded {
                 settings: Settings::default(),
                 recovered: true,
+                first_run: false,
             }
         }
         Err(e) => {
@@ -77,6 +93,7 @@ pub fn load(path: &Path) -> Loaded {
             Loaded {
                 settings: Settings::default(),
                 recovered: true,
+                first_run: false,
             }
         }
     }
@@ -333,5 +350,65 @@ mod tests {
         save(&path, &second).unwrap();
         assert_eq!(load(&path).settings.hotkey, "F14");
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod fresh_haas_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_default_requires_clean_data_and_compatible_helper_and_persists() {
+        let dir = std::env::temp_dir().join(format!("murmur-fresh-haas-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        for (clean, supported, expected) in [
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+            (false, false, false),
+        ] {
+            let mut loaded = load(&path);
+            assert!(loaded.first_run);
+            loaded.prefer_fresh_haas(clean, supported);
+            assert_eq!(loaded.settings.haas_v15.dictation_enabled, expected);
+            assert_eq!(
+                loaded.settings.models.ja,
+                murmur_core::catalog::DEFAULT_JA_MODEL
+            );
+            assert_eq!(
+                loaded.settings.models.en,
+                murmur_core::catalog::DEFAULT_EN_MODEL
+            );
+        }
+        let mut loaded = load(&path);
+        loaded.prefer_fresh_haas(true, true);
+        save(&path, &loaded.settings).unwrap();
+        let mut loaded = load(&path);
+        assert!(!loaded.first_run);
+        loaded.prefer_fresh_haas(false, false);
+        assert!(loaded.settings.haas_v15.dictation_enabled);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_settings_and_explicit_legacy_choice_never_switch_on_upgrade() {
+        let dir = std::env::temp_dir().join(format!("murmur-old-haas-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        for body in [
+            r#"{"schema_version":1,"onboarding_completed":true}"#,
+            r#"{"schema_version":1,"haas_v15":{"dictation_enabled":false}}"#,
+            r#"{"schema_version":1,"haas_v15":{"dictation_enabled":true}}"#,
+            "{invalid",
+        ] {
+            fs::write(&path, body).unwrap();
+            let mut loaded = load(&path);
+            let before = loaded.settings.clone();
+            assert!(!loaded.first_run);
+            loaded.prefer_fresh_haas(true, true);
+            assert_eq!(loaded.settings, before);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 }

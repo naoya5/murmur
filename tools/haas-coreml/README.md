@@ -57,20 +57,22 @@ outer bundle afterwards. Local builds that omit the flag still omit the helper.
 The tag-triggered release workflow stages the pinned helper and license, opts in
 to bundling, and runs `bash scripts/check-haas-package.sh` on both the DMG and
 updater tarball before making a draft. To run the same check locally, pass
-`--dmg --updater-tarball --with-haas-coreml` to the bundler. Embedding the helper
-alone does not enable the model or install any weights.
+`--dmg --updater-tarball --with-haas-coreml` to the bundler. Embedding the helper does not install any weights. A genuinely fresh compatible
+installation selects v1.5; existing saved choices are not changed.
 
 ## Remaining app integration
 
-The Models screen offers v1.5 for Japanese dictation only in an opt-in signed
-bundle, after startup verification of the exact int8 directory under
+The Models screen offers v1.5 for Japanese dictation only with the verified signed
+helper, after verification of the exact int8 directory under
 `models/haas-coreml` (the private root must be mode 0700) and an installed
 Silero VAD. Click Download in Models on an opt-in build to request the pinned
 717 MB model from Hugging Face. The app checks for 5 GiB free before any request,
 stops a staged download if free storage falls below 3 GiB, bounds each response
-and verifies per-file SHA-256. Cancel discards only private staging. A verified
-install enables selection, but never changes the selected model automatically.
-The first-run onboarding flow is unchanged.
+and verifies per-file SHA-256. Cancel discards only private staging. A verified install enables selection, but never changes an existing explicit model
+selection automatically. Fresh supported installations select v1.5 before the first-run
+guide; the guide explicitly offers the v1.5 weights and VAD and a legacy alternative.
+On older platforms or builds without the helper, the fresh default remains the legacy
+model. No model download is automatic.
 The shared inference worker rechecks the helper and pinned artifact and does
 not fall back to speech.cpp on a load failure. Meetings, translation and
 annotations continue to use the separate older Japanese model choice.

@@ -1481,7 +1481,7 @@ pub static EN: Strings = Strings {
         pausing_all: "Pausing both sources",
         paused_all: "Paused · no audio capture",
         resuming_all: "Checking both sources",
-        pause_requires_mic: "Resume the local mic before pausing both sources.",
+        pause_requires_mic: "Whole pause is unavailable while mic-only mute is active. Stop recording to halt both sources.",
         pause_scope: "Both recording sources are stopped. Dictation is unavailable; your call continues. Resume manually.",
         pause_closing_scope: "Closing both recording sources. Wait for Paused before treating recording as stopped. Dictation is unavailable.",
         pause_resume_scope: "Verifying both audio sources before recording restarts. Dictation is unavailable.",
@@ -1491,7 +1491,7 @@ pub static EN: Strings = Strings {
         mic_muted: "Mic muted · Dictation available",
         mic_dictation_active: "Dictation active · Mic muted",
         mic_resuming: "Resuming microphone…",
-        mic_scope: "Mic-only mute enables dictation. Mac audio and calls continue; playback or echo may be recorded. Resume the mic before pausing both.",
+        mic_scope: "Mic-only mute enables dictation. Mac audio and calls continue; playback or echo may be recorded. Resuming the mic records it again.",
         mic_preview_blocked: "Live captions are off after a recording control change. The final transcript will still be available.",
         state_stopping: "Stopping meeting recording",
         state_processing: "Transcribing",
@@ -1929,7 +1929,7 @@ pub static JA: Strings = Strings {
         pausing_all: "両音源を停止中",
         paused_all: "一時停止中・録音なし",
         resuming_all: "両音源を確認中",
-        pause_requires_mic: "両音源を一時停止するには、先にマイク録音を再開してください。",
+        pause_requires_mic: "マイク停止中は全体の一時停止を利用できません。両音源を止めるには録音を終了してください。",
         pause_scope: "両音源の録音は停止しています。音声入力は利用できません。通話は継続し、録音は手動で再開します。",
         pause_closing_scope: "両音源を停止しています。「一時停止中」の表示までお待ちください。音声入力は利用できません。",
         pause_resume_scope: "両音源を確認し、準備ができてから再開します。音声入力は利用できません。",
@@ -1939,7 +1939,7 @@ pub static JA: Strings = Strings {
         mic_muted: "マイク停止・音声入力可",
         mic_dictation_active: "音声入力中・会議マイク停止",
         mic_resuming: "マイク再開中…",
-        mic_scope: "マイクのみ停止中は音声入力できます。Mac音声と通話は継続し、再生音や反響が録音される場合があります。両音源の一時停止前にマイクを再開してください。",
+        mic_scope: "マイクのみ停止中は音声入力できます。Mac音声と通話は継続し、再生音や反響が録音される場合があります。マイクを再開するとマイク録音も再開します。",
         mic_preview_blocked: "録音状態の変更後はライブ字幕を停止します。録音終了後の文字起こしは引き続き利用できます。",
         state_stopping: "会議の録音を停止しています",
         state_processing: "文字起こし中",
@@ -2080,6 +2080,49 @@ pub fn system_locale() -> Locale {
     match sys_locale::get_locale() {
         Some(tag) if tag.to_ascii_lowercase().starts_with("ja") => Locale::Ja,
         _ => Locale::En,
+    }
+}
+
+/// Settings command palette copy. Aliases remain local, not user data.
+pub struct SettingsSearchText {
+    pub open: &'static str,
+    pub placeholder: &'static str,
+    pub empty: &'static str,
+    pub close: &'static str,
+    pub hint: &'static str,
+    pub unavailable: &'static str,
+    pub parent_setting: &'static str,
+    pub cleanup_model: &'static str,
+    pub translation_models: &'static str,
+}
+
+impl Strings {
+    pub fn settings_search(&self) -> SettingsSearchText {
+        if self.locale.tight() {
+            SettingsSearchText {
+                open: "設定を検索 ⌘K",
+                placeholder: "設定名やキーワードを入力",
+                empty: "一致する設定がありません",
+                close: "閉じる Esc",
+                hint: "↑ ↓ で選択 · Enter で移動",
+                unavailable: "会議の設定に移動（保存先は対応環境で会議を有効にすると表示）",
+                parent_setting: "この項目は現在非表示です。親設定に移動します",
+                cleanup_model: "整形モデル",
+                translation_models: "翻訳モデル",
+            }
+        } else {
+            SettingsSearchText {
+                open: "Find settings ⌘K",
+                placeholder: "Find a setting by name or keyword",
+                empty: "No matching settings",
+                close: "Close Esc",
+                hint: "↑ ↓ to select · Enter to jump",
+                unavailable: "Go to Meetings settings (save folder appears when enabled and supported)",
+                parent_setting: "This setting is currently hidden. Go to its parent setting instead.",
+                cleanup_model: "Cleanup model",
+                translation_models: "Translation models",
+            }
+        }
     }
 }
 

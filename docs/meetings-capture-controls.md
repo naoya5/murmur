@@ -6,7 +6,7 @@ durable metadata and final processing. This draft adds explicit local microphone
 to the active meeting toolbar. It does not pause the Mac/system recording, mute a call app,
 or grant the microphone lease to dictation. Physical audio hardware still requires review.
 
-## Current capture audit (v0.3.0)
+## Historical capture audit (v0.3.0)
 
 - `adapters/track.rs`: the existing paused flag discards samples before updating
   the frame count / host clock. This compresses elapsed time and triggers false
@@ -48,7 +48,7 @@ preserves unknown newer schemas and over-cap manifests during scratch cleanup in
 interpreting them as debris; explicit deletion or known database retention remains available.
 A compatible version is needed to inspect or recover those private files.
 
-## Local microphone writer and device transitions in this draft
+## Local microphone writer and device transitions (historical mic-only stage)
 
 A microphone-only mute synchronously fences the input callback and asynchronously closes
 the actual CPAL owner, seals its current segment and writes a durable manifest. Muted status
@@ -117,7 +117,7 @@ labels/absolute timestamps; also Stop while Resuming and while muted, and test p
 denial/route change. Verify preview remains explicitly disabled and no personal audio
 is touched. No physical recording tests are implied by synthetic owner/PCM regressions.
 
-## System audio lifecycle prerequisite (no all-source Pause button yet)
+## Historical system audio lifecycle prerequisite
 
 The playback opener now has its own generation-bound cancellation fence, independent
 of microphone mute. Cancellation is checked between HAL setup calls and before probe
@@ -161,9 +161,8 @@ both-source admission, and generation-fenced pause status across every surface.
 
 The active Meetings toolbar adds Pause recording and Resume recording. Mic-only
 mute still has separate semantics. Pause is unavailable while the local mic is
-muted or changing state; the localized hint explains to resume the mic first.
-The session retains its mic reservation throughout; an active meeting cannot
-grant ordinary dictation while both sources are paused. There is no auto-resume.
+muted or changing state. While muted, the localized hint offers Stop to halt both sources without reopening the microphone. Explicitly resuming the mic records it again.
+The session retains its primary mic reservation throughout; ordinary dictation can borrow it only after acknowledged mic-only mute. An active meeting cannot grant ordinary dictation while both sources are paused. There is no auto-resume.
 
 Pause fences both inputs before queuing closure. Only both owner acknowledgements
 and a durable sealed checkpoint publish Paused. A failed close interrupts with

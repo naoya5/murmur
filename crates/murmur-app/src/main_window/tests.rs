@@ -2080,6 +2080,8 @@ fn meeting_mic_controls_show_acknowledged_state_and_caption_notice_in_both_langu
             assert!(screen.text().contains(labels.mic_scope));
             if mode == MicMode::Muted {
                 assert!(screen.text().contains(labels.resume_mic));
+                assert!(screen.text().contains(labels.pause_requires_mic));
+                assert!(screen.text().contains(labels.stop));
             }
             for key in [
                 "meetings-mic-toggle",
@@ -2582,5 +2584,156 @@ fn render_meeting_paused_preview() {
         screen.settle();
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut screen.rt);
         write_png(&out.join(name), w, h, &target.read(&gpu.device)).unwrap();
+    }
+}
+
+#[test]
+fn fresh_haas_onboarding_lists_only_the_selected_route_and_preserves_english() {
+    use murmur_core::catalog::VAD_MODEL;
+    use murmur_core::settings::HAAS_V15_COREML_ID;
+    for ui_language in [UiLanguage::Ja, UiLanguage::En] {
+        let mut settings = Settings {
+            ui_language,
+            ..Settings::default()
+        };
+        settings.haas_v15.dictation_enabled = true;
+        let mut screen = Screen::sized("fresh-haas-onboarding", settings, &[], (1000.0, 900.0));
+        screen.update(|main| {
+            main.onboarding.step = 2;
+            let snapshot = main.snapshot.as_mut().unwrap();
+            snapshot.haas_helper = true;
+            snapshot.haas_installed = false;
+            snapshot.haas_ready = false;
+        });
+        screen.settle();
+        assert!(screen.text().contains("Haas-ja-v1.5 (Core ML)"));
+        assert!(!screen.text().contains("Haas-ja-v1.0 (Q8_0)"));
+        assert!(screen.has("onboard-download"));
+        assert!(screen.has("onboard-use-legacy"));
+        screen.press("onboard-next");
+        assert_eq!(
+            screen.rt.state.onboarding.step, 2,
+            "missing model cannot advance automatically"
+        );
+        screen.update(|main| {
+            main.onboarding
+                .queued_downloads
+                .insert(HAAS_V15_COREML_ID.to_owned());
+        });
+        screen.press("onboard-use-legacy");
+        assert!(
+            screen.services.settings().haas_v15.dictation_enabled,
+            "queued download locks route selection"
+        );
+        let english = format!("segment-{}", screen.rt.state.t().common.english);
+        screen.press(&english);
+        assert_eq!(
+            screen.services.settings().language,
+            Language::Ja,
+            "queued download locks language"
+        );
+        screen.update(|main| {
+            main.onboarding.queued_downloads.remove(HAAS_V15_COREML_ID);
+        });
+        let english = format!("segment-{}", screen.rt.state.t().common.english);
+        screen.press(&english);
+        assert_eq!(screen.services.settings().language, Language::En);
+        assert!(screen.services.settings().haas_v15.dictation_enabled);
+        assert!(!screen.text().contains("Haas-ja-v1.5 (Core ML)"));
+        assert!(screen.text().contains("Parakeet"));
+        let japanese = format!("segment-{}", screen.rt.state.t().common.japanese);
+        screen.press(&japanese);
+        screen.update(|main| {
+            let snapshot = main.snapshot.as_mut().unwrap();
+            snapshot.haas_helper = true;
+            snapshot.haas_installed = true;
+            snapshot.haas_ready = false;
+        });
+        screen.press("onboard-next");
+        assert_eq!(
+            screen.rt.state.onboarding.step, 2,
+            "missing VAD blocks Next"
+        );
+        screen.update(|main| {
+            let snapshot = main.snapshot.as_mut().unwrap();
+            snapshot.haas_ready = true;
+            snapshot
+                .models
+                .iter_mut()
+                .find(|info| info.entry.id == VAD_MODEL)
+                .unwrap()
+                .status
+                .installed = true;
+        });
+        screen.press("onboard-next");
+        assert_eq!(
+            screen.rt.state.onboarding.step, 3,
+            "verified model and VAD are sufficient"
+        );
+        screen.update(|main| main.onboarding.step = 2);
+        screen.press("onboard-use-legacy");
+        assert!(!screen.services.settings().haas_v15.dictation_enabled);
+        assert!(!screen.text().contains("Haas-ja-v1.5 (Core ML)"));
+        assert!(screen.text().contains("Haas-ja-v1.0"));
+    }
+}
+
+#[test]
+fn onboarding_with_missing_haas_helper_offers_explicit_legacy_choice() {
+    let mut settings = Settings {
+        ui_language: UiLanguage::Ja,
+        ..Settings::default()
+    };
+    settings.haas_v15.dictation_enabled = true;
+    let mut screen = Screen::sized("haas-onboarding-no-helper", settings, &[], (1000.0, 900.0));
+    screen.update(|main| {
+        main.onboarding.step = 2;
+        let snapshot = main.snapshot.as_mut().unwrap();
+        snapshot.haas_helper = false;
+        snapshot.haas_installed = false;
+    });
+    assert!(screen.has("onboard-haas-scope"));
+    assert!(screen.text().contains("検証済みエンジンが利用できません"));
+    screen.press("onboard-use-legacy");
+    assert!(!screen.services.settings().haas_v15.dictation_enabled);
+    assert!(screen.text().contains("Haas-ja-v1.0"));
+}
+
+#[test]
+fn recording_settings_model_label_follows_actual_dictation_route_and_readiness() {
+    for language in [UiLanguage::Ja, UiLanguage::En] {
+        let mut settings = Settings {
+            onboarding_completed: true,
+            ui_language: language,
+            ..Settings::default()
+        };
+        settings.haas_v15.dictation_enabled = true;
+        let mut screen = Screen::sized("recording-model-label", settings, &[], (980.0, 1200.0));
+        screen.press("nav-settings");
+        let tab = format!("tab-{}", screen.rt.state.t().settings.recording);
+        screen.press(&tab);
+        let expected = if language == UiLanguage::Ja {
+            "準備が必要"
+        } else {
+            "Setup needed"
+        };
+        assert!(screen.text().contains("Haas-ja-v1.5 (Core ML)"));
+        assert!(screen.text().contains(expected));
+        screen.update(|main| main.snapshot.as_mut().unwrap().haas_ready = true);
+        assert!(!screen.text().contains(expected));
+        let english = format!("segment-{}", screen.rt.state.t().common.english);
+        screen.press(&english);
+        assert!(screen.text().contains("Parakeet"));
+        assert!(!screen.text().contains("Haas-ja-v1.5 (Core ML)"));
+        let japanese = format!("segment-{}", screen.rt.state.t().common.japanese);
+        screen.press(&japanese);
+        screen.press("settings-model");
+        assert!(screen.has("haas-dictation-select"));
+        screen.press("haas-dictation-select");
+        assert!(!screen.services.settings().haas_v15.dictation_enabled);
+        screen.press("nav-settings");
+        screen.press(&tab);
+        assert!(screen.text().contains("Haas-ja-v1.0"));
+        assert!(!screen.text().contains("Haas-ja-v1.5 (Core ML)"));
     }
 }
