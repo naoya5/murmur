@@ -2064,6 +2064,7 @@ fn meeting_mic_controls_show_acknowledged_state_and_caption_notice_in_both_langu
                 s.mic_mode = Some(mode);
                 s.mic_control_ready = ready;
                 s.mic_dictation_active = dictation;
+                s.pause_ready = mode == MicMode::Recording;
                 s.preview_blocked = mode != MicMode::Recording;
             });
             screen.settle();
@@ -2080,7 +2081,12 @@ fn meeting_mic_controls_show_acknowledged_state_and_caption_notice_in_both_langu
             if mode == MicMode::Muted {
                 assert!(screen.text().contains(labels.resume_mic));
             }
-            for key in ["meetings-mic-toggle", "meetings-stop", "meetings-level-mac"] {
+            for key in [
+                "meetings-mic-toggle",
+                "meetings-pause-toggle",
+                "meetings-stop",
+                "meetings-level-mac",
+            ] {
                 let el = screen
                     .rt
                     .elements()
@@ -2157,6 +2163,7 @@ fn render_meeting_mic_muted_preview() {
             s.mic_mode = Some(MicMode::Muted);
             s.mic_control_ready = !dictation;
             s.mic_dictation_active = dictation;
+            s.pause_ready = false;
             s.preview_blocked = true;
             s.levels = [0.0, 0.65];
         });
@@ -2511,6 +2518,8 @@ fn whole_meeting_pause_toolbar_has_localized_status_at_minimum_size() {
                 _ => labels.resuming_all,
             };
             assert!(screen.text().contains(status));
+            assert!(screen.text().contains(labels.pause_scope));
+            assert!(!screen.text().contains(labels.mic_scope));
             assert!(screen.has("meetings-pause-toggle"));
             assert!(screen.has("meetings-stop"));
         }
