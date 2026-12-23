@@ -76,6 +76,7 @@ fn finished_row_for(manifest: &Manifest) -> MeetingRow {
 
 fn turn(source: Source, start_frame: u64, end_frame: u64, text: &str) -> TurnRow {
     TurnRow {
+        ordinal: meetings::TurnId(0),
         source,
         start_frame,
         end_frame,
@@ -287,7 +288,10 @@ fn the_markdown_orders_the_turns_and_labels_their_source() {
     let manifest = manifest(&uuid::Uuid::new_v4().to_string(), wall_now_ms(), 160_000);
     let turns = vec![
         turn(Source::MacAudio, 80_000, 112_000, "the remote side"),
-        turn(Source::Microphone, 0, 32_000, "the local side"),
+        TurnRow {
+            ordinal: meetings::TurnId(1),
+            ..turn(Source::Microphone, 0, 32_000, "the local side")
+        },
     ];
     store
         .insert_meeting(&finished_row_for(&manifest), &turns)
@@ -939,7 +943,15 @@ fn segmented_processing_admits_only_each_durable_file_and_preserves_export_clock
         .unwrap();
     let subtitle = std::fs::read_to_string(path).unwrap();
     assert!(subtitle.contains("00:00:05,000 --> 00:00:06,000"));
-    assert_eq!(store.meeting_markers(&id).unwrap(), [5_500]);
+    assert_eq!(
+        store
+            .meeting_markers(&id)
+            .unwrap()
+            .iter()
+            .map(|marker| marker.at_ms)
+            .collect::<Vec<_>>(),
+        [5_500]
+    );
     owner.set_enabled(false);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1352,7 +1364,15 @@ fn a_synthetic_two_source_meeting_becomes_a_labeled_transcript() {
         .read(&id)
         .expect("the interrupted draft is recovered");
     assert_eq!(manifest.state, DraftState::Interrupted);
-    assert_eq!(store.meeting_markers(&id).unwrap(), [6_500]);
+    assert_eq!(
+        store
+            .meeting_markers(&id)
+            .unwrap()
+            .iter()
+            .map(|marker| marker.at_ms)
+            .collect::<Vec<_>>(),
+        [6_500]
+    );
     assert_eq!(
         manifest.track(Source::MacAudio).trim_frames,
         trim_frames as u64
@@ -1427,7 +1447,7 @@ fn a_synthetic_two_source_meeting_becomes_a_labeled_transcript() {
         (5 * 16_000..=6 * 16_000).contains(&mac_start),
         "the Mac's turn starts where its speech does ({mac_start})"
     );
-    let at = meetings::frame_at(store.meeting_markers(&id).unwrap()[0]);
+    let at = meetings::frame_at(store.meeting_markers(&id).unwrap()[0].at_ms);
     assert!(
         rows.iter()
             .any(|row| row.source == Source::MacAudio
@@ -1439,7 +1459,15 @@ fn a_synthetic_two_source_meeting_becomes_a_labeled_transcript() {
     store
         .write_meeting(&finished, &rows, &manifest.marker_offsets_ms(), true)
         .unwrap();
-    assert_eq!(store.meeting_markers(&id).unwrap(), [6_500]);
+    assert_eq!(
+        store
+            .meeting_markers(&id)
+            .unwrap()
+            .iter()
+            .map(|marker| marker.at_ms)
+            .collect::<Vec<_>>(),
+        [6_500]
+    );
     assert!(
         rows.iter().all(|row| row.end_frame > row.start_frame),
         "no turn covers an empty interval"
@@ -1617,7 +1645,10 @@ fn meetings_search_is_literal_and_finds_matches_older_than_the_recent_list() {
             &row,
             &[
                 turn(Source::MacAudio, 64_000, 96_000, "公開日 80%_"),
-                turn(Source::Microphone, 16_000, 32_000, "公開日の確認"),
+                TurnRow {
+                    ordinal: meetings::TurnId(1),
+                    ..turn(Source::Microphone, 16_000, 32_000, "公開日の確認")
+                },
             ],
         )
         .unwrap();
@@ -1714,7 +1745,10 @@ fn subtitle_exports_reuse_the_private_save_gate_and_order_the_final_turns() {
     let record = manifest("ready", wall_now_ms(), 160_000);
     let turns = [
         turn(Source::MacAudio, 32_000, 48_000, "相手側"),
-        turn(Source::Microphone, 0, 16_000, "最初"),
+        TurnRow {
+            ordinal: meetings::TurnId(1),
+            ..turn(Source::Microphone, 0, 16_000, "最初")
+        },
     ];
     store
         .insert_meeting(&finished_row_for(&record), &turns)
@@ -1805,13 +1839,13 @@ fn meeting_notes_are_bound_to_a_transcript_and_follow_retention() {
     let turns = [turn(Source::Microphone, 16_000, 32_000, "予算は未定です。")];
     let citation = Citation {
         kind: Kind::Question,
-        turn: 0,
+        turn: meetings::TurnId(0),
         bytes: 0..turns[0].text.len(),
     };
     let token = CancelToken::new();
     store.insert_meeting(&row, &turns).unwrap();
     let mut invalid = citation.clone();
-    invalid.turn = 1;
+    invalid.turn = meetings::TurnId(1);
     assert!(
         store
             .save_notes(&row.id, &turns, &[invalid], &token)
@@ -1958,7 +1992,15 @@ fn markers_use_shared_audio_clock_survive_retry_and_follow_meeting_retention() {
     store
         .write_meeting(&interrupted, &[], &markers, false)
         .unwrap();
-    assert_eq!(store.meeting_markers(&id).unwrap(), markers);
+    assert_eq!(
+        store
+            .meeting_markers(&id)
+            .unwrap()
+            .iter()
+            .map(|marker| marker.at_ms)
+            .collect::<Vec<_>>(),
+        markers
+    );
     let final_row = finished_row_for(&manifest);
     let final_turns = [turn(
         Source::MacAudio,
@@ -1970,7 +2012,15 @@ fn markers_use_shared_audio_clock_survive_retry_and_follow_meeting_retention() {
         .write_meeting(&final_row, &final_turns, &markers, true)
         .unwrap();
     assert_eq!(store.meeting_turns(&id).unwrap(), final_turns);
-    assert_eq!(store.meeting_markers(&id).unwrap(), markers);
+    assert_eq!(
+        store
+            .meeting_markers(&id)
+            .unwrap()
+            .iter()
+            .map(|marker| marker.at_ms)
+            .collect::<Vec<_>>(),
+        markers
+    );
     assert!(store.delete_meeting(&id).unwrap());
     assert!(store.meeting_markers(&id).unwrap().is_empty());
     store

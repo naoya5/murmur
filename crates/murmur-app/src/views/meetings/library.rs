@@ -21,6 +21,7 @@ pub struct Library {
     results: Results,
     pub full: bool,
     pub(super) handoff: super::handoff::Handoff,
+    pub(super) marker_editor: super::markers::Editor,
 }
 
 #[derive(Default)]
@@ -41,8 +42,13 @@ impl Library {
         self.handoff.clear();
     }
 
-    fn invalidate(&mut self) {
+    pub fn clear_private_forms(&mut self) {
         self.clear_handoff();
+        self.marker_editor.clear();
+    }
+
+    fn invalidate(&mut self) {
+        self.clear_private_forms();
         self.generation = self.generation.wrapping_add(1);
         self.results = Results::Recent;
         self.full = false;

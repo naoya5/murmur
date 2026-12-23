@@ -42,7 +42,7 @@ use murmur_core::text::FormatOptions;
 use crate::adapters::audio::{
     MeetingMic, MeetingMicConfig, open_meeting_microphone, open_meeting_microphone_disarmed,
 };
-use crate::adapters::store::{MeetingRow, Store, StoreError, TurnRow};
+use crate::adapters::store::{MarkerRow, MeetingRow, Store, StoreError, TurnRow};
 use crate::adapters::system_audio::{self, SystemAudio, SystemAudioStop};
 use crate::adapters::track::{TrackStats, host_now_ns};
 use crate::app::App;
@@ -176,7 +176,7 @@ pub struct Snapshot {
 pub struct Detail {
     pub summary: Summary,
     pub turns: Vec<TurnRow>,
-    pub markers: Vec<u64>,
+    pub markers: Vec<MarkerRow>,
     pub notes: notes::Status,
 }
 
@@ -692,6 +692,28 @@ impl Meetings {
         }))
     }
 
+    /// Edits a marker only when it still belongs to the selected saved meeting.
+    pub fn name_marker(
+        &self,
+        id: &str,
+        marker: &MarkerRow,
+        input: &str,
+    ) -> Result<bool, StoreError> {
+        let Some(name) = meetings::marker_label(input) else {
+            return Err(StoreError::BadValue("meeting_markers.label"));
+        };
+        let inner = self.lock();
+        if !inner.enabled
+            || !inner.machine.state().accepts_start()
+            || inner.scanning
+            || inner.selected.as_deref() != Some(id)
+        {
+            return Ok(false);
+        }
+        self.store
+            .name_meeting_marker(id, marker, name, library::cutoff(wall_now_ms()))
+    }
+
     /// Bookmark the current moment; a delayed click from another recording is a no-op.
     pub fn mark_moment(&self, expected_id: &str) -> bool {
         let mut inner = self.lock();
@@ -749,12 +771,11 @@ impl Meetings {
         let rows = self.store.meeting_turns(id)?;
         let mut turns: Vec<Turn> = rows
             .into_iter()
-            .enumerate()
-            .map(|(index, row)| Turn {
+            .map(|row| Turn {
                 source: row.source,
                 start_frame: row.start_frame,
                 end_frame: row.end_frame,
-                sequence: u32::try_from(index).unwrap_or(u32::MAX),
+                sequence: row.ordinal.0,
                 text: row.text,
             })
             .collect();
@@ -2617,7 +2638,9 @@ fn process_windows(
     meetings::order_turns(&mut turns);
     let rows = turns
         .into_iter()
-        .map(|turn| TurnRow {
+        .enumerate()
+        .map(|(index, turn)| TurnRow {
+            ordinal: meetings::TurnId(u32::try_from(index).unwrap_or(u32::MAX)),
             source: turn.source,
             start_frame: turn.start_frame,
             end_frame: turn.end_frame,
@@ -2679,7 +2702,7 @@ fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) {
         }
         let row = draft_row(&manifest, Some(ErrorCode::Shutdown));
         if store
-            .write_meeting(&row, &[], &manifest.marker_offsets_ms(), false)
+            .insert_meeting_with_markers(&row, &[], &manifest.marker_offsets_ms())
             .is_ok()
         {
             tracing::info!(meeting = %manifest.id, "a draft was kept as interrupted");

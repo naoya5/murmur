@@ -42,6 +42,40 @@ pub const BYTES_PER_FRAME: u64 = 2;
 /// Version of the scratch manifest and of the stored row shape.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// A persisted utterance ordinal, scoped to the selected meeting. Never a vector index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TurnId(pub u32);
+
+/// The ordinal of a user-placed moment, scoped to the selected meeting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MarkerId(pub u32);
+
+/// Marker names are local user-entered metadata. An empty name clears the label.
+pub fn marker_label(value: &str) -> Option<Option<&str>> {
+    let trimmed = value.trim();
+    if value.chars().any(|c| {
+        c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) || trimmed.len() > 512 || trimmed.chars().count() > 80 {
+        return None;
+    }
+    Some((!trimmed.is_empty()).then_some(trimmed))
+}
+
+#[cfg(test)]
+#[test]
+fn marker_names_are_bounded_single_line_user_metadata() {
+    assert_eq!(
+        marker_label("  次回の議題 📝  "),
+        Some(Some("次回の議題 📝"))
+    );
+    assert_eq!(marker_label("  "), Some(None));
+    assert!(marker_label("a\nb").is_none());
+    assert!(marker_label("a\u{202e}b").is_none());
+    assert!(marker_label(&"あ".repeat(81)).is_none());
+    assert!(marker_label(&"🎉".repeat(80)).is_some());
+}
+
 /// The two sources of one meeting. The order is stable and is the tie break of the turn order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

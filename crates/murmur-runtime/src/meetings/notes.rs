@@ -147,15 +147,15 @@ impl Job {
         let turns = store
             .meeting_turns(&self.id)
             .map_err(|_| Failure::Storage)?;
-        if store
-            .meeting_notes(&self.id, &turns)
-            .map_err(|_| Failure::Storage)?
-            .is_some()
-        {
-            return Ok(());
+        match store.meeting_notes(&self.id, &turns) {
+            Ok(Some(_)) => return Ok(()),
+            // Invalid or incompatible references are never shown. A deliberate regeneration
+            // can replace them, but a database failure still aborts.
+            Ok(None) | Err(super::StoreError::BadValue(_)) => {}
+            Err(_) => return Err(Failure::Storage),
         }
         let mut citations = Vec::new();
-        for batch in batches(turns.iter().map(|turn| turn.text.as_str())) {
+        for batch in batches(turns.iter().map(|turn| (turn.ordinal, turn.text.as_str()))) {
             if self.cancel.is_cancelled() || started.elapsed() > Duration::from_secs(180) {
                 return Err(Failure::TimedOut);
             }
@@ -163,7 +163,7 @@ impl Job {
             citations.extend(batch.validate(result).ok_or(Failure::Unverified)?);
         }
         if citations.iter().any(|cite| {
-            turns.get(cite.turn).is_none_or(|turn| {
+            TurnRow::by_id(&turns, cite.turn).is_none_or(|turn| {
                 murmur_core::meetings::ms_at_frame(turn.start_frame) > row.duration_ms
             })
         }) {

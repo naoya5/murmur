@@ -1172,6 +1172,10 @@ fn meetings_screen(name: &str, enabled: bool, japanese: bool, viewport: (f32, f3
 
 /// A stored meeting: `minutes` old, with one turn per source.
 fn seed_meeting(screen: &Screen, minutes: i64) -> String {
+    seed_meeting_with_markers(screen, minutes, &[])
+}
+
+fn seed_meeting_with_markers(screen: &Screen, minutes: i64, markers: &[u64]) -> String {
     let meetings = screen
         .services
         .meetings()
@@ -1195,12 +1199,14 @@ fn seed_meeting(screen: &Screen, minutes: i64) -> String {
     };
     let turns = vec![
         murmur_runtime::adapters::store::TurnRow {
+            ordinal: murmur_core::meetings::TurnId(0),
             source: murmur_core::meetings::Source::Microphone,
             start_frame: 0,
             end_frame: 16_000,
             text: "the local side".to_owned(),
         },
         murmur_runtime::adapters::store::TurnRow {
+            ordinal: murmur_core::meetings::TurnId(1),
             source: murmur_core::meetings::Source::MacAudio,
             start_frame: 32_000,
             end_frame: 48_000,
@@ -1210,7 +1216,7 @@ fn seed_meeting(screen: &Screen, minutes: i64) -> String {
     screen
         .services
         .store()
-        .insert_meeting(&row, &turns)
+        .insert_meeting_with_markers(&row, &turns, markers)
         .expect("the meeting is stored");
     meetings.reload();
     id
@@ -2271,6 +2277,7 @@ fn summary_citation_reveals_its_final_transcript_turn() {
         detail.turns = (0..19)
             .map(|i| {
                 let mut turn = template.clone();
+                turn.ordinal = murmur_core::meetings::TurnId(i as u32);
                 turn.start_frame = i * 32000;
                 turn.end_frame = turn.start_frame + 16000;
                 turn
@@ -2280,7 +2287,7 @@ fn summary_citation_reveals_its_final_transcript_turn() {
         detail.turns[18].text = decision.to_owned();
         detail.notes = Status::Ready(vec![Citation {
             kind: Kind::Decision,
-            turn: 18,
+            turn: murmur_core::meetings::TurnId(18),
             bytes: 0..decision.len(),
         }]);
     });
@@ -2309,6 +2316,7 @@ fn a_marker_reveals_the_correct_transcript_turn_even_with_search_filtering() {
     let row = store.meeting(&id).unwrap().unwrap();
     let turns: Vec<_> = (0..24)
         .map(|i| TurnRow {
+            ordinal: murmur_core::meetings::TurnId(i as u32),
             source: Source::MacAudio,
             start_frame: frame_at(i * 2200),
             end_frame: frame_at(i * 2200 + 1500),
@@ -2337,7 +2345,15 @@ fn a_marker_reveals_the_correct_transcript_turn_even_with_search_filtering() {
             .detail
             .as_mut()
             .unwrap();
-        detail.markers = vec![42_000, 59_900];
+        detail.markers = [42_000, 59_900]
+            .into_iter()
+            .enumerate()
+            .map(|(i, at_ms)| murmur_runtime::adapters::store::MarkerRow {
+                ordinal: murmur_core::meetings::MarkerId(i as u32),
+                at_ms,
+                label: None,
+            })
+            .collect();
     });
     screen.settle();
     assert!(!screen.has("meetings-turn-19"));
@@ -2356,6 +2372,91 @@ fn a_marker_reveals_the_correct_transcript_turn_even_with_search_filtering() {
     screen.update(|main| main.meeting_records_hidden = true);
     screen.settle();
     assert!(!screen.has("meetings-marker-0"));
+}
+
+#[test]
+fn a_named_marker_is_edited_through_rune_without_exporting_its_label() {
+    let mut screen = meetings_screen("named-moment", true, true, (980.0, 960.0));
+    let id = seed_meeting_with_markers(&screen, 5, &[500, 25_008]);
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    screen.press("meetings-marker-name-1");
+    screen.press("meetings-marker-input");
+    screen.rt.ime(Ime::Commit("📝 次回までの確認".into()));
+    screen.settle();
+    assert!(screen.has("meetings-marker-save"));
+    screen.press("meetings-marker-save");
+    let meetings = screen.services.meetings().unwrap();
+    let detail = meetings.detail(&id).unwrap().unwrap();
+    assert_eq!(
+        detail.markers[1].label.as_deref(),
+        Some("📝 次回までの確認")
+    );
+    assert_eq!(detail.markers[1].at_ms, 25_008);
+    assert!(screen.text().contains("📝 次回までの確認"));
+    assert!(screen.text().contains("00:25.008") || screen.text().contains("0:25.008"));
+    assert!(
+        !meetings
+            .markdown(&id, true)
+            .unwrap()
+            .contains("次回までの確認")
+    );
+    assert!(meetings.search("次回までの確認").unwrap().is_empty());
+    screen.press("meetings-marker-name-1");
+    screen.press("meetings-marker-input");
+    screen.rt.ime(Ime::Commit("下書き".into()));
+    screen.press("meetings-marker-cancel");
+    assert_eq!(
+        screen
+            .services
+            .meetings()
+            .unwrap()
+            .detail(&id)
+            .unwrap()
+            .unwrap()
+            .markers[1]
+            .label
+            .as_deref(),
+        Some("📝 次回までの確認")
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU; set MURMUR_PREVIEW_DIR to an existing output directory"]
+fn render_named_moments_preview() {
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+    let out = std::path::PathBuf::from(
+        std::env::var_os("MURMUR_PREVIEW_DIR").expect("preview directory"),
+    );
+    let (w, h) = (980, 900);
+    let mut screen = meetings_screen("named-moment-preview", true, true, (w as f32, h as f32));
+    let id = seed_meeting_with_markers(&screen, 5, &[500, 4_500, 25_008]);
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    let meetings = screen.services.meetings().unwrap();
+    let detail = meetings.detail(&id).unwrap().unwrap();
+    assert!(
+        meetings
+            .name_marker(&id, &detail.markers[0], "開始時の確認")
+            .unwrap()
+    );
+    assert!(
+        meetings
+            .name_marker(&id, &detail.markers[2], "来週までの対応")
+            .unwrap()
+    );
+    screen.update(Main::meetings_changed);
+    let gpu = Gpu::headless();
+    let target = Offscreen::new(&gpu.device, w, h);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    for name in ["Murmur-Moments.png", "Murmur-Moments-Edit.png"] {
+        screen.settle();
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut screen.rt);
+        write_png(&out.join(name), w, h, &target.read(&gpu.device)).unwrap();
+        if !screen.has("meetings-marker-input") {
+            screen.press("meetings-marker-name-1");
+        }
+    }
 }
 
 #[test]
