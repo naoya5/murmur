@@ -2387,6 +2387,13 @@ fn fresh_haas_onboarding_lists_only_the_selected_route_and_preserves_english() {
             screen.services.settings().haas_v15.dictation_enabled,
             "queued download locks route selection"
         );
+        let english = format!("segment-{}", screen.rt.state.t().common.english);
+        screen.press(&english);
+        assert_eq!(
+            screen.services.settings().language,
+            Language::Ja,
+            "queued download locks language"
+        );
         screen.update(|main| {
             main.onboarding.queued_downloads.remove(HAAS_V15_COREML_ID);
         });
@@ -2402,6 +2409,15 @@ fn fresh_haas_onboarding_lists_only_the_selected_route_and_preserves_english() {
             let snapshot = main.snapshot.as_mut().unwrap();
             snapshot.haas_helper = true;
             snapshot.haas_installed = true;
+            snapshot.haas_ready = false;
+        });
+        screen.press("onboard-next");
+        assert_eq!(
+            screen.rt.state.onboarding.step, 2,
+            "missing VAD blocks Next"
+        );
+        screen.update(|main| {
+            let snapshot = main.snapshot.as_mut().unwrap();
             snapshot.haas_ready = true;
             snapshot
                 .models

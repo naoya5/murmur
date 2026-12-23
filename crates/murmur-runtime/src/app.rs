@@ -85,10 +85,10 @@ impl Paths {
 }
 
 fn clean_install_root(root: &std::path::Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(root) else {
+    let Ok(mut entries) = std::fs::read_dir(root) else {
         return false;
     };
-    entries.into_iter().all(|entry| {
+    entries.all(|entry| {
         let Ok(entry) = entry else {
             return false;
         };
