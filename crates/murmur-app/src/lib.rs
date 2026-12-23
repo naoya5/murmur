@@ -199,7 +199,21 @@ fn start() -> Result<Shell, String> {
         "Murmur starting on the Rune shell"
     );
 
-    let loaded = settings_file::load(&paths.settings);
+    let mut loaded = settings_file::load(&paths.settings);
+    // Missing settings alone can be a pre-existing installation with a removed
+    // settings file. Never change its recognition route by guessing.
+    let clean_data = loaded.first_run && paths.clean_install_data();
+    if loaded.first_run && clean_data {
+        loaded.prefer_fresh_haas(true, murmur_runtime::app::haas_platform_helper_available());
+        // Persist before creating the database: closing the app in the welcome
+        // guide must not silently revert the new default on the next launch.
+        if loaded.settings.haas_v15.dictation_enabled
+            && let Err(error) = settings_file::save(&paths.settings, &loaded.settings)
+        {
+            tracing::warn!(%error, "could not persist first-run model selection");
+            loaded.settings.haas_v15.dictation_enabled = false;
+        }
+    }
     if loaded.recovered {
         tracing::warn!(
             "settings file was unreadable; started with defaults (old file kept as .bak)"

@@ -155,11 +155,13 @@ pub fn update(
     if keys
         .iter()
         .any(|k| matches!(k, SettingKey::Language | SettingKey::Models))
+        || old.haas_v15.dictation_enabled != next.haas_v15.dictation_enabled
     {
-        services.ensure_model_loaded(next.language);
-    }
-    if !old.haas_v15.dictation_enabled && next.haas_v15.dictation_enabled {
-        services.prepare_haas_dictation();
+        if next.haas_v15.dictation_enabled && next.language == murmur_core::Language::Ja {
+            services.prepare_haas_dictation();
+        } else {
+            services.ensure_model_loaded(next.language);
+        }
     }
     host.settings_changed(&next);
     host.refresh_tray();
@@ -305,7 +307,11 @@ pub fn apply_at_start(host: &dyn RuntimeHost, services: &Arc<App>) {
     // A no-op while the annotations folder does not exist.
     spawn_bundle_cleanup(services, settings.annotations_retention_days);
     sync_autostart(host, settings.launch_at_login);
-    services.ensure_model_loaded(settings.language);
+    // The shell launches verified v1.5 readiness on its blocking worker.
+    // Do not race it by preloading an unrelated legacy Japanese model.
+    if !settings.haas_v15.dictation_enabled || settings.language != murmur_core::Language::Ja {
+        services.ensure_model_loaded(settings.language);
+    }
     let store = services.store().clone();
     let retention = settings.history_retention;
     task::spawn_blocking(move || crate::history::apply_retention(&store, retention));

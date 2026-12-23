@@ -73,6 +73,64 @@ impl Paths {
         }
         Ok(paths)
     }
+
+    /// A missing settings file is not enough to identify a first install.
+    /// Only empty model/spool directories and the just-created debug log
+    /// directory are expected before opening the database. Any unexpected
+    /// entry (including profiles, drafts, backups and database sidecars)
+    /// conservatively preserves the legacy route.
+    pub fn clean_install_data(&self) -> bool {
+        clean_install_root(&self.data)
+    }
+}
+
+fn clean_install_root(root: &std::path::Path) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.all(|entry| {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            return false;
+        }
+        match entry.file_name().to_str() {
+            Some("logs") => true,
+            Some("models" | "spool") => {
+                std::fs::read_dir(entry.path()).is_ok_and(|mut contents| contents.next().is_none())
+            }
+            _ => false,
+        }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn clean_install_gate_preserves_existing_profile_draft_model_or_settings_backup() {
+    let root = std::env::temp_dir().join(format!("murmur-clean-data-{}", uuid::Uuid::new_v4()));
+    for dir in ["models", "spool", "logs"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    assert!(clean_install_root(&root));
+    for name in [
+        "models/old.gguf",
+        "spool/interrupted.pcm",
+        "settings.json.bak",
+        "murmur.db-wal",
+    ] {
+        let path = root.join(name);
+        std::fs::write(&path, b"fixture").unwrap();
+        assert!(!clean_install_root(&root), "{name}");
+        std::fs::remove_file(path).unwrap();
+    }
+    for dir in ["haas-speaker", "meetings", "annotations"] {
+        let path = root.join(dir);
+        std::fs::create_dir(&path).unwrap();
+        assert!(!clean_install_root(&root), "{dir}");
+        std::fs::remove_dir(path).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// `~/Library/<folder>/<bundle id>`: where macOS keeps one app's data (Application Support) and
@@ -83,6 +141,18 @@ fn support_dir(folder: &str) -> Result<PathBuf, String> {
         .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| "HOME is not set".to_owned())?;
     Ok(home.join("Library").join(folder).join(BUNDLE_ID))
+}
+
+/// A fresh installation must have the same verified helper and platform
+/// support as an explicit model installation; no model is fetched here.
+pub fn haas_platform_helper_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::macos::meetings_supported()
+            && crate::adapters::haas_model::bundled_helper().is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 pub struct App {
@@ -215,17 +285,9 @@ impl App {
         Some((model, vad))
     }
 
-    /// Check the opt-in helper once from a blocking settings/view task.
+    /// Check the helper once from a blocking settings/view task.
     pub fn haas_helper_available(&self) -> bool {
-        *self.haas_helper.get_or_init(|| {
-            #[cfg(target_os = "macos")]
-            {
-                crate::platform::macos::meetings_supported()
-                    && crate::adapters::haas_model::bundled_helper().is_some()
-            }
-            #[cfg(not(target_os = "macos"))]
-            false
-        })
+        *self.haas_helper.get_or_init(haas_platform_helper_available)
     }
 
     fn haas_model_path(&self) -> Option<&PathBuf> {
@@ -373,9 +435,22 @@ impl App {
 
     /// Performs startup readiness off the UI thread when this route was selected.
     pub fn prepare_haas_dictation(&self) {
-        if self.settings().haas_v15.dictation_enabled
+        let settings = self.settings();
+        if settings.haas_v15.dictation_enabled
+            // Verify even with English primary, for the Japanese alternate hotkey.
             && self.check_haas_dictation()
+            && settings.language == Language::Ja
             && let Some((model, vad)) = self.dictation_model_specs(Language::Ja, true)
+            && self.inference.loaded_model() != Some(model.entry.id)
+        {
+            self.inference.preload(model, vad);
+        }
+    }
+
+    /// Preload only the route selected for ordinary dictation. Legacy callers
+    /// (Meetings, translation, annotations) keep using model_specs separately.
+    pub fn ensure_dictation_model_loaded(&self, language: Language, use_haas: bool) {
+        if let Some((model, vad)) = self.dictation_model_specs(language, use_haas)
             && self.inference.loaded_model() != Some(model.entry.id)
         {
             self.inference.preload(model, vad);

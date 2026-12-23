@@ -946,7 +946,8 @@ impl Controller {
         }
         // The model may still be loading; recording starts anyway.
         if stream.is_none() {
-            self.services.ensure_model_loaded(language);
+            self.services
+                .ensure_dictation_model_loaded(language, haas_selected);
         }
 
         let tx = self.tx.clone();

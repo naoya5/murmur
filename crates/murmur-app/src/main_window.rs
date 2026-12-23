@@ -1226,7 +1226,17 @@ impl Main {
             // touch the network.
             return;
         };
+        // Lock the first-run route synchronously, before the downloader
+        // emits progress. Do not expose a cancellable Models operation until
+        // it has actually registered with the model store.
+        if self.models.progress.contains_key(&id) || self.onboarding.queued_downloads.contains(&id)
+        {
+            return;
+        }
         self.models.errors.remove(&id);
+        if !self.settings.onboarding_completed {
+            self.onboarding.queued_downloads.insert(id.clone());
+        }
         let catalogue = services.models().clone();
         let progress = handle.clone();
         let finished = handle.clone();
@@ -1244,6 +1254,17 @@ impl Main {
             } else {
                 catalogue.download(&finish_id, tick).await
             };
+            if outcome.is_ok()
+                && services.settings().haas_v15.dictation_enabled
+                && services.settings().language == murmur_core::Language::Ja
+                && matches!(
+                    finish_id.as_str(),
+                    murmur_core::settings::HAAS_V15_COREML_ID | murmur_core::catalog::VAD_MODEL
+                )
+            {
+                let prepare = services.clone();
+                let _job = task::spawn_blocking(move || prepare.prepare_haas_dictation());
+            }
             let failure = outcome.as_ref().err().and_then(|error| {
                 use murmur_runtime::adapters::models::ModelError;
                 (!matches!(
@@ -1253,6 +1274,7 @@ impl Main {
                 .then(|| error.to_string())
             });
             finished.update(move |main: &mut Main, _tx| {
+                main.onboarding.queued_downloads.remove(&finish_id);
                 main.models.set_progress(&finish_id, None);
                 if let Some(failure) = failure {
                     let sentence = main.download_error(&failure);
