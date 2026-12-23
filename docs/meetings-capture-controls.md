@@ -67,8 +67,8 @@ a missing acknowledgement or failed checkpoint interrupts rather than claims suc
 Preview explicitly stays disabled after the first microphone operation; final transcription
 reads admitted segments. The one-hour cap includes the muted interval.
 
-Still not implemented: all-source pause/resume (needs a symmetric physical close/ack and
-reopen for the system tap), and dictation coexistence (would require safe lease transfer).
+At the mic-only stage, all-source pause/resume still required symmetric physical close/ack and
+reopen for the system tap; dictation coexistence remains a separate feature.
 
 Target generation-fenced state transitions for future all-source pause are: bound to meeting UUID, capture
 generation and transition sequence. Mute fences and closes **Murmur's own** local mic
@@ -149,7 +149,7 @@ See [AudioDeviceStop](https://developer.apple.com/documentation/coreaudio/audiod
 and [AudioHardwareDestroyProcessTap](https://developer.apple.com/documentation/coreaudio/audiohardwaredestroyprocesstap(_:)).
 Real device-close behavior remains a manual Mac acceptance requirement.
 
-All-source Pause/Resume remains deliberately hidden. Unlike the microphone,
+At the system lifecycle stage, all-source Pause/Resume was deliberately hidden. Unlike the microphone,
 a new process tap may deliver silent buffers when authorization is refused.
 The existing initial consent flow verifies the tap using an audible, known signal;
 a resumed source must not silently replay that signal or pretend silent buffers

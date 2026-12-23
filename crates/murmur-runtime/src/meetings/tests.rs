@@ -2063,3 +2063,22 @@ fn stop_during_pair_reopen_cancels_both_and_never_admits_reserved_files() {
     assert_eq!(manifest.track(Source::MacAudio).frames, 160);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn missing_pair_close_results_recover_both_initial_prefixes() {
+    let root = temp_root("pair-timeout-recovery");
+    let scratch = Scratch::new(root.join("meetings"));
+    let id = uuid::Uuid::new_v4().to_string();
+    let manifest = draft(&scratch, &id, wall_now_ms(), 0);
+    write_track(&scratch, &id, Source::Microphone, &[123; 160]);
+    write_track(&scratch, &id, Source::MacAudio, &[456; 320]);
+    let FinishOutcome::Draft { manifest, code } =
+        finish_session_tracks(&scratch, manifest, None, None, Some(ErrorCode::SourceLost))
+    else {
+        panic!("both prefixes must survive timeout")
+    };
+    assert_eq!(code, ErrorCode::SourceLost);
+    assert_eq!(manifest.track(Source::Microphone).frames, 160);
+    assert_eq!(manifest.track(Source::MacAudio).frames, 320);
+    let _ = std::fs::remove_dir_all(root);
+}

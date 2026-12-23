@@ -2335,21 +2335,31 @@ fn finish_session_tracks(
         if let Err(error) = record_mic_stop(&mut manifest, index, sealed) {
             reason = reason.or(Some(error));
         }
-    } else if !manifest.initial_count_final(Source::Microphone) {
-        // A closing task may miss its deadline. Recover the complete initial
-        // prefix through the old length-based recovery rule, never fabricate it.
-        if reason.is_some()
-            && manifest.state == DraftState::Recording
-            && let Ok(mut recovered) = scratch.read(&manifest.id)
-            && scratch.recover(&mut recovered).is_ok()
-        {
-            let mut track = recovered.track(Source::Microphone);
-            if track.first_host_ns == 0 {
-                track.first_host_ns = manifest.track(Source::Microphone).first_host_ns;
+    }
+    // If a close owner did not report before the deadline, recover both
+    // unfinished initial files. Later reservations never authorize raw lengths.
+    let recover_mic = !manifest.initial_count_final(Source::Microphone);
+    let recover_mac = !finalize_mac && !manifest.initial_count_final(Source::MacAudio);
+    if (recover_mic || recover_mac)
+        && reason.is_some()
+        && manifest.state == DraftState::Recording
+        && let Ok(mut recovered) = scratch.read(&manifest.id)
+        && scratch.recover(&mut recovered).is_ok()
+    {
+        for (source, recover) in [
+            (Source::Microphone, recover_mic),
+            (Source::MacAudio, recover_mac),
+        ] {
+            if recover {
+                let mut track = recovered.track(source);
+                if track.first_host_ns == 0 {
+                    track.first_host_ns = manifest.track(source).first_host_ns;
+                }
+                manifest.set_track(track);
+                manifest.finalize_initial_count(source);
             }
-            manifest.set_track(track);
-            manifest.finalize_initial_count(Source::Microphone);
         }
+        manifest.align();
     }
     // Finalize only the system track here; earlier mic segments have already
     // normalized their transport gaps and must not be trimmed a second time.
