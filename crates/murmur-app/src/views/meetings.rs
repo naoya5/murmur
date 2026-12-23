@@ -78,7 +78,8 @@ pub fn view(main: &Main, t: Tokens) -> El {
                     false,
                     false,
                     |main: &mut Main| {
-                        main.settings_ui.tab = crate::views::settings::SettingsTab::Recording;
+                        main.settings_ui
+                            .select_tab(crate::views::settings::SettingsTab::Recording);
                         main.set_tab(crate::main_window::Tab::Settings);
                     },
                 )),
