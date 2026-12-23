@@ -671,6 +671,23 @@ fn wav_source_main(
     started: Instant,
     open_tx: &mpsc::Sender<Result<Opened, AudioError>>,
 ) {
+    wav_source_with_ticks(path, shared, started, open_tx, |clock, rate, _delivered| {
+        thread::park_timeout(Duration::from_millis(10));
+        Some((clock.elapsed().as_secs_f64() * f64::from(rate)) as usize)
+    });
+}
+
+/// The debug source's real sample-delivery loop. A tick gives the cumulative frame count
+/// due at this point (or None to finish). Tests can provide acknowledged frame boundaries
+/// instead of wall-clock sleeps; the normal debug source still uses the real-time clock.
+#[cfg(debug_assertions)]
+fn wav_source_with_ticks(
+    path: &Path,
+    shared: &Arc<Shared>,
+    started: Instant,
+    open_tx: &mpsc::Sender<Result<Opened, AudioError>>,
+    mut tick: impl FnMut(Instant, u32, usize) -> Option<usize>,
+) {
     let (samples, rate, channels) = match read_wav(path) {
         Ok(wav) => wav,
         Err(e) => {
@@ -698,9 +715,10 @@ fn wav_source_main(
     let clock = Instant::now();
     let mut delivered: usize = 0; // frames handed out so far (file, then silence)
     while !shared.owner_stopped() {
-        thread::park_timeout(Duration::from_millis(10));
+        let Some(due) = tick(clock, rate, delivered) else {
+            return;
+        };
         shared.mark_first_callback(started);
-        let due = (clock.elapsed().as_secs_f64() * f64::from(rate)) as usize;
         while delivered < due {
             if shared.owner_stopped() {
                 return;
@@ -2168,26 +2186,64 @@ mod tests {
     fn paused_audio_is_dropped() {
         let dir = temp_dir("pause");
         let wav = dir.join("in.wav");
-        write_wav(&wav, 16_000, 1, &sine(16_000, 440.0, 2.0, 0.6));
-        let rec = Recorder::start(
+        // Exactly representable, distinct markers before, during and after pause. The three
+        // phases are 300 / 600 / 300 ms of samples, regardless of thread scheduling.
+        let before = vec![0.125; 4_800];
+        let excluded = vec![0.5; 9_600];
+        let resumed = vec![-0.25; 4_800];
+        let samples = [before.as_slice(), excluded.as_slice(), resumed.as_slice()].concat();
+        write_wav(&wav, TARGET_RATE, 1, &samples);
+
+        let tapped = Arc::new(Mutex::new(Vec::new()));
+        let tap = Arc::clone(&tapped);
+        let (ticks, tick_rx) = mpsc::channel::<usize>();
+        let (ack_tx, acks) = mpsc::channel::<usize>();
+        // Bounded waits protect the test from a stuck owner, not from timing variation
+        // in the sample count. An acknowledgement means the previous tick is delivered.
+        let timeout = Duration::from_secs(10);
+        let rec = Recorder::start_inner(
             AudioConfig {
-                device: Some(format!("wav:{}", wav.display())),
+                device: None,
                 spool_path: dir.join("rec.pcm"),
-                tap: None,
+                tap: Some(Box::new(move |pcm| {
+                    tap.lock().unwrap().extend_from_slice(pcm)
+                })),
             },
             Box::new(|_| {}),
+            None,
+            CancelToken::new(),
+            OPEN_TIMEOUT,
+            move |_device, shared, started, open_tx| {
+                wav_source_with_ticks(&wav, shared, started, open_tx, |_, _, delivered| {
+                    ack_tx.send(delivered).ok()?;
+                    tick_rx.recv_timeout(timeout).ok()
+                });
+            },
         )
         .unwrap();
-        thread::sleep(Duration::from_millis(300));
+
+        assert_eq!(acks.recv_timeout(timeout).unwrap(), 0);
+        let advance = |due| {
+            ticks.send(due).unwrap();
+            assert_eq!(acks.recv_timeout(timeout).unwrap(), due);
+        };
+        advance(before.len());
         rec.set_paused(true);
-        thread::sleep(Duration::from_millis(600));
+        advance(before.len() + excluded.len());
         rec.set_paused(false);
-        thread::sleep(Duration::from_millis(300));
+        advance(samples.len());
+        // Finish the synthetic source; stop joins the owner and drains the real converter.
+        drop(ticks);
         let audio = rec.stop().unwrap();
+        let expected = [before, resumed].concat();
+        assert_eq!(audio.duration_ms, 600);
+        assert_eq!(audio.pcm.len(), expected.len());
+        assert!(audio.pcm == expected, "paused samples must not enter PCM");
+        let spool = read_spool(&audio.spool_path).unwrap();
+        assert!(spool == expected, "paused samples must not enter spool");
         assert!(
-            (450..=800).contains(&audio.duration_ms),
-            "duration {} ms",
-            audio.duration_ms
+            *tapped.lock().unwrap() == expected,
+            "paused samples must not enter tap"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
