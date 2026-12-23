@@ -73,6 +73,64 @@ impl Paths {
         }
         Ok(paths)
     }
+
+    /// A missing settings file is not enough to identify a first install.
+    /// Only empty model/spool directories and the just-created debug log
+    /// directory are expected before opening the database. Any unexpected
+    /// entry (including profiles, drafts, backups and database sidecars)
+    /// conservatively preserves the legacy route.
+    pub fn clean_install_data(&self) -> bool {
+        clean_install_root(&self.data)
+    }
+}
+
+fn clean_install_root(root: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.into_iter().all(|entry| {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            return false;
+        }
+        match entry.file_name().to_str() {
+            Some("logs") => true,
+            Some("models" | "spool") => {
+                std::fs::read_dir(entry.path()).is_ok_and(|mut contents| contents.next().is_none())
+            }
+            _ => false,
+        }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn clean_install_gate_preserves_existing_profile_draft_model_or_settings_backup() {
+    let root = std::env::temp_dir().join(format!("murmur-clean-data-{}", uuid::Uuid::new_v4()));
+    for dir in ["models", "spool", "logs"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    assert!(clean_install_root(&root));
+    for name in [
+        "models/old.gguf",
+        "spool/interrupted.pcm",
+        "settings.json.bak",
+        "murmur.db-wal",
+    ] {
+        let path = root.join(name);
+        std::fs::write(&path, b"fixture").unwrap();
+        assert!(!clean_install_root(&root), "{name}");
+        std::fs::remove_file(path).unwrap();
+    }
+    for dir in ["haas-speaker", "meetings", "annotations"] {
+        let path = root.join(dir);
+        std::fs::create_dir(&path).unwrap();
+        assert!(!clean_install_root(&root), "{dir}");
+        std::fs::remove_dir(path).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// `~/Library/<folder>/<bundle id>`: where macOS keeps one app's data (Application Support) and

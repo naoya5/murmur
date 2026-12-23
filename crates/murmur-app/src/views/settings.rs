@@ -554,19 +554,32 @@ fn recording(main: &Main, t: Tokens) -> El {
             },
         ),
     ));
-    let model = {
-        let id = settings.models.for_language(settings.language);
-        match murmur_core::catalog::find(id) {
-            Some(entry) => entry.display_name,
-            None => id,
+    let model = if settings.language == Language::Ja && settings.haas_v15.dictation_enabled {
+        let label = "Haas-ja-v1.5 (Core ML)";
+        if main.snapshot().is_some_and(|snapshot| snapshot.haas_ready) {
+            label.to_owned()
+        } else {
+            format!(
+                "{label} · {}",
+                if s.locale.tight() {
+                    "準備が必要"
+                } else {
+                    "Setup needed"
+                }
+            )
         }
+    } else {
+        let id = settings.models.for_language(settings.language);
+        murmur_core::catalog::find(id)
+            .map_or(id, |entry| entry.display_name)
+            .to_owned()
     };
     rows.push(ui::link_row_with_icon(
         t,
         Some(ui::Icon::Models),
         "settings-model",
         s.settings.model,
-        Some(model.to_owned()),
+        Some(model),
         s.settings.manage_models,
         |main: &mut Main| main.set_tab(Tab::Models),
     ));

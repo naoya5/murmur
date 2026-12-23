@@ -2444,3 +2444,42 @@ fn onboarding_with_missing_haas_helper_offers_explicit_legacy_choice() {
     assert!(!screen.services.settings().haas_v15.dictation_enabled);
     assert!(screen.text().contains("Haas-ja-v1.0"));
 }
+
+#[test]
+fn recording_settings_model_label_follows_actual_dictation_route_and_readiness() {
+    for language in [UiLanguage::Ja, UiLanguage::En] {
+        let mut settings = Settings {
+            onboarding_completed: true,
+            ui_language: language,
+            ..Settings::default()
+        };
+        settings.haas_v15.dictation_enabled = true;
+        let mut screen = Screen::sized("recording-model-label", settings, &[], (980.0, 1200.0));
+        screen.press("nav-settings");
+        let tab = format!("tab-{}", screen.rt.state.t().settings.recording);
+        screen.press(&tab);
+        let expected = if language == UiLanguage::Ja {
+            "準備が必要"
+        } else {
+            "Setup needed"
+        };
+        assert!(screen.text().contains("Haas-ja-v1.5 (Core ML)"));
+        assert!(screen.text().contains(expected));
+        screen.update(|main| main.snapshot.as_mut().unwrap().haas_ready = true);
+        assert!(!screen.text().contains(expected));
+        let english = format!("segment-{}", screen.rt.state.t().common.english);
+        screen.press(&english);
+        assert!(screen.text().contains("Parakeet"));
+        assert!(!screen.text().contains("Haas-ja-v1.5 (Core ML)"));
+        let japanese = format!("segment-{}", screen.rt.state.t().common.japanese);
+        screen.press(&japanese);
+        screen.press("settings-model");
+        assert!(screen.has("haas-dictation-select"));
+        screen.press("haas-dictation-select");
+        assert!(!screen.services.settings().haas_v15.dictation_enabled);
+        screen.press("nav-settings");
+        screen.press(&tab);
+        assert!(screen.text().contains("Haas-ja-v1.0"));
+        assert!(!screen.text().contains("Haas-ja-v1.5 (Core ML)"));
+    }
+}
