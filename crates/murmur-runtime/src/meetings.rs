@@ -1241,6 +1241,10 @@ impl Meetings {
                     let mut inner = self.lock();
                     if inner.enabled
                         && inner.machine.state() == State::Recording
+                        && inner.machine.source_state(Source::Microphone)
+                            != meetings::SourceState::Failed
+                        && inner.machine.source_state(Source::MacAudio)
+                            != meetings::SourceState::Failed
                         && let Some(session) = inner
                             .session
                             .as_mut()

@@ -2131,9 +2131,11 @@ fn render_meeting_mic_muted_preview() {
     let gpu = Gpu::headless();
     let target = Offscreen::new(&gpu.device, w, h);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    for (japanese, name) in [
-        (true, "Murmur-Mic-Muted-JA.png"),
-        (false, "Murmur-Mic-Muted-EN.png"),
+    for (japanese, dictation, name) in [
+        (true, false, "Murmur-Mic-Muted-JA.png"),
+        (false, false, "Murmur-Mic-Muted-EN.png"),
+        (true, true, "Murmur-Mic-Dictation-JA.png"),
+        (false, true, "Murmur-Mic-Dictation-EN.png"),
     ] {
         let mut screen = meetings_screen(
             "meeting-mic-muted-render",
@@ -2143,7 +2145,7 @@ fn render_meeting_mic_muted_preview() {
         );
         screen.press("nav-meetings");
         fake_recording(&mut screen, "mic-muted-render-fixture", 74_000);
-        screen.update(|main| {
+        screen.update(move |main| {
             let s = &mut main
                 .snapshot
                 .as_mut()
@@ -2153,7 +2155,8 @@ fn render_meeting_mic_muted_preview() {
                 .unwrap()
                 .snapshot;
             s.mic_mode = Some(MicMode::Muted);
-            s.mic_control_ready = true;
+            s.mic_control_ready = !dictation;
+            s.mic_dictation_active = dictation;
             s.preview_blocked = true;
             s.levels = [0.0, 0.65];
         });
