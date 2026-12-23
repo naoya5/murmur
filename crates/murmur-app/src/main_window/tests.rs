@@ -1587,6 +1587,14 @@ fn meetings_require_confirmation_and_a_busy_microphone_never_opens_a_second_stre
     }
 }
 
+// Headless dialog answers do not exercise Rune's native presenter. Keep its capability
+// linked for the same Mac target whose main window offers Open, Save and Choose Folder.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_shell_has_the_native_file_dialog_backend() {
+    let _dialogs = rune::FileDialogs::native();
+}
+
 #[test]
 fn meetings_save_folder_is_only_a_hint_and_can_be_forgotten() {
     let mut screen = meetings_screen("meetings-export-folder", true, false, (980.0, 1_300.0));
