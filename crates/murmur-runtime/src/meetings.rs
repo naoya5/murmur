@@ -53,6 +53,9 @@ use crate::mic_lease::{Holder, MicLease};
 use crate::platform::macos;
 use crate::task;
 
+mod controls;
+use controls::Target;
+pub use controls::{ControlStamp, RecordingControls};
 mod pause_control;
 pub use pause_control::PauseMode;
 use pause_control::{PairJob, PairResult, PauseControl, record_mac_stop};
@@ -1171,6 +1174,10 @@ impl Meetings {
 
     /// Only the explicit UI consent path may request a resume (known-signal playback).
     pub fn set_paused(&self, id: &str, epoch: u64, paused: bool) -> bool {
+        self.request_paused(Target::Id(id), epoch, paused)
+    }
+
+    fn request_paused(&self, target: Target<'_>, epoch: u64, paused: bool) -> bool {
         let mut inner = self.lock();
         if !inner.enabled
             || inner.machine.state() != State::Recording
@@ -1180,7 +1187,12 @@ impl Meetings {
         {
             return false;
         }
-        let Some(session) = inner.session.as_mut().filter(|s| s.id == id) else {
+        let generation = inner.machine.generation();
+        let Some(session) = inner
+            .session
+            .as_mut()
+            .filter(|session| target.matches(generation, session))
+        else {
             return false;
         };
         if !session.pause_ready() || session.pause.epoch != epoch {
@@ -1425,6 +1437,10 @@ impl Meetings {
     /// click during an in-flight operation has no effect. The session retains its primary
     /// reservation but may lend the closed microphone to ordinary dictation.
     pub fn set_mic_muted(&self, id: &str, muted: bool) -> bool {
+        self.request_mic_muted(Target::Id(id), muted)
+    }
+
+    fn request_mic_muted(&self, target: Target<'_>, muted: bool) -> bool {
         let mut inner = self.lock();
         if !inner.enabled
             || inner.machine.state() != State::Recording
@@ -1433,7 +1449,12 @@ impl Meetings {
         {
             return false;
         }
-        let Some(session) = inner.session.as_mut().filter(|session| session.id == id) else {
+        let generation = inner.machine.generation();
+        let Some(session) = inner
+            .session
+            .as_mut()
+            .filter(|session| target.matches(generation, session))
+        else {
             return false;
         };
         if !session.mic_control_ready() {
