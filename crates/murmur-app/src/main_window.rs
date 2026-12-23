@@ -114,6 +114,7 @@ pub enum ConfirmAction {
     StartMeeting,
     /// End only the recording for which the sheet was opened.
     StopMeeting(murmur_core::meetings::Generation),
+    ResumeMeeting(String, u64),
     /// Delete one recording and the audio kept for it.
     DeleteMeeting(String),
     /// Turn the Meetings experiment off after the sheet named the outcome.
@@ -934,6 +935,31 @@ impl Main {
         }
     }
 
+    pub(crate) fn confirm_meeting_resume(&mut self, id: &str, epoch: u64) {
+        let Some(snapshot) = self.meetings().map(|m| m.snapshot()) else {
+            return;
+        };
+        if snapshot.capture_id.as_deref() != Some(id)
+            || snapshot.pause_epoch != epoch
+            || snapshot.pause_mode != murmur_runtime::meetings::PauseMode::Paused
+            || !snapshot.pause_ready
+        {
+            return;
+        }
+        let s = self.t();
+        self.ask(
+            Confirm {
+                key: "confirm-resume-meeting",
+                title: s.meetings.resume_all.to_owned(),
+                body: s.meetings.resume_check.to_owned(),
+                confirm_label: s.meetings.resume_all.to_owned(),
+                cancel_label: s.common.cancel.to_owned(),
+                destructive: false,
+            },
+            ConfirmAction::ResumeMeeting(id.to_owned(), epoch),
+        );
+    }
+
     pub(crate) fn confirm_meeting_stop(&mut self, id: &str) {
         let Some(generation) = self
             .meetings()
@@ -1562,6 +1588,11 @@ fn confirm_action(main: &mut Main, action: ConfirmAction) {
         ConfirmAction::StopMeeting(generation) => {
             if let Some(meetings) = main.meetings() {
                 meetings.stop_recording(generation);
+            }
+        }
+        ConfirmAction::ResumeMeeting(id, epoch) => {
+            if let Some(m) = main.meetings() {
+                m.set_paused(&id, epoch, false);
             }
         }
         ConfirmAction::DeleteMeeting(id) => main.meetings_delete(id),

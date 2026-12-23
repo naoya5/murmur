@@ -2,7 +2,7 @@
 //! Only the window owns the mutable draft; it never enters a transcript, model or export.
 
 use murmur_core::meetings::clock;
-use murmur_runtime::meetings::{Notice, PreviewSnapshot, Snapshot};
+use murmur_runtime::meetings::{MicMode, Notice, PreviewSnapshot, Snapshot};
 use rune::{El, TextEdit, col, el, row, text};
 use rune_kit::TextArea;
 
@@ -56,6 +56,26 @@ pub(super) fn canvas(
         .as_deref()
         .filter(|id| active.belongs_to(id));
     let stop_id = snapshot.capture_id.clone();
+    let mic_id = snapshot.capture_id.clone();
+    let (mic_action, mic_status, mute) = match snapshot.mic_mode {
+        Some(MicMode::Muted) if snapshot.mic_dictation_active => {
+            (labels.resume_mic, labels.mic_dictation_active, false)
+        }
+        Some(MicMode::Muted) => (labels.resume_mic, labels.mic_muted, false),
+        Some(MicMode::Muting) => (labels.mic_muting, labels.mic_muting, true),
+        Some(MicMode::Resuming) => (labels.mic_resuming, labels.mic_resuming, false),
+        _ => (labels.mute_mic, labels.state_recording, true),
+    };
+    use murmur_runtime::meetings::PauseMode;
+    let pause_id = snapshot.capture_id.clone();
+    let pause_epoch = snapshot.pause_epoch;
+    let pause_mode = snapshot.pause_mode;
+    let (pause_label, status) = match pause_mode {
+        PauseMode::Live => (labels.pause_all, mic_status),
+        PauseMode::Pausing => (labels.pause_all, labels.pausing_all),
+        PauseMode::Paused => (labels.resume_all, labels.paused_all),
+        PauseMode::Resuming => (labels.resume_all, labels.resuming_all),
+    };
     let header = row()
         .key("meetings-recording-toolbar")
         .w_full()
@@ -73,11 +93,15 @@ pub(super) fn canvas(
             el().key("meetings-recording-dot")
                 .size(7.0, 7.0)
                 .radius(radius::FULL)
-                .fill(t.red)
+                .fill(if pause_mode == PauseMode::Live {
+                    t.red
+                } else {
+                    t.ink2
+                })
                 .a11y_hidden(),
         )
         .child(
-            text(labels.state_recording)
+            text(status)
                 .key("meetings-state")
                 .role("status")
                 .font(type_::SMALL)
@@ -93,6 +117,34 @@ pub(super) fn canvas(
         .child(super::markers::live(main, t, snapshot))
         .child(ui::button(
             t,
+            "meetings-mic-toggle",
+            mic_action,
+            false,
+            mic_id.is_none() || !snapshot.mic_control_ready,
+            move |main: &mut Main| {
+                if let Some((meetings, id)) = main.meetings().zip(mic_id.as_deref()) {
+                    meetings.set_mic_muted(id, mute);
+                }
+            },
+        ))
+        .child(ui::button(
+            t,
+            "meetings-pause-toggle",
+            pause_label,
+            false,
+            pause_id.is_none() || !snapshot.pause_ready,
+            move |main: &mut Main| {
+                if let Some(id) = pause_id.as_deref() {
+                    if pause_mode == PauseMode::Paused {
+                        main.confirm_meeting_resume(id, pause_epoch);
+                    } else if let Some(m) = main.meetings() {
+                        m.set_paused(id, pause_epoch, true);
+                    }
+                }
+            },
+        ))
+        .child(ui::button(
+            t,
             "meetings-stop",
             labels.stop,
             true,
@@ -104,6 +156,16 @@ pub(super) fn canvas(
             },
         ));
 
+    let header = if snapshot.mic_mode == Some(MicMode::Muted) {
+        col().gap(space::S1).child(header).child(
+            text(labels.pause_requires_mic)
+                .font(type_::SMALL)
+                .color(t.ink2)
+                .wrap(),
+        )
+    } else {
+        header
+    };
     let tabs = row()
         .key("meetings-live-toolbar")
         .w_full()
@@ -156,7 +218,15 @@ pub(super) fn canvas(
         Some(id) => memo_panel(main, t, id, false),
         None => pane(t, "meetings-memo-panel"),
     };
-    let transcript = || transcript_panel(main, t, preview, snapshot.capture_id.clone());
+    let transcript = || {
+        transcript_panel(
+            main,
+            t,
+            preview,
+            snapshot.capture_id.clone(),
+            snapshot.preview_blocked,
+        )
+    };
     let panels = if active.expanded && active.pane != Pane::Summary {
         row()
             .key("meetings-live-split")
@@ -256,6 +326,18 @@ pub(super) fn canvas(
                         )),
                 )
                 .child(
+                    text(match pause_mode {
+                        PauseMode::Live => labels.mic_scope,
+                        PauseMode::Pausing => labels.pause_closing_scope,
+                        PauseMode::Paused => labels.pause_scope,
+                        PauseMode::Resuming => labels.pause_resume_scope,
+                    })
+                    .key("meetings-mic-scope")
+                    .font(type_::CAPTION)
+                    .color(t.ink3)
+                    .wrap(),
+                )
+                .child(
                     text(labels.active_local)
                         .key("meetings-recording-privacy")
                         .font(type_::CAPTION)
@@ -284,6 +366,7 @@ fn transcript_panel(
     t: Tokens,
     preview: Option<&PreviewSnapshot>,
     id: Option<String>,
+    preview_blocked: bool,
 ) -> El {
     let labels = &main.t().meetings;
     let showing = preview.is_some();
@@ -309,7 +392,7 @@ fn transcript_panel(
                         labels.preview_on
                     },
                     false,
-                    id.is_none(),
+                    id.is_none() || preview_blocked,
                     move |main: &mut Main| {
                         if let Some((meetings, id)) = main.meetings().zip(id.as_deref()) {
                             meetings.set_preview(id, !showing);
@@ -333,10 +416,14 @@ fn transcript_panel(
                         .wrap(),
                 )
                 .child(
-                    text(labels.active_preview_help)
-                        .font(type_::SMALL)
-                        .color(t.ink3)
-                        .wrap(),
+                    text(if preview_blocked {
+                        labels.mic_preview_blocked
+                    } else {
+                        labels.active_preview_help
+                    })
+                    .font(type_::SMALL)
+                    .color(t.ink3)
+                    .wrap(),
                 ),
         })
 }
@@ -348,8 +435,8 @@ fn memo_panel(main: &Main, t: Tokens, id: &str, review: bool) -> El {
     let enter_id = id.to_owned();
     let box_ = TextArea::new(memo)
         .width(None)
-        .rows(6)
-        .max_height(180.0)
+        .rows(if review { 6 } else { 3 })
+        .max_height(if review { 180.0 } else { 96.0 })
         .scroll_bar(true)
         .label(s.meetings.active_memo)
         .description(s.meetings.active_memo_local)

@@ -407,6 +407,8 @@ fn a_seal_without_sound_keeps_no_record() {
     let session = Session {
         id: id.clone(),
         mic: None,
+        mic_control: MicControl::default(),
+        pause: Default::default(),
         mac: None,
         manifest,
         lease: None,
@@ -463,6 +465,8 @@ fn live_status_is_private_and_a_stale_menu_cannot_stop_a_new_recording() {
         inner.session = Some(Session {
             id,
             mic: None,
+            mic_control: MicControl::default(),
+            pause: Default::default(),
             mac: None,
             manifest,
             lease: None,
@@ -474,7 +478,7 @@ fn live_status_is_private_and_a_stale_menu_cannot_stop_a_new_recording() {
     }
     owner.stop_recording(old);
     assert!(matches!(owner.activity(), Some(Activity::Recording {
-        generation, elapsed_secs: 12.., lost: None
+        generation, elapsed_secs: 12.., lost: None, ..
     }) if generation == current));
     owner
         .lock()
@@ -499,6 +503,137 @@ fn live_status_is_private_and_a_stale_menu_cannot_stop_a_new_recording() {
     assert_eq!(owner.activity(), None);
     owner.set_enabled(false);
     assert_eq!(owner.activity(), None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn stop_fences_pending_mic_owner_without_waiting_for_device_open() {
+    let root = temp_root("open-fence");
+    let (owner, _) = coordinator(&root, true);
+    owner.set_enabled(true);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_mac = Arc::new(AtomicBool::new(false));
+    let generation = {
+        let mut inner = owner.lock();
+        let old = inner.machine.generation();
+        inner
+            .machine
+            .step(
+                old,
+                meetings::Event::Start {
+                    id: MeetingId(1),
+                    now_ms: 1_000,
+                },
+            )
+            .unwrap();
+        let generation = inner.machine.generation();
+        inner.opening_mic = Some((generation, Arc::clone(&stop)));
+        inner.opening_mac = Some((generation, Arc::clone(&stop_mac)));
+        generation
+    };
+    // An old startup error must not fence the newer pending owner.
+    owner.fail_start(
+        &uuid::Uuid::new_v4().to_string(),
+        Generation(generation.0.wrapping_sub(1)),
+        ErrorCode::Shutdown,
+    );
+    assert!(!stop.load(Ordering::Acquire));
+    assert!(!stop_mac.load(Ordering::Acquire));
+    owner.stop();
+    assert!(stop.load(Ordering::Acquire));
+    assert!(stop_mac.load(Ordering::Acquire));
+    assert!(owner.lock().opening_mic.is_none());
+    assert!(owner.lock().opening_mac.is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn unacknowledged_mic_closure_persists_usable_capture_as_interrupted_draft() {
+    use crate::adapters::audio::MeetingMicStop;
+    let root = temp_root("unacknowledged-close");
+    let scratch = Scratch::new(root.join("meetings"));
+    let id = uuid::Uuid::new_v4().to_string();
+    let manifest = draft(&scratch, &id, wall_now_ms(), 0);
+    write_track(&scratch, &id, Source::Microphone, &[123; 160]);
+    let mic = MeetingMicStop {
+        closed: false,
+        stats: TrackStats {
+            frames: 160,
+            first_host_ns: 1_000_000_000,
+            last_host_ns: 1_010_000_000,
+            error: Some("owner did not acknowledge".into()),
+            ..TrackStats::empty()
+        },
+    };
+    let outcome = finish_sealed_tracks(&scratch, manifest, Some(mic), TrackStats::empty(), None);
+    assert!(matches!(
+        outcome,
+        FinishOutcome::Draft {
+            code: ErrorCode::SourceLost,
+            ..
+        }
+    ));
+    let saved = scratch.read(&id).unwrap();
+    assert_eq!(saved.state, DraftState::Interrupted);
+    assert_eq!(
+        saved.stop_reason.as_deref(),
+        Some(ErrorCode::SourceLost.code())
+    );
+    assert!(saved.usable());
+    assert_eq!(saved.track(Source::Microphone).frames, 160);
+    assert!(saved.warnings.iter().any(|warning| matches!(
+        warning,
+        Warning::SourceLost {
+            source: Source::Microphone,
+            ..
+        }
+    )));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn unacknowledged_mac_closure_persists_usable_prefix_as_interrupted_draft() {
+    let root = temp_root("unacknowledged-mac-close");
+    let scratch = Scratch::new(root.join("meetings"));
+    let id = uuid::Uuid::new_v4().to_string();
+    let manifest = draft(&scratch, &id, wall_now_ms(), 0);
+    write_track(&scratch, &id, Source::MacAudio, &[123; 160]);
+    let mut reason = None;
+    let stats = mac_seal_stats(
+        SystemAudioStop {
+            closed: false,
+            stats: TrackStats {
+                frames: 160,
+                first_host_ns: 1_000_000_000,
+                last_host_ns: 1_010_000_000,
+                ..TrackStats::empty()
+            },
+        },
+        &mut reason,
+    );
+    let outcome = finish_sealed_tracks(&scratch, manifest, None, stats, reason);
+    assert!(matches!(
+        outcome,
+        FinishOutcome::Draft {
+            code: ErrorCode::SourceLost,
+            ..
+        }
+    ));
+    let saved = scratch.read(&id).unwrap();
+    assert_eq!(saved.state, DraftState::Interrupted);
+    assert_eq!(
+        saved.stop_reason.as_deref(),
+        Some(ErrorCode::SourceLost.code())
+    );
+    assert!(saved.usable());
+    assert_eq!(saved.track(Source::MacAudio).frames, 160);
+    assert!(saved.warnings.iter().any(|warning| matches!(
+        warning,
+        Warning::SourceLost {
+            source: Source::MacAudio,
+            ..
+        }
+    )));
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -587,6 +722,585 @@ pub(super) fn write_track(scratch: &Scratch, id: &str, source: Source, samples: 
         bytes.extend_from_slice(&sample.to_le_bytes());
     }
     std::fs::write(scratch.track_path(id, source), bytes).expect("the track is written");
+}
+
+#[test]
+fn segmented_processing_admits_only_each_durable_file_and_preserves_export_clock() {
+    use crate::meeting_scratch::{SCRATCH_SEGMENT_SCHEMA_VERSION, SegmentInfo};
+    use murmur_core::meetings::SubtitleFormat;
+    use murmur_core::{
+        catalog,
+        ports::{ModelSpec, RawTranscript},
+    };
+
+    let root = temp_root("segments-processing");
+    let (owner, store) = coordinator(&root, true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut manifest = Manifest::new(
+        id.clone(),
+        wall_now_ms(),
+        Language::En,
+        catalog::DEFAULT_EN_MODEL.into(),
+    );
+    manifest.set_track(TrackInfo {
+        source: Source::Microphone,
+        frames: 32_000,
+        trim_frames: 0,
+        first_host_ns: 1_000_000_000,
+        last_host_ns: 3_000_000_000,
+        drift_ms: 0,
+        gaps: Vec::new(),
+    });
+    manifest.set_track(TrackInfo {
+        source: Source::MacAudio,
+        frames: 64_000,
+        trim_frames: 0,
+        first_host_ns: 2_000_000_000,
+        last_host_ns: 6_000_000_000,
+        drift_ms: 0,
+        gaps: Vec::new(),
+    });
+    assert!(manifest.checkpoint_origin());
+    manifest.align();
+    for source in Source::ALL {
+        manifest.finalize_initial_count(source);
+    }
+    // Local microphone is excluded between 1s and 5s, while system output continues.
+    // The resumed mic uses absolute session frame 80,000, not concatenated frame 16,000.
+    manifest.schema_version = SCRATCH_SEGMENT_SCHEMA_VERSION;
+    manifest.later_segments.push(SegmentInfo {
+        index: 1,
+        offset_frames: 80_000,
+        track: TrackInfo {
+            source: Source::Microphone,
+            frames: 16_000,
+            trim_frames: 0,
+            first_host_ns: 7_000_000_000,
+            last_host_ns: 8_000_000_000,
+            drift_ms: 0,
+            gaps: vec![(160, 320)],
+        },
+    });
+    assert!(manifest.mark(7_500_000_000));
+    manifest.state = DraftState::Sealed;
+    scratch.create(&manifest).unwrap();
+
+    // Negative sentinel stands for excluded/pre-roll/undurable audio. It must not
+    // reach the recognizer. Distinct admitted values identify separate source files.
+    let mut initial_mic = vec![-5_000_i16; 16_000];
+    initial_mic.extend(vec![1_000; 16_000]);
+    initial_mic.extend(vec![-5_000; 160]);
+    write_track(&scratch, &id, Source::Microphone, &initial_mic);
+    write_track(&scratch, &id, Source::MacAudio, &vec![2_000; 64_000]);
+    let mut later_mic = vec![3_000_i16; 16_000];
+    later_mic[160..320].fill(0);
+    later_mic.extend(vec![-5_000; 160]);
+    let later_bytes: Vec<u8> = later_mic
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect();
+    std::fs::write(
+        scratch.segment_path(&id, Source::Microphone, 1).unwrap(),
+        later_bytes,
+    )
+    .unwrap();
+    std::fs::write(
+        scratch.segment_path(&id, Source::Microphone, 2).unwrap(),
+        [(-5_000_i16).to_le_bytes(); 2].concat(),
+    )
+    .unwrap();
+
+    let spec = |id| ModelSpec {
+        entry: catalog::find(id).unwrap(),
+        path: root.join(id), // No model is opened by this deterministic recognizer.
+    };
+    let pipeline = Pipeline {
+        language: Language::En,
+        model: spec(catalog::DEFAULT_EN_MODEL),
+        vad: spec(catalog::VAD_MODEL),
+        vocabulary: Arc::from(Vec::new()),
+        dictionary: Vec::new(),
+        apply_dictionary: false,
+        remove_fillers: false,
+        final_punctuation: false,
+    };
+    let saved = scratch.read(&id).unwrap();
+    assert_eq!(saved.marker_offsets_ms(), [5_500]);
+    assert_eq!(saved.duration_frames(), 96_000);
+    let expected = [
+        vec![1_000_i16; 16_000],
+        later_mic[..16_000].to_vec(),
+        vec![2_000; 64_000],
+    ];
+    let mut seen = 0;
+    let outcome = process_windows(
+        &scratch,
+        &saved,
+        &pipeline,
+        &CancelToken::new(),
+        None,
+        |request| {
+            let expected_pcm = expected[seen]
+                .iter()
+                .map(|sample| f32::from(*sample) / 32768.0)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                request.pcm, expected_pcm,
+                "exact admitted audio, one bounded file per request"
+            );
+            seen += 1;
+            Ok(Some(MeetingWindowText {
+                raw: RawTranscript {
+                    text: "synthetic".into(),
+                    languages: vec![],
+                },
+                span: 0..request.pcm.len(),
+            }))
+        },
+    );
+    assert_eq!(seen, 3);
+    let ProcessOutcome::Turned(rows) = outcome else {
+        panic!("segmented pass did not return turns")
+    };
+    // The same original files as a genuine v1 manifest with the new fields
+    // absent: its exact requests and initial turn offsets must be unchanged.
+    let mut legacy_json = serde_json::to_value(&saved).unwrap();
+    let fields = legacy_json.as_object_mut().unwrap();
+    fields.remove("audio_origin_ns");
+    fields.remove("initial_counts_final");
+    fields.remove("later_segments");
+    fields.insert("schema_version".into(), 1.into());
+    let legacy: Manifest = serde_json::from_value(legacy_json).unwrap();
+    let mut legacy_seen = 0;
+    let old_outcome = process_windows(
+        &scratch,
+        &legacy,
+        &pipeline,
+        &CancelToken::new(),
+        None,
+        |request| {
+            let expected_pcm = expected[[0, 2][legacy_seen]]
+                .iter()
+                .map(|sample| f32::from(*sample) / 32768.0)
+                .collect::<Vec<_>>();
+            assert_eq!(request.pcm, expected_pcm);
+            legacy_seen += 1;
+            Ok(Some(MeetingWindowText {
+                raw: RawTranscript {
+                    text: "synthetic".into(),
+                    languages: vec![],
+                },
+                span: 0..request.pcm.len(),
+            }))
+        },
+    );
+    assert_eq!(legacy_seen, 2);
+    let ProcessOutcome::Turned(legacy_rows) = old_outcome else {
+        panic!("legacy pass did not return turns")
+    };
+    assert_eq!(legacy_rows, rows[..2]);
+
+    let positions: Vec<_> = rows
+        .iter()
+        .map(|turn| (turn.source, turn.start_frame, turn.end_frame))
+        .collect();
+    assert_eq!(
+        positions,
+        [
+            (Source::Microphone, 0, 16_000),
+            (Source::MacAudio, 0, 64_000),
+            (Source::Microphone, 80_000, 96_000)
+        ]
+    );
+    let warnings = manifest_warnings(&saved);
+    assert_eq!(
+        warnings,
+        [Warning::Gap {
+            source: Source::Microphone,
+            from_ms: 5_010,
+            to_ms: 5_020
+        }]
+    );
+    let finished = finished_row(&saved, record_state(&warnings), &warnings, None);
+    assert_eq!(finished.duration_ms, 6_000);
+    owner.set_enabled(true);
+    store
+        .write_meeting(&finished, &rows, &saved.marker_offsets_ms(), true)
+        .unwrap();
+    let path = root.join("segmented.srt");
+    owner
+        .export_transcript(
+            &id,
+            false,
+            ExportFormat::Subtitles(SubtitleFormat::Srt),
+            &path,
+        )
+        .unwrap();
+    let subtitle = std::fs::read_to_string(path).unwrap();
+    assert!(subtitle.contains("00:00:05,000 --> 00:00:06,000"));
+    assert_eq!(store.meeting_markers(&id).unwrap(), [5_500]);
+    owner.set_enabled(false);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A private synthetic capture with the production microphone owner/track gates,
+/// but an injected PCM source and no Core Audio/TCC API calls.
+fn mic_control_fixture(
+    root: &Path,
+) -> (
+    Arc<Meetings>,
+    String,
+    Arc<crate::mic_lease::MicArbiter>,
+    crate::adapters::audio::SyntheticMeetingInput,
+    u64,
+) {
+    use crate::adapters::audio::synthetic_meeting_mic;
+    use crate::mic_lease::MicArbiter;
+    let (owner, _) = coordinator(root, true);
+    owner.set_enabled(true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let origin = host_now_ns().max(1);
+    let arbiter = Arc::new(MicArbiter::new());
+    let lease = Arc::new(arbiter.try_acquire(Holder::Meeting).unwrap());
+    let mut manifest = Manifest::new(id.clone(), wall_now_ms(), Language::En, "synthetic".into());
+    for source in Source::ALL {
+        let mut track = TrackInfo::empty(source);
+        track.first_host_ns = origin;
+        manifest.set_track(track);
+    }
+    assert!(manifest.checkpoint_origin());
+    owner.scratch.create(&manifest).unwrap();
+    let (mic, input) = synthetic_meeting_mic(
+        owner.scratch.track_path(&id, Source::Microphone),
+        Arc::clone(&lease),
+        Arc::default(),
+        true,
+    );
+    {
+        let mut inner = owner.lock();
+        let before = inner.machine.generation();
+        inner
+            .machine
+            .step(
+                before,
+                meetings::Event::Start {
+                    id: MeetingId(1),
+                    now_ms: 1_000,
+                },
+            )
+            .unwrap();
+        let generation = inner.machine.generation();
+        for source in Source::ALL {
+            inner
+                .machine
+                .step(generation, meetings::Event::SourceReady { source })
+                .unwrap();
+        }
+        inner.session = Some(Session {
+            id: id.clone(),
+            mic: Some(mic),
+            mic_control: MicControl::default(),
+            pause: Default::default(),
+            mac: None,
+            manifest,
+            lease: Some(lease),
+            started_at: Instant::now(),
+            ticking: Arc::default(),
+            ticker: None,
+            preview: None,
+        });
+    }
+    (owner, id, arbiter, input, origin)
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(7);
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "synthetic control did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn poll_without_open(owner: &Meetings, id: &str) -> Result<(), ErrorCode> {
+    owner.poll_mic_control_with(id, |_, _, _| panic!("no microphone should open here"))
+}
+
+#[test]
+fn explicit_mic_mute_resume_acks_closure_and_excludes_pcm_with_absolute_clock() {
+    use crate::adapters::audio::synthetic_meeting_mic;
+    use crate::adapters::track::Track;
+    let root = temp_root("mic-mute-cycle");
+    let (owner, id, arbiter, mut input, origin) = mic_control_fixture(&root);
+    let path = owner.scratch.track_path(&id, Source::MacAudio);
+    let (mut system, system_track) = Track::open(path, 16_000, 1, Box::new(|_| {})).unwrap();
+    input.push(&vec![0.25; 16_000], origin);
+    system.push(&vec![0.5; 16_000], origin);
+    assert!(!owner.set_mic_muted("old-uuid", true));
+    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+    assert!(owner.set_mic_muted(&id, true));
+    assert_eq!(owner.snapshot().mic_mode, Some(MicMode::Muting));
+    assert!(!owner.snapshot().mic_control_ready);
+    assert!(owner.snapshot().preview_blocked);
+    assert!(!owner.set_mic_muted(&id, false));
+    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+    input.push(&[-0.75; 160], origin + 1_000_000_000);
+    wait_until(|| {
+        poll_without_open(&owner, &id).unwrap();
+        owner.snapshot().mic_mode == Some(MicMode::Muted)
+    });
+    assert_eq!(
+        owner
+            .scratch
+            .read(&id)
+            .unwrap()
+            .track(Source::Microphone)
+            .frames,
+        16_000
+    );
+    // A loan is possible only after the acknowledged and persisted close.
+    let dictation = Arc::new(arbiter.try_acquire(Holder::Dictation).unwrap());
+    assert!(owner.snapshot().mic_dictation_active);
+    assert!(!owner.snapshot().mic_control_ready);
+    assert!(!owner.set_mic_muted(&id, false));
+    assert!(owner.lock().session.as_ref().unwrap().mic.is_none());
+    for holder in [
+        Holder::Meeting,
+        Holder::Translation,
+        Holder::Annotation,
+        Holder::HaasEnrollment,
+    ] {
+        assert!(arbiter.try_acquire(holder).is_none());
+    }
+    // Mac playback is independent and keeps accepting samples through local mute.
+    system.push(&vec![0.5; 16_000], origin + 1_000_000_000);
+    system.push(&vec![0.5; 16_000], origin + 2_000_000_000);
+    // The real dictation recorder path accepts a private WAV fixture (no device/TCC).
+    #[cfg(debug_assertions)]
+    {
+        use crate::adapters::audio::{AudioConfig, Recorder};
+        let wav = root.join("dictation-fixture.wav");
+        let mut writer = hound::WavWriter::create(
+            &wav,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..16_000 {
+            writer.write_sample(-24_576_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let recorder = Recorder::start_with_lease(
+            AudioConfig {
+                device: Some(format!("wav:{}", wav.display())),
+                spool_path: root.join("dictation.pcm"),
+                tap: None,
+            },
+            Box::new(|_| {}),
+            Arc::clone(&dictation),
+            CancelToken::new(),
+        )
+        .unwrap();
+        wait_until(|| recorder.first_callback_micros().is_some());
+        std::thread::sleep(Duration::from_millis(200));
+        let pcm = recorder.stop().unwrap().pcm;
+        assert!(
+            pcm.iter().any(|v| *v < -0.7),
+            "private dictation fixture was not recorded"
+        );
+    }
+    // Finishing the device is not auto-unmute; while the dictation reservation is live,
+    // even an explicit resume is refused.
+    assert!(!owner.set_mic_muted(&id, false));
+    drop(dictation);
+    assert_eq!(owner.snapshot().mic_mode, Some(MicMode::Muted));
+    assert!(!owner.snapshot().mic_dictation_active);
+    assert!(owner.set_mic_muted(&id, false));
+    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+    assert_eq!(owner.snapshot().mic_mode, Some(MicMode::Resuming));
+    let (input_tx, input_rx) = std::sync::mpsc::channel();
+    let scratch = owner.scratch.clone();
+    let reserved_id = id.clone();
+    owner
+        .poll_mic_control_with(&id, move |config, lease, fence| {
+            // The reservation exists durably before the open job can create the file.
+            let before = scratch.read(&reserved_id).unwrap();
+            assert_eq!(before.schema_version, 2);
+            assert!(before.later_segments.is_empty());
+            let (mic, input) = synthetic_meeting_mic(config.path, lease, fence, false);
+            input_tx.send(input).unwrap();
+            Ok(mic)
+        })
+        .unwrap();
+    let mut input2 = input_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Callback arrives while hardware is open but before generation admission.
+    input2.push(&[-0.75; 160], origin + 4_000_000_000);
+    wait_until(|| {
+        poll_without_open(&owner, &id).unwrap();
+        owner.lock().session.as_ref().unwrap().mic.is_some()
+    });
+    assert_eq!(owner.snapshot().mic_mode, Some(MicMode::Resuming));
+    input2.push(&vec![0.125; 16_000], origin + 5_000_000_000);
+    let mut marks = 0;
+    wait_until(|| {
+        owner.check_sources(&id, &mut marks).unwrap();
+        owner.snapshot().mic_mode == Some(MicMode::Recording)
+    });
+    assert_eq!(
+        owner.scratch.read(&id).unwrap().later_segments[0].offset_frames,
+        80_000
+    );
+    assert!(owner.set_mic_muted(&id, true));
+    input2.push(&[-0.75; 160], origin + 6_000_000_000);
+    wait_until(|| {
+        poll_without_open(&owner, &id).unwrap();
+        owner.snapshot().mic_mode == Some(MicMode::Muted)
+    });
+    system.push(&vec![0.5; 16_000], origin + 3_000_000_000);
+    let mac_stats = system_track.stop(SEAL_TIMEOUT);
+    assert_eq!(mac_stats.frames, 64_000);
+    let session = owner.lock().session.take().unwrap();
+    let manifest = session.manifest.clone();
+    drop(session);
+    assert!(arbiter.try_acquire(Holder::Dictation).is_some());
+    let FinishOutcome::Sealed { manifest } =
+        finish_session_tracks(&owner.scratch, manifest, None, Some(mac_stats), None)
+    else {
+        panic!("muted stop lost admitted audio")
+    };
+    let segments: Vec<_> = manifest.segments(Source::Microphone).collect();
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].track.frames, 16_000);
+    assert_eq!(segments[1].track.frames, 16_000);
+    assert_eq!(segments[1].offset_frames, 80_000);
+    assert_eq!(manifest.track(Source::MacAudio).frames, 64_000);
+    let system_segment = manifest.segments(Source::MacAudio).next().unwrap();
+    let system_pcm = owner
+        .scratch
+        .read_segment_frames(&id, &system_segment, 0, system_segment.track.frames)
+        .unwrap();
+    assert_eq!(system_pcm.len(), 64_000);
+    assert!(system_pcm.iter().all(|v| (*v - 0.5).abs() < 0.0001));
+    for (segment, sample) in segments.iter().zip([0.25, 0.125]) {
+        let pcm = owner
+            .scratch
+            .read_segment_frames(&id, segment, 0, segment.track.frames)
+            .unwrap();
+        assert_eq!(pcm.len(), 16_000);
+        assert!(
+            pcm.iter().all(|value| (*value - sample).abs() < 0.0001),
+            "excluded sentinel reached disk"
+        );
+    }
+    assert_eq!(manifest.duration_frames(), 96_000);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn stop_or_disable_while_muted_borrowed_never_releases_dictation() {
+    for disable in [false, true] {
+        let root = temp_root("coexist-stop");
+        let (owner, id, arbiter, mut input, origin) = mic_control_fixture(&root);
+        input.push(&[0.25; 160], origin);
+        assert!(owner.set_mic_muted(&id, true));
+        wait_until(|| {
+            poll_without_open(&owner, &id).unwrap();
+            owner.snapshot().mic_mode == Some(MicMode::Muted)
+        });
+        let dictation = Arc::new(arbiter.try_acquire(Holder::Dictation).unwrap());
+        let device = Arc::clone(&dictation);
+        if disable {
+            owner.set_enabled(false);
+        } else {
+            owner.stop_if(None, true, owner.recording_generation_for(&id));
+        }
+        assert!(owner.lock().session.is_none());
+        assert_eq!(arbiter.current(), Some(Holder::Dictation));
+        assert!(arbiter.try_acquire(Holder::Meeting).is_none());
+        assert!(!owner.set_mic_muted(&id, false));
+        drop(dictation);
+        assert!(arbiter.try_acquire(Holder::Meeting).is_none());
+        drop(device);
+        assert!(arbiter.try_acquire(Holder::Meeting).is_some());
+        owner.set_enabled(false);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn stop_while_pending_reopen_fences_job_and_keeps_previous_capture() {
+    let root = temp_root("mic-stop-opening");
+    let (owner, id, _, mut input, origin) = mic_control_fixture(&root);
+    input.push(&[0.25; 160], origin);
+    assert!(owner.set_mic_muted(&id, true));
+    wait_until(|| {
+        poll_without_open(&owner, &id).unwrap();
+        owner.snapshot().mic_mode == Some(MicMode::Muted)
+    });
+    assert!(owner.set_mic_muted(&id, false));
+    let (started_tx, started) = std::sync::mpsc::channel();
+    owner
+        .poll_mic_control_with(&id, move |_, _, fence| {
+            started_tx.send(()).unwrap();
+            wait_until(|| fence.load(Ordering::Acquire));
+            Err(ErrorCode::Shutdown)
+        })
+        .unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let generation = owner.recording_generation_for(&id).unwrap();
+    owner.stop_if(None, true, Some(generation));
+    assert!(!owner.set_mic_muted(&id, false));
+    let manifest = owner.scratch.read(&id).unwrap();
+    assert_eq!(manifest.state, DraftState::Interrupted);
+    assert_eq!(manifest.track(Source::Microphone).frames, 160);
+    assert!(manifest.later_segments.is_empty());
+    assert!(
+        !owner
+            .scratch
+            .segment_path(&id, Source::Microphone, 1)
+            .unwrap()
+            .exists()
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn failed_mute_ack_never_publishes_muted_and_keeps_prefix() {
+    let root = temp_root("mic-missing-ack");
+    let (owner, id, arbiter, mut input, origin) = mic_control_fixture(&root);
+    input.push(&[0.25; 160], origin);
+    let mic = owner.lock().session.as_mut().unwrap().mic.take().unwrap();
+    let mut sealed = mic.stop(SEAL_TIMEOUT);
+    // Feed the same job result type the coordinator receives for a missing ACK.
+    sealed.closed = false;
+    let (tx, result) = std::sync::mpsc::channel();
+    tx.send(sealed).ok().unwrap();
+    {
+        let mut inner = owner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.mic_control.mode = MicMode::Muting;
+        session.mic_control.job = Some(MicJob::Closing {
+            started: Instant::now(),
+            result,
+        });
+    }
+    assert_eq!(poll_without_open(&owner, &id), Err(ErrorCode::SourceLost));
+    assert_eq!(owner.snapshot().mic_mode, Some(MicMode::Muting));
+    assert!(!owner.snapshot().mic_dictation_active);
+    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+    let generation = owner.recording_generation_for(&id).unwrap();
+    owner.stop_if(Some(ErrorCode::SourceLost), true, Some(generation));
+    let manifest = owner.scratch.read(&id).unwrap();
+    assert_eq!(manifest.state, DraftState::Interrupted);
+    assert_eq!(manifest.track(Source::Microphone).frames, 160);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// The whole post-stop pass with the real models: the English fixture on both tracks, the Mac's
@@ -1191,6 +1905,8 @@ fn markers_only_accept_the_active_capture_and_never_start_a_device() {
         inner.session = Some(Session {
             id: "here".to_owned(),
             mic: None,
+            mic_control: MicControl::default(),
+            pause: Default::default(),
             mac: None,
             manifest: manifest("here", wall_now_ms(), 0),
             lease: None,
@@ -1273,4 +1989,384 @@ fn marker_metadata_is_bounded() {
     }
     assert!(!manifest.mark((MAX_MARKERS as u64 + 1) * 1_100_000_000));
     assert_eq!(manifest.marker_count(), MAX_MARKERS);
+}
+
+#[test]
+fn whole_pause_resume_excludes_both_tracks_and_keeps_absolute_pair_offsets() {
+    use crate::adapters::audio::synthetic_meeting_mic;
+    use crate::adapters::system_audio::synthetic_system_audio;
+    let root = temp_root("pair-pause-cycle");
+    let (owner, id, arbiter, mut mic_input, origin) = mic_control_fixture(&root);
+    let (mac, mut mac_input) = synthetic_system_audio(
+        owner.scratch.track_path(&id, Source::MacAudio),
+        Arc::default(),
+        true,
+        true,
+    );
+    owner.lock().session.as_mut().unwrap().mac = Some(mac);
+    mic_input.push(&vec![0.25; 16_000], origin);
+    mac_input.push(&vec![0.5; 16_000], origin);
+    assert!(owner.set_paused(&id, 0, true));
+    assert_eq!(owner.snapshot().pause_mode, PauseMode::Pausing);
+    mic_input.push(&[-0.75; 160], origin + 1_000_000_000);
+    mac_input.push(&[-0.75; 160], origin + 1_000_000_000);
+    let poll = || {
+        owner.poll_pause_control_with(&id, |_, _, _, _, _, _| panic!("unexpected physical reopen"))
+    };
+    wait_until(|| {
+        poll().unwrap();
+        owner.snapshot().pause_mode == PauseMode::Paused
+    });
+    let before = owner.scratch.read(&id).unwrap();
+    assert_eq!(before.track(Source::Microphone).frames, 16_000);
+    assert_eq!(before.track(Source::MacAudio).frames, 16_000);
+    assert!(!owner.set_paused(&id, 0, false));
+    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+    assert!(owner.set_paused(&id, 1, false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let scratch = owner.scratch.clone();
+    let reserved_id = id.clone();
+    owner
+        .poll_pause_control_with(&id, move |config, path, _, lease, mic_fence, mac_fence| {
+            let persisted = scratch.read(&reserved_id).unwrap();
+            assert_eq!(persisted.schema_version, 2);
+            assert!(persisted.later_segments.is_empty());
+            let (mic, input) = synthetic_meeting_mic(config.path, lease, mic_fence, false);
+            let (mac, system) = synthetic_system_audio(path, mac_fence, false, true);
+            tx.send((input, system)).unwrap();
+            Ok((mic, mac))
+        })
+        .unwrap();
+    let (mut mic, mut mac) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    mic.push(&[-0.75; 160], origin + 3_000_000_000);
+    mac.push(&[-0.75; 160], origin + 3_000_000_000);
+    wait_until(|| {
+        poll().unwrap();
+        owner.lock().session.as_ref().unwrap().mac.is_some()
+    });
+    assert_eq!(owner.snapshot().pause_mode, PauseMode::Resuming);
+    mic.push(&vec![0.125; 16_000], origin + 5_000_000_000);
+    mac.push(&vec![0.375; 16_000], origin + 5_000_000_000);
+    wait_until(|| {
+        poll().unwrap();
+        owner.snapshot().pause_mode == PauseMode::Live
+    });
+    let manifest = owner.scratch.read(&id).unwrap();
+    for source in Source::ALL {
+        let segments: Vec<_> = manifest.segments(source).collect();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[1].offset_frames, 80_000);
+        assert_eq!(segments[1].track.frames, 16_000);
+        let pcm = owner
+            .scratch
+            .read_segment_frames(&id, &segments[1], 0, 16_000)
+            .unwrap();
+        assert!(pcm.iter().all(|sample| *sample >= 0.0));
+    }
+    assert!(owner.set_paused(&id, 1, true));
+    wait_until(|| {
+        poll().unwrap();
+        owner.snapshot().pause_mode == PauseMode::Paused
+    });
+    let session = owner.lock().session.take().unwrap();
+    let FinishOutcome::Sealed { manifest } = seal_session(&owner.scratch, session, None) else {
+        panic!("paused stop should seal")
+    };
+    assert_eq!(manifest.duration_frames(), 96_000);
+    assert!(arbiter.try_acquire(Holder::Dictation).is_some());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn whole_pause_and_muted_dictation_are_mutually_exclusive_in_one_session() {
+    use crate::adapters::audio::synthetic_meeting_mic;
+    use crate::adapters::system_audio::synthetic_system_audio;
+    let root = temp_root("combined-pause-dictation");
+    let (owner, id, arbiter, mut mic_input, origin) = mic_control_fixture(&root);
+    let (mac, mut mac_input) = synthetic_system_audio(
+        owner.scratch.track_path(&id, Source::MacAudio),
+        Arc::default(),
+        true,
+        true,
+    );
+    owner.lock().session.as_mut().unwrap().mac = Some(mac);
+    mic_input.push(&vec![0.25; 16_000], origin);
+    mac_input.push(&vec![0.5; 16_000], origin);
+    assert!(owner.set_paused(&id, 0, true));
+    assert_eq!(owner.snapshot().pause_mode, PauseMode::Pausing);
+    mic_input.push(&[-0.75; 160], origin + 1_000_000_000);
+    mac_input.push(&[-0.75; 160], origin + 1_000_000_000);
+    let poll = || {
+        owner.poll_pause_control_with(&id, |_, _, _, _, _, _| panic!("unexpected physical reopen"))
+    };
+    wait_until(|| {
+        poll().unwrap();
+        owner.snapshot().pause_mode == PauseMode::Paused
+    });
+    let before = owner.scratch.read(&id).unwrap();
+    assert_eq!(before.track(Source::Microphone).frames, 16_000);
+    assert_eq!(before.track(Source::MacAudio).frames, 16_000);
+    assert!(!owner.set_paused(&id, 0, false));
+    assert!(!owner.snapshot().mic_control_ready);
+    assert!(!owner.set_mic_muted(&id, true));
+    assert!(!owner.set_mic_muted(&id, false));
+    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+    assert!(owner.set_paused(&id, 1, false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let scratch = owner.scratch.clone();
+    let reserved_id = id.clone();
+    owner
+        .poll_pause_control_with(&id, move |config, path, _, lease, mic_fence, mac_fence| {
+            let persisted = scratch.read(&reserved_id).unwrap();
+            assert_eq!(persisted.schema_version, 2);
+            assert!(persisted.later_segments.is_empty());
+            let (mic, input) = synthetic_meeting_mic(config.path, lease, mic_fence, false);
+            let (mac, system) = synthetic_system_audio(path, mac_fence, false, true);
+            tx.send((input, system)).unwrap();
+            Ok((mic, mac))
+        })
+        .unwrap();
+    let (mut mic, mut mac) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    mic.push(&[-0.75; 160], origin + 3_000_000_000);
+    mac.push(&[-0.75; 160], origin + 3_000_000_000);
+    wait_until(|| {
+        poll().unwrap();
+        owner.lock().session.as_ref().unwrap().mac.is_some()
+    });
+    assert_eq!(owner.snapshot().pause_mode, PauseMode::Resuming);
+    mic.push(&vec![0.125; 16_000], origin + 5_000_000_000);
+    mac.push(&vec![0.375; 16_000], origin + 5_000_000_000);
+    wait_until(|| {
+        poll().unwrap();
+        owner.snapshot().pause_mode == PauseMode::Live
+    });
+    let manifest = owner.scratch.read(&id).unwrap();
+    for source in Source::ALL {
+        let segments: Vec<_> = manifest.segments(source).collect();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[1].offset_frames, 80_000);
+        assert_eq!(segments[1].track.frames, 16_000);
+        let pcm = owner
+            .scratch
+            .read_segment_frames(&id, &segments[1], 0, 16_000)
+            .unwrap();
+        assert!(pcm.iter().all(|sample| *sample >= 0.0));
+    }
+    // A whole-source resume has closed lending. Only a later, explicit mic-only
+    // mute may lend; the system source keeps running.
+    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+    assert!(owner.set_mic_muted(&id, true));
+    assert!(!owner.set_paused(&id, 1, true));
+    wait_until(|| {
+        poll_without_open(&owner, &id).unwrap();
+        owner.snapshot().mic_mode == Some(MicMode::Muted)
+    });
+    assert!(!owner.snapshot().pause_ready);
+    let dictation = arbiter.try_acquire(Holder::Dictation).unwrap();
+    assert!(!owner.set_paused(&id, 1, true));
+    assert!(!owner.set_mic_muted(&id, false));
+    assert!(owner.snapshot().mic_dictation_active);
+    mac.push(&vec![0.375; 16_000], origin + 6_000_000_000);
+    drop(dictation);
+    assert_eq!(owner.snapshot().mic_mode, Some(MicMode::Muted));
+    assert!(owner.set_mic_muted(&id, false));
+    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+    let (tx, rx) = std::sync::mpsc::channel();
+    owner
+        .poll_mic_control_with(&id, move |config, lease, fence| {
+            let (mic, input) = synthetic_meeting_mic(config.path, lease, fence, false);
+            tx.send(input).unwrap();
+            Ok(mic)
+        })
+        .unwrap();
+    let mut resumed_mic = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    wait_until(|| {
+        poll_without_open(&owner, &id).unwrap();
+        owner.lock().session.as_ref().unwrap().mic.is_some()
+    });
+    resumed_mic.push(&vec![0.25; 16_000], origin + 7_000_000_000);
+    let mut markers = 0;
+    wait_until(|| {
+        owner.check_sources(&id, &mut markers).unwrap();
+        owner.snapshot().mic_mode == Some(MicMode::Recording)
+    });
+    assert!(owner.snapshot().pause_ready);
+    assert!(owner.set_paused(&id, 1, true));
+    wait_until(|| {
+        poll().unwrap();
+        owner.snapshot().pause_mode == PauseMode::Paused
+    });
+    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+    let session = owner.lock().session.take().unwrap();
+    let FinishOutcome::Sealed { manifest } = seal_session(&owner.scratch, session, None) else {
+        panic!("paused stop should seal")
+    };
+    assert_eq!(manifest.duration_frames(), 128_000);
+    let mic_segments: Vec<_> = manifest.segments(Source::Microphone).collect();
+    let mac_segments: Vec<_> = manifest.segments(Source::MacAudio).collect();
+    assert_eq!(mic_segments.len(), 3);
+    assert_eq!(mic_segments[2].offset_frames, 112_000);
+    assert_eq!(mac_segments.len(), 2);
+    assert_eq!(mac_segments[1].track.frames, 32_000);
+    assert!(arbiter.try_acquire(Holder::Dictation).is_some());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn whole_pause_close_failure_never_publishes_paused_or_loses_prefix() {
+    use crate::adapters::system_audio::synthetic_system_audio;
+    let root = temp_root("pair-pause-failure");
+    let (owner, id, _, mut mic, origin) = mic_control_fixture(&root);
+    let (system, mut mac) = synthetic_system_audio(
+        owner.scratch.track_path(&id, Source::MacAudio),
+        Arc::default(),
+        true,
+        false,
+    );
+    owner.lock().session.as_mut().unwrap().mac = Some(system);
+    mic.push(&vec![0.25; 160], origin);
+    mac.push(&vec![0.5; 160], origin);
+    assert!(owner.set_paused(&id, 0, true));
+    let mut error = None;
+    wait_until(|| {
+        error = owner
+            .poll_pause_control_with(&id, |_, _, _, _, _, _| panic!("unexpected reopen"))
+            .err();
+        error.is_some()
+    });
+    assert_eq!(error, Some(ErrorCode::SourceLost));
+    assert_eq!(owner.snapshot().pause_mode, PauseMode::Pausing);
+    let session = owner.lock().session.take().unwrap();
+    let FinishOutcome::Draft { manifest, code } = seal_session(&owner.scratch, session, error)
+    else {
+        panic!("failed closure must interrupt")
+    };
+    assert_eq!(code, ErrorCode::SourceLost);
+    assert_eq!(manifest.track(Source::Microphone).frames, 160);
+    assert_eq!(manifest.track(Source::MacAudio).frames, 160);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn stop_during_pair_reopen_cancels_both_and_never_admits_reserved_files() {
+    use crate::adapters::audio::synthetic_meeting_mic;
+    use crate::adapters::system_audio::synthetic_system_audio;
+    let root = temp_root("pair-stop-reopen");
+    let (owner, id, _, mut mic, origin) = mic_control_fixture(&root);
+    let (system, mut mac) = synthetic_system_audio(
+        owner.scratch.track_path(&id, Source::MacAudio),
+        Arc::default(),
+        true,
+        true,
+    );
+    owner.lock().session.as_mut().unwrap().mac = Some(system);
+    mic.push(&vec![0.25; 160], origin);
+    mac.push(&vec![0.5; 160], origin);
+    assert!(owner.set_paused(&id, 0, true));
+    wait_until(|| {
+        owner
+            .poll_pause_control_with(&id, |_, _, _, _, _, _| panic!("unexpected reopen"))
+            .unwrap();
+        owner.snapshot().pause_mode == PauseMode::Paused
+    });
+    assert!(owner.set_paused(&id, 1, false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    owner
+        .poll_pause_control_with(&id, move |config, path, _, lease, mic_fence, mac_fence| {
+            let (mic, mut input) =
+                synthetic_meeting_mic(config.path, lease, Arc::clone(&mic_fence), false);
+            let (mac, mut system) =
+                synthetic_system_audio(path, Arc::clone(&mac_fence), false, true);
+            tx.send((Arc::clone(&mic_fence), Arc::clone(&mac_fence)))
+                .unwrap();
+            while !mic_fence.load(Ordering::Acquire) || !mac_fence.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            input.push(&[-0.75; 160], origin + 2_000_000_000);
+            system.push(&[-0.75; 160], origin + 2_000_000_000);
+            Ok((mic, mac))
+        })
+        .unwrap();
+    let (mic_fence, mac_fence) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let session = owner.lock().session.take().unwrap();
+    let FinishOutcome::Sealed { manifest } = seal_session(&owner.scratch, session, None) else {
+        panic!("explicit stop should retain prior capture")
+    };
+    assert!(mic_fence.load(Ordering::Acquire) && mac_fence.load(Ordering::Acquire));
+    assert!(manifest.later_segments.is_empty());
+    assert_eq!(manifest.track(Source::Microphone).frames, 160);
+    assert_eq!(manifest.track(Source::MacAudio).frames, 160);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn missing_pair_close_results_recover_both_initial_prefixes() {
+    let root = temp_root("pair-timeout-recovery");
+    let scratch = Scratch::new(root.join("meetings"));
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut manifest = draft(&scratch, &id, wall_now_ms(), 0);
+    manifest.state = DraftState::Recording;
+    scratch.write_manifest(&manifest).unwrap();
+    write_track(&scratch, &id, Source::Microphone, &[123; 160]);
+    write_track(&scratch, &id, Source::MacAudio, &[456; 320]);
+    let FinishOutcome::Draft { manifest, code } =
+        finish_session_tracks(&scratch, manifest, None, None, Some(ErrorCode::SourceLost))
+    else {
+        panic!("both prefixes must survive timeout")
+    };
+    assert_eq!(code, ErrorCode::SourceLost);
+    assert_eq!(manifest.track(Source::Microphone).frames, 160);
+    assert_eq!(manifest.track(Source::MacAudio).frames, 320);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn failed_pair_resume_never_arms_a_partial_source() {
+    use crate::adapters::system_audio::synthetic_system_audio;
+    let root = temp_root("pair-resume-refused");
+    let (owner, id, _, mut mic, origin) = mic_control_fixture(&root);
+    let (system, mut mac) = synthetic_system_audio(
+        owner.scratch.track_path(&id, Source::MacAudio),
+        Arc::default(),
+        true,
+        true,
+    );
+    owner.lock().session.as_mut().unwrap().mac = Some(system);
+    mic.push(&vec![0.25; 160], origin);
+    mac.push(&vec![0.5; 160], origin);
+    assert!(owner.set_paused(&id, 0, true));
+    wait_until(|| {
+        owner
+            .poll_pause_control_with(&id, |_, _, _, _, _, _| panic!("unexpected reopen"))
+            .unwrap();
+        owner.snapshot().pause_mode == PauseMode::Paused
+    });
+    assert!(owner.set_paused(&id, 1, false));
+    owner
+        .poll_pause_control_with(&id, move |_, path, _, _, _, mac_fence| {
+            // Playback opened disarmed, but the second source is refused.
+            let (mac, mut input) = synthetic_system_audio(path, mac_fence, false, true);
+            input.push(&[-0.75; 160], origin + 2_000_000_000);
+            drop(mac);
+            Err(ErrorCode::MicrophoneDenied)
+        })
+        .unwrap();
+    let mut error = None;
+    wait_until(|| {
+        error = owner
+            .poll_pause_control_with(&id, |_, _, _, _, _, _| panic!("unexpected retry"))
+            .err();
+        error.is_some()
+    });
+    assert_eq!(error, Some(ErrorCode::MicrophoneDenied));
+    assert_eq!(owner.snapshot().pause_mode, PauseMode::Resuming);
+    let session = owner.lock().session.take().unwrap();
+    assert!(session.mic.is_none() && session.mac.is_none());
+    let FinishOutcome::Draft { manifest, .. } = seal_session(&owner.scratch, session, error) else {
+        panic!("partial refusal must interrupt")
+    };
+    assert!(manifest.later_segments.is_empty());
+    assert_eq!(manifest.track(Source::Microphone).frames, 160);
+    assert_eq!(manifest.track(Source::MacAudio).frames, 160);
+    let _ = std::fs::remove_dir_all(root);
 }

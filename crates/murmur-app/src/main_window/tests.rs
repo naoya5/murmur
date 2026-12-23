@@ -2039,6 +2039,145 @@ fn recording_canvas_keeps_stop_and_sources_visible_in_both_layouts() {
 }
 
 #[test]
+fn meeting_mic_controls_show_acknowledged_state_and_caption_notice_in_both_languages() {
+    use murmur_runtime::meetings::MicMode;
+    for japanese in [false, true] {
+        let mut screen = meetings_screen("meeting-mic-control", true, japanese, (720.0, 480.0));
+        screen.press("nav-meetings");
+        fake_recording(&mut screen, "live-mic-fixture", 74_000);
+        for (mode, ready, dictation) in [
+            (MicMode::Recording, true, false),
+            (MicMode::Muting, false, false),
+            (MicMode::Muted, true, false),
+            (MicMode::Muted, false, true),
+            (MicMode::Resuming, false, false),
+        ] {
+            screen.update(move |main| {
+                let s = &mut main
+                    .snapshot
+                    .as_mut()
+                    .unwrap()
+                    .meetings
+                    .as_mut()
+                    .unwrap()
+                    .snapshot;
+                s.mic_mode = Some(mode);
+                s.mic_control_ready = ready;
+                s.mic_dictation_active = dictation;
+                s.pause_ready = mode == MicMode::Recording;
+                s.preview_blocked = mode != MicMode::Recording;
+            });
+            screen.settle();
+            let labels = &screen.rt.state.t().meetings;
+            let status = match mode {
+                MicMode::Recording => labels.state_recording,
+                MicMode::Muting => labels.mic_muting,
+                MicMode::Muted if dictation => labels.mic_dictation_active,
+                MicMode::Muted => labels.mic_muted,
+                MicMode::Resuming => labels.mic_resuming,
+            };
+            assert!(screen.text().contains(status));
+            assert!(screen.text().contains(labels.mic_scope));
+            if mode == MicMode::Muted {
+                assert!(screen.text().contains(labels.resume_mic));
+                assert!(screen.text().contains(labels.pause_requires_mic));
+                assert!(screen.text().contains(labels.stop));
+            }
+            for key in [
+                "meetings-mic-toggle",
+                "meetings-pause-toggle",
+                "meetings-stop",
+                "meetings-level-mac",
+            ] {
+                let el = screen
+                    .rt
+                    .elements()
+                    .into_iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .unwrap();
+                let [x, y, w, h] = el.visible;
+                assert!(
+                    w > 0.0 && h > 0.0 && x + w <= 720.0 && y + h <= 480.0,
+                    "{key}: {el:?}"
+                );
+            }
+            // Fake drawing state cannot send a microphone command to the actual idle coordinator.
+            screen.press("meetings-mic-toggle");
+            assert_eq!(
+                screen.services.meetings().unwrap().snapshot().mic_mode,
+                None
+            );
+        }
+        let transcript = format!("tab-{}", screen.rt.state.t().meetings.active_transcript);
+        screen.press(&transcript);
+        assert!(
+            screen
+                .text()
+                .contains(screen.rt.state.t().meetings.mic_preview_blocked)
+        );
+        screen.press("meetings-toggle-captions");
+        assert!(
+            screen
+                .services
+                .meetings()
+                .unwrap()
+                .preview("live-mic-fixture")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires GPU; set MURMUR_PREVIEW_DIR to existing scratch directory"]
+fn render_meeting_mic_muted_preview() {
+    use murmur_runtime::meetings::MicMode;
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+    let out = std::path::PathBuf::from(
+        std::env::var_os("MURMUR_PREVIEW_DIR").expect("preview directory"),
+    );
+    let (w, h) = (720, 480);
+    let gpu = Gpu::headless();
+    let target = Offscreen::new(&gpu.device, w, h);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    for (japanese, dictation, name) in [
+        (true, false, "Murmur-Mic-Muted-JA.png"),
+        (false, false, "Murmur-Mic-Muted-EN.png"),
+        (true, true, "Murmur-Mic-Dictation-JA.png"),
+        (false, true, "Murmur-Mic-Dictation-EN.png"),
+    ] {
+        let mut screen = meetings_screen(
+            "meeting-mic-muted-render",
+            true,
+            japanese,
+            (w as f32, h as f32),
+        );
+        screen.press("nav-meetings");
+        fake_recording(&mut screen, "mic-muted-render-fixture", 74_000);
+        screen.update(move |main| {
+            let s = &mut main
+                .snapshot
+                .as_mut()
+                .unwrap()
+                .meetings
+                .as_mut()
+                .unwrap()
+                .snapshot;
+            s.mic_mode = Some(MicMode::Muted);
+            s.mic_control_ready = !dictation;
+            s.mic_dictation_active = dictation;
+            s.pause_ready = false;
+            s.preview_blocked = true;
+            s.levels = [0.0, 0.65];
+        });
+        let transcript = format!("tab-{}", screen.rt.state.t().meetings.active_transcript);
+        screen.press(&transcript);
+        screen.settle();
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut screen.rt);
+        write_png(&out.join(name), w, h, &target.read(&gpu.device)).unwrap();
+    }
+}
+
+#[test]
 fn meeting_memo_survives_switching_panes_but_only_appears_in_its_own_record() {
     let mut screen = meetings_screen("meetings-02b-memo", true, true, SIZE);
     let same = seed_meeting(&screen, 5);
@@ -2347,6 +2486,105 @@ fn private_meeting_return_supersedes_the_quick_history_picker() {
     assert!(screen.rt.state.showing_meetings());
     assert!(!screen.has("quick-history-picker"));
     assert!(screen.rt.state.meeting_records_hidden);
+}
+
+#[test]
+fn whole_meeting_pause_toolbar_has_localized_status_at_minimum_size() {
+    use murmur_runtime::meetings::{MicMode, PauseMode};
+    for japanese in [true, false] {
+        let mut screen = meetings_screen("meeting-pause-ui", true, japanese, (720.0, 480.0));
+        screen.press("nav-meetings");
+        fake_recording(&mut screen, "pause-ui-fixture", 74_000);
+        for mode in [PauseMode::Pausing, PauseMode::Paused, PauseMode::Resuming] {
+            screen.update(|main| {
+                let s = &mut main
+                    .snapshot
+                    .as_mut()
+                    .unwrap()
+                    .meetings
+                    .as_mut()
+                    .unwrap()
+                    .snapshot;
+                s.pause_mode = mode;
+                s.pause_ready = mode == PauseMode::Paused;
+                s.mic_mode = Some(MicMode::Recording);
+                s.mic_control_ready = false;
+                s.preview_blocked = true;
+                s.levels = [0.0, 0.0];
+            });
+            screen.settle();
+            let labels = &screen.rt.state.t().meetings;
+            let status = match mode {
+                PauseMode::Pausing => labels.pausing_all,
+                PauseMode::Paused => labels.paused_all,
+                _ => labels.resuming_all,
+            };
+            let scope = match mode {
+                PauseMode::Pausing => labels.pause_closing_scope,
+                PauseMode::Paused => labels.pause_scope,
+                _ => labels.pause_resume_scope,
+            };
+            assert!(screen.text().contains(status));
+            assert!(screen.text().contains(scope));
+            assert!(!screen.text().contains(labels.mic_scope));
+            assert!(screen.has("meetings-pause-toggle"));
+            assert!(screen.has("meetings-stop"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires GPU; set MURMUR_PREVIEW_DIR to existing scratch directory"]
+fn render_meeting_paused_preview() {
+    use murmur_runtime::meetings::{MicMode, PauseMode};
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+    let out = std::path::PathBuf::from(
+        std::env::var_os("MURMUR_PREVIEW_DIR").expect("preview directory"),
+    );
+    let (w, h) = (720, 480);
+    let gpu = Gpu::headless();
+    let target = Offscreen::new(&gpu.device, w, h);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    for (japanese, mode, name) in [
+        (true, PauseMode::Paused, "Murmur-Paused-JA.png"),
+        (false, PauseMode::Paused, "Murmur-Paused-EN.png"),
+        (true, PauseMode::Resuming, "Murmur-Resuming-JA.png"),
+        (false, PauseMode::Resuming, "Murmur-Resuming-EN.png"),
+        (true, PauseMode::Live, "Murmur-Resumed-JA.png"),
+        (false, PauseMode::Live, "Murmur-Resumed-EN.png"),
+    ] {
+        let mut screen = meetings_screen(
+            "meeting-paused-render",
+            true,
+            japanese,
+            (w as f32, h as f32),
+        );
+        screen.press("nav-meetings");
+        fake_recording(&mut screen, "paused-render-fixture", 74_000);
+        screen.update(|main| {
+            let s = &mut main
+                .snapshot
+                .as_mut()
+                .unwrap()
+                .meetings
+                .as_mut()
+                .unwrap()
+                .snapshot;
+            s.pause_mode = mode;
+            s.pause_ready = mode != PauseMode::Resuming;
+            s.mic_mode = Some(MicMode::Recording);
+            s.mic_control_ready = mode == PauseMode::Live;
+            s.preview_blocked = true;
+            s.levels = if mode == PauseMode::Live {
+                [0.4, 0.65]
+            } else {
+                [0.0, 0.0]
+            };
+        });
+        screen.settle();
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut screen.rt);
+        write_png(&out.join(name), w, h, &target.read(&gpu.device)).unwrap();
+    }
 }
 
 #[test]

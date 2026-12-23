@@ -35,8 +35,8 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 mod probe;
@@ -71,6 +71,37 @@ use crate::adapters::track::{Producer, Track, TrackEvent, TrackStats, host_now_n
 
 /// Longest a stop may wait for the converter to seal the track.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// A HAL call can block independently of the converter. A timeout is not an ACK.
+const HAL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+static TAP_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// A failed or timed-out teardown may still own I/O. No second tap in this
+/// process until the first is acknowledged closed; failure quarantines it.
+struct TapReservation<'a> {
+    busy: &'a AtomicBool,
+    release: bool,
+}
+impl<'a> TapReservation<'a> {
+    fn acquire(busy: &'a AtomicBool) -> Option<Self> {
+        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                busy,
+                release: true,
+            })
+    }
+
+    fn quarantine(&mut self) {
+        self.release = false;
+    }
+}
+impl Drop for TapReservation<'_> {
+    fn drop(&mut self) {
+        if self.release {
+            self.busy.store(false, Ordering::Release);
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SystemAudioError {
@@ -89,28 +120,159 @@ pub enum SystemAudioError {
     Format,
     #[error("the device did not start")]
     Start,
+    #[error("a previous system audio tap has not closed")]
+    Busy,
+    #[error("system audio capture was cancelled")]
+    Cancelled,
     #[error("the track file could not be created: {0}")]
     Io(String),
 }
 
-/// One open playback capture. Dropping it stops it (the coordinator calls `stop` so it can read
-/// the seal result).
+/// One open playback capture. Dropping it fences and closes it; the coordinator reads
+/// the separate physical close acknowledgement and PCM seal result.
 pub struct SystemAudio {
-    aggregate: AudioObjectID,
-    tap: AudioObjectID,
-    io_proc: Option<objc2_core_audio::AudioDeviceIOProcID>,
-    client: *mut ClientData,
+    #[cfg(test)]
+    synthetic_closed: Option<bool>,
+    hardware: Option<Hardware>,
     track: Option<Track>,
     rate: u32,
     channels: usize,
     gate: Arc<CaptureGate>,
 }
 
-#[derive(Default)]
+pub(crate) struct SystemAudioStop {
+    pub(crate) stats: TrackStats,
+    pub(crate) closed: bool,
+}
+
+struct Hardware {
+    aggregate: AudioObjectID,
+    tap: AudioObjectID,
+    io_proc: objc2_core_audio::AudioDeviceIOProcID,
+    client: *mut ClientData,
+    start_attempted: bool,
+    /// The create call was made but returned no usable IOProc ID. No API proof
+    /// exists that a callback registered by that failed call is gone.
+    proc_uncertain: bool,
+    reservation: TapReservation<'static>,
+    gate: Arc<CaptureGate>,
+}
+
+/// SAFETY: HAL receives the stable Box pointer. Only acknowledged Stop
+/// (if started) and IOProc destruction authorize reclamation; the worker is
+/// the exclusive owner.
+unsafe impl Send for Hardware {}
+
 struct CaptureGate {
     checking: AtomicBool,
     heard_probe: AtomicBool,
     recording: AtomicBool,
+    stopped: AtomicBool,
+    opening_cancelled: Arc<AtomicBool>,
+}
+
+impl CaptureGate {
+    fn new(opening_cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            checking: AtomicBool::new(false),
+            heard_probe: AtomicBool::new(false),
+            recording: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            opening_cancelled,
+        }
+    }
+
+    fn fenced(&self) -> bool {
+        self.stopped.load(Ordering::Acquire) || self.opening_cancelled.load(Ordering::Acquire)
+    }
+
+    fn fence(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+/// Keep I/O-stop and destruction results distinct: a converter seal is not
+/// physical closure, and a failed IOProc destruction cannot free client data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseStep {
+    Stop,
+    DestroyProc,
+    DestroyAggregate,
+    DestroyTap,
+}
+
+fn ack_steps(
+    started: bool,
+    has_proc: bool,
+    mut call: impl FnMut(CloseStep) -> i32,
+) -> (bool, bool) {
+    let stopped = !started || call(CloseStep::Stop) == 0;
+    let proc_destroyed = !has_proc || call(CloseStep::DestroyProc) == 0;
+    let callback_quiesced = stopped && proc_destroyed;
+    let mut ack = callback_quiesced;
+    ack &= call(CloseStep::DestroyAggregate) == 0;
+    ack &= call(CloseStep::DestroyTap) == 0;
+    (ack, callback_quiesced)
+}
+
+impl Hardware {
+    fn close(self) -> bool {
+        self.close_with(|hardware, step| {
+            // SAFETY: these ids belong to this sole owner; the callback
+            // context remains allocated until DestroyProc succeeds.
+            unsafe {
+                match step {
+                    CloseStep::Stop => AudioDeviceStop(hardware.aggregate, hardware.io_proc),
+                    CloseStep::DestroyProc => {
+                        AudioDeviceDestroyIOProcID(hardware.aggregate, hardware.io_proc)
+                    }
+                    CloseStep::DestroyAggregate => {
+                        AudioHardwareDestroyAggregateDevice(hardware.aggregate)
+                    }
+                    CloseStep::DestroyTap => AudioHardwareDestroyProcessTap(hardware.tap),
+                }
+            }
+        })
+    }
+
+    fn close_with(mut self, mut call: impl FnMut(&Self, CloseStep) -> i32) -> bool {
+        self.gate.fence();
+        self.reservation.quarantine();
+        let (ack, callback_quiesced) =
+            ack_steps(self.start_attempted, self.io_proc.is_some(), |step| {
+                let status = call(&self, step);
+                if status != 0 {
+                    tracing::warn!(?step, status, "system audio teardown not acknowledged");
+                }
+                status
+            });
+        if callback_quiesced && !self.proc_uncertain && !self.client.is_null() {
+            // SAFETY: I/O stop and IOProc destruction both acknowledged (or
+            // not acquired). On failure intentionally quarantine the one fenced
+            // Box, rather than allow a late callback to use freed memory.
+            unsafe { drop(Box::from_raw(self.client)) };
+        }
+        let acknowledged = ack && !self.proc_uncertain;
+        self.reservation.release = acknowledged;
+        acknowledged
+    }
+}
+
+/// RUNNING/uncertain resource cleanup is detached from the coordinator's
+/// bounded wait. If spawning fails, the reservation stays quarantined and
+/// the fenced raw client pointer is intentionally not reclaimed.
+fn wait_for_close(close: impl FnOnce() -> bool + Send + 'static, timeout: Duration) -> bool {
+    let (tx, rx) = mpsc::channel();
+    if std::thread::Builder::new()
+        .name("murmur-system-audio-close".into())
+        .spawn(move || {
+            let _ = tx.send(close());
+        })
+        .is_err()
+    {
+        return false;
+    }
+    rx.recv_timeout(timeout).unwrap_or(false)
 }
 
 /// What the IOProc reads. Owned by the box the IOProc points at; reclaimed after the IOProc is
@@ -125,11 +287,16 @@ struct ClientData {
     denom: u64,
 }
 
-// SAFETY: the pointer is created from a `Box` this struct owns and is only handed to the IOProc
-// until `stop` destroys it, after the device has stopped.
-unsafe impl Send for SystemAudio {}
-
 impl SystemAudio {
+    pub(crate) fn enable_checkpoint(&self) {
+        if let Some(track) = &self.track {
+            track.enable_checkpoint();
+        }
+    }
+    pub(crate) fn checkpoint(&self) -> Option<TrackStats> {
+        self.track.as_ref().and_then(Track::checkpoint)
+    }
+
     pub(crate) fn first_host_ns(&self) -> u64 {
         self.track.as_ref().map_or(0, |track| track.first_host_ns())
     }
@@ -139,6 +306,7 @@ impl SystemAudio {
     }
 
     pub(crate) fn stop_input(&self) {
+        self.gate.fence();
         if let Some(track) = &self.track {
             track.stop_input();
         }
@@ -152,20 +320,49 @@ impl SystemAudio {
 
     /// Starts the device in check-only mode. It does not save any audio until armed.
     pub fn open(path: PathBuf) -> Result<SystemAudio, SystemAudioError> {
+        Self::open_fenced(path, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub(crate) fn open_fenced(
+        path: PathBuf,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<SystemAudio, SystemAudioError> {
+        let mut reservation = TapReservation::acquire(&TAP_BUSY).ok_or(SystemAudioError::Busy)?;
+        let gate = Arc::new(CaptureGate::new(cancelled));
         let (numer, denom) = mach_timebase();
         let bytes_per_frame = 4_u32;
-        // 1. The tap: a stereo mixdown of every process, unmuted, private to this process.
-        let (tap, tap_uid, rate, channels) = unsafe { create_tap()? };
-        // 2. The private aggregate device that carries the tap's stream.
-        let (aggregate, rate, channels) =
-            match unsafe { create_aggregate(&tap_uid, rate, channels, bytes_per_frame) } {
-                Ok(aggregate) => aggregate,
-                Err(error) => {
-                    unsafe { AudioHardwareDestroyProcessTap(tap) };
-                    return Err(error);
-                }
-            };
-        // 3. The bounded transport: the IOProc pushes, the converter writes the file.
+        if gate.fenced() {
+            return Err(SystemAudioError::Cancelled);
+        }
+        let (tap, tap_uid, rate, channels) = unsafe { create_tap(&mut reservation)? };
+        if gate.fenced() {
+            destroy_open_tap(tap, &mut reservation);
+            return Err(SystemAudioError::Cancelled);
+        }
+        let (aggregate, rate, channels) = match unsafe {
+            create_aggregate(&tap_uid, rate, channels, bytes_per_frame, &mut reservation)
+        } {
+            Ok(aggregate) => aggregate,
+            Err(error) => {
+                destroy_open_tap(tap, &mut reservation);
+                return Err(error);
+            }
+        };
+        reservation.quarantine();
+        let mut hardware = Hardware {
+            tap,
+            aggregate,
+            io_proc: None,
+            client: std::ptr::null_mut(),
+            start_attempted: false,
+            proc_uncertain: false,
+            reservation,
+            gate: Arc::clone(&gate),
+        };
+        if gate.fenced() {
+            let _ = hardware.close();
+            return Err(SystemAudioError::Cancelled);
+        }
         let (producer, track) = match Track::open(
             path,
             rate,
@@ -178,15 +375,15 @@ impl SystemAudio {
         ) {
             Ok(pair) => pair,
             Err(error) => {
-                unsafe {
-                    AudioHardwareDestroyAggregateDevice(aggregate);
-                    AudioHardwareDestroyProcessTap(tap);
-                }
+                let _ = hardware.close();
                 return Err(SystemAudioError::Io(error.to_string()));
             }
         };
-        let gate = Arc::new(CaptureGate::default());
-        let client = Box::into_raw(Box::new(ClientData {
+        if gate.fenced() {
+            let _ = hardware.close();
+            return Err(SystemAudioError::Cancelled);
+        }
+        hardware.client = Box::into_raw(Box::new(ClientData {
             producer,
             channels,
             gate: Arc::clone(&gate),
@@ -194,40 +391,40 @@ impl SystemAudio {
             numer,
             denom,
         }));
-        // 4. The IOProc and the start.
-        let mut io_proc: objc2_core_audio::AudioDeviceIOProcID = None;
         let status = unsafe {
             AudioDeviceCreateIOProcID(
                 aggregate,
                 Some(io_proc_callback),
-                client.cast(),
-                NonNull::from(&mut io_proc),
+                hardware.client.cast(),
+                NonNull::from(&mut hardware.io_proc),
             )
         };
-        if status != 0 {
-            unsafe {
-                drop(Box::from_raw(client));
-                AudioHardwareDestroyAggregateDevice(aggregate);
-                AudioHardwareDestroyProcessTap(tap);
-            }
+        if status != 0 || hardware.io_proc.is_none() {
+            hardware.proc_uncertain = hardware.io_proc.is_none();
+            let _ = hardware.close();
             return Err(SystemAudioError::Start);
         }
-        let status = unsafe { AudioDeviceStart(aggregate, io_proc) };
+        if gate.fenced() {
+            let _ = hardware.close();
+            return Err(SystemAudioError::Cancelled);
+        }
+        // A failed Start call is not proof it performed no partial work.
+        // Require a Stop acknowledgement even in that failure path.
+        hardware.start_attempted = true;
+        let status = unsafe { AudioDeviceStart(aggregate, hardware.io_proc) };
         if status != 0 {
-            unsafe {
-                AudioDeviceDestroyIOProcID(aggregate, io_proc);
-                drop(Box::from_raw(client));
-                AudioHardwareDestroyAggregateDevice(aggregate);
-                AudioHardwareDestroyProcessTap(tap);
-            }
+            let _ = hardware.close();
             return Err(SystemAudioError::Start);
+        }
+        if gate.fenced() {
+            let _ = hardware.close();
+            return Err(SystemAudioError::Cancelled);
         }
         tracing::info!(rate, channels, "system audio capture started");
         Ok(SystemAudio {
-            aggregate,
-            tap,
-            io_proc: Some(io_proc),
-            client,
+            #[cfg(test)]
+            synthetic_closed: None,
+            hardware: Some(hardware),
             track: Some(track),
             rate,
             channels,
@@ -237,15 +434,22 @@ impl SystemAudio {
 
     /// Plays the known output and checks that the same tap sees it. This is not a TCC query.
     pub fn verify_output(&self, tone_path: &std::path::Path, cancelled: impl Fn() -> bool) -> bool {
+        if self.gate.fenced() {
+            return false;
+        }
         self.gate.checking.store(true, Ordering::Release);
-        let verified = probe::verify(tone_path, &self.gate.heard_probe, cancelled);
+        let verified = probe::verify(tone_path, &self.gate.heard_probe, || {
+            self.gate.fenced() || cancelled()
+        });
         self.gate.checking.store(false, Ordering::Release);
         verified
     }
 
     /// Start writing only after the signal was heard and its playback has drained.
     pub fn arm(&self) {
-        self.gate.recording.store(true, Ordering::Release);
+        if !self.gate.fenced() {
+            self.gate.recording.store(true, Ordering::Release);
+        }
     }
 
     /// The rate the tap runs at before downsampling (diagnostics).
@@ -260,32 +464,36 @@ impl SystemAudio {
 
     /// Stops the device and unwinds ownership in reverse, then seals the track. Idempotent: a
     /// second call returns an empty result.
-    pub fn stop(mut self) -> TrackStats {
+    pub fn stop(self) -> TrackStats {
+        self.stop_with_ack().stats
+    }
+
+    pub(crate) fn stop_with_ack(mut self) -> SystemAudioStop {
         self.stop_inner()
     }
 
-    fn stop_inner(&mut self) -> TrackStats {
+    fn stop_inner(&mut self) -> SystemAudioStop {
+        self.stop_input();
         let Some(track) = self.track.take() else {
-            return TrackStats::empty();
+            return SystemAudioStop {
+                stats: TrackStats::empty(),
+                closed: self.hardware.is_none(),
+            };
         };
-        unsafe {
-            AudioDeviceStop(self.aggregate, self.io_proc.unwrap_or(None));
-        }
-        if let Some(io_proc) = self.io_proc.take() {
-            unsafe {
-                AudioDeviceDestroyIOProcID(self.aggregate, io_proc);
+        let closed = self
+            .hardware
+            .take()
+            .is_some_and(|hardware| wait_for_close(move || hardware.close(), HAL_CLOSE_TIMEOUT));
+        #[cfg(test)]
+        let closed = self.synthetic_closed.unwrap_or(closed);
+        let mut stats = track.stop(STOP_TIMEOUT);
+        if !closed {
+            tracing::warn!("system audio close was not acknowledged");
+            if stats.error.is_none() {
+                stats.error = Some("system audio close was not acknowledged".to_owned());
             }
         }
-        unsafe {
-            // The IOProc is gone: the callback can no longer run, so the producer may be freed.
-            drop(Box::from_raw(self.client));
-            AudioHardwareDestroyAggregateDevice(self.aggregate);
-            AudioHardwareDestroyProcessTap(self.tap);
-        }
-        self.aggregate = 0;
-        self.tap = 0;
-        self.client = std::ptr::null_mut();
-        track.stop(STOP_TIMEOUT)
+        SystemAudioStop { stats, closed }
     }
 }
 
@@ -297,6 +505,42 @@ impl Drop for SystemAudio {
     }
 }
 
+#[cfg(test)]
+pub(crate) struct SyntheticSystemInput {
+    producer: Producer,
+    gate: Arc<CaptureGate>,
+}
+#[cfg(test)]
+impl SyntheticSystemInput {
+    pub(crate) fn push(&mut self, data: &[f32], at: u64) {
+        if !self.gate.fenced() && self.gate.recording.load(Ordering::Acquire) {
+            self.producer.push(data, at);
+        }
+    }
+}
+#[cfg(test)]
+pub(crate) fn synthetic_system_audio(
+    path: PathBuf,
+    fence: Arc<AtomicBool>,
+    armed: bool,
+    closed: bool,
+) -> (SystemAudio, SyntheticSystemInput) {
+    let (producer, track) =
+        Track::open(path, 16_000, 1, Box::new(|_| {})).expect("synthetic system track");
+    let gate = Arc::new(CaptureGate::new(fence));
+    gate.recording.store(armed, Ordering::Release);
+    (
+        SystemAudio {
+            synthetic_closed: Some(closed),
+            hardware: None,
+            track: Some(track),
+            rate: 16_000,
+            channels: 1,
+            gate: Arc::clone(&gate),
+        },
+        SyntheticSystemInput { producer, gate },
+    )
+}
 /// Mach ticks to nanoseconds. A failure (which the API does not document) leaves 1:1, and the
 /// timestamps stay monotonic even if they are in the wrong unit.
 #[allow(deprecated)] // `mach_timebase_info` has no safe wrapper in the dependency set.
@@ -312,8 +556,9 @@ fn mach_timebase() -> (u64, u64) {
 
 /// Builds the tap. Returns its object id, the UID the aggregate must name, the tap's sample rate
 /// and its channel count.
-unsafe fn create_tap() -> Result<(AudioObjectID, Retained<NSString>, u32, usize), SystemAudioError>
-{
+unsafe fn create_tap(
+    reservation: &mut TapReservation<'_>,
+) -> Result<(AudioObjectID, Retained<NSString>, u32, usize), SystemAudioError> {
     // SAFETY: everything below is the documented tap sequence. `CATapDescription` methods only
     // touch the description; the statuses are checked before the ids are used.
     unsafe {
@@ -334,6 +579,11 @@ unsafe fn create_tap() -> Result<(AudioObjectID, Retained<NSString>, u32, usize)
         let mut tap: AudioObjectID = 0;
         let status = AudioHardwareCreateProcessTap(Some(&description), &mut tap);
         if status != 0 || tap == 0 {
+            if tap != 0 {
+                destroy_open_tap(tap, reservation);
+            } else if status == 0 {
+                reservation.quarantine();
+            }
             tracing::warn!(status, "the system audio tap was refused");
             return Err(
                 if status == 0x6e6f7065
@@ -379,7 +629,7 @@ unsafe fn create_tap() -> Result<(AudioObjectID, Retained<NSString>, u32, usize)
             || format.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
         {
             tracing::warn!(status, "the tap format is unusable");
-            AudioHardwareDestroyProcessTap(tap);
+            destroy_open_tap(tap, reservation);
             return Err(SystemAudioError::Format);
         }
         let rate = format.mSampleRate.round().max(1.0) as u32;
@@ -388,6 +638,15 @@ unsafe fn create_tap() -> Result<(AudioObjectID, Retained<NSString>, u32, usize)
         // with anything else is silently absent from the mix, which reads as a quiet track.
         let tap_uid = tap_uid(tap).unwrap_or_else(|| uuid.UUIDString());
         Ok((tap, tap_uid, rate, channels))
+    }
+}
+
+fn destroy_open_tap(tap: AudioObjectID, reservation: &mut TapReservation<'_>) {
+    // SAFETY: the opening worker owns this tap and has not installed an IOProc.
+    let status = unsafe { AudioHardwareDestroyProcessTap(tap) };
+    if status != 0 {
+        reservation.quarantine();
+        tracing::warn!(status, "system audio opening cleanup not acknowledged");
     }
 }
 
@@ -428,6 +687,7 @@ unsafe fn create_aggregate(
     rate: u32,
     channels: usize,
     bytes_per_frame: u32,
+    reservation: &mut TapReservation<'_>,
 ) -> Result<(AudioObjectID, u32, usize), SystemAudioError> {
     // SAFETY: the dictionary is built from immortal Core Foundation constants and owned strings;
     // the ids are checked before use.
@@ -437,6 +697,13 @@ unsafe fn create_aggregate(
         let status =
             AudioHardwareCreateAggregateDevice(properties.as_ref(), NonNull::from(&mut aggregate));
         if status != 0 || aggregate == 0 {
+            if aggregate != 0 {
+                if AudioHardwareDestroyAggregateDevice(aggregate) != 0 {
+                    reservation.quarantine();
+                }
+            } else if status == 0 {
+                reservation.quarantine();
+            }
             tracing::warn!(status, "the meeting aggregate device was refused");
             return Err(SystemAudioError::Aggregate);
         }
@@ -482,7 +749,11 @@ unsafe fn create_aggregate(
             NonNull::from(&mut format).cast(),
         );
         if status != 0 || actual_size != size || !valid_format(&format) {
-            AudioHardwareDestroyAggregateDevice(aggregate);
+            let status = AudioHardwareDestroyAggregateDevice(aggregate);
+            if status != 0 {
+                reservation.quarantine();
+                tracing::warn!(status, "system audio aggregate cleanup not acknowledged");
+            }
             return Err(SystemAudioError::Format);
         }
         Ok((
@@ -608,6 +879,9 @@ unsafe extern "C-unwind" fn io_proc_callback(
     // function on one thread at a time for a given proc id.
     unsafe {
         let client = &mut *client.cast::<ClientData>();
+        if client.gate.fenced() {
+            return 0;
+        }
         let buffers = &*input.as_ptr();
         if buffers.mNumberBuffers == 0 {
             return 0;
@@ -641,7 +915,9 @@ unsafe extern "C-unwind" fn io_proc_callback(
         } else {
             host_now_ns()
         };
-        client.producer.push(data, host_ns);
+        if !client.gate.fenced() {
+            client.producer.push(data, host_ns);
+        }
     }
     0
 }
@@ -664,6 +940,173 @@ pub fn supported() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_ack_requires_every_hal_status_in_order() {
+        let order = [
+            CloseStep::Stop,
+            CloseStep::DestroyProc,
+            CloseStep::DestroyAggregate,
+            CloseStep::DestroyTap,
+        ];
+        for failure in [
+            None,
+            Some(CloseStep::Stop),
+            Some(CloseStep::DestroyProc),
+            Some(CloseStep::DestroyAggregate),
+            Some(CloseStep::DestroyTap),
+        ] {
+            let mut calls = Vec::new();
+            let (ack, callback_safe_to_reclaim) = ack_steps(true, true, |step| {
+                calls.push(step);
+                if Some(step) == failure { -1 } else { 0 }
+            });
+            assert_eq!(calls, order);
+            assert_eq!(ack, failure.is_none());
+            assert_eq!(
+                callback_safe_to_reclaim,
+                !matches!(failure, Some(CloseStep::Stop | CloseStep::DestroyProc))
+            );
+        }
+        let mut calls = Vec::new();
+        assert_eq!(
+            ack_steps(false, false, |step| {
+                calls.push(step);
+                0
+            }),
+            (true, true)
+        );
+        assert_eq!(calls, [CloseStep::DestroyAggregate, CloseStep::DestroyTap]);
+        let mut calls = Vec::new();
+        assert_eq!(
+            ack_steps(false, true, |step| {
+                calls.push(step);
+                0
+            }),
+            (true, true)
+        );
+        assert_eq!(
+            calls,
+            [
+                CloseStep::DestroyProc,
+                CloseStep::DestroyAggregate,
+                CloseStep::DestroyTap
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_close_quarantines_resource_and_prevents_second_tap() {
+        let busy = AtomicBool::new(false);
+        let mut reservation = TapReservation::acquire(&busy).expect("first reservation");
+        assert!(TapReservation::acquire(&busy).is_none());
+        reservation.quarantine();
+        drop(reservation);
+        assert!(TapReservation::acquire(&busy).is_none());
+        let clean = AtomicBool::new(false);
+        drop(TapReservation::acquire(&clean));
+        assert!(TapReservation::acquire(&clean).is_some());
+    }
+
+    #[test]
+    fn timeout_is_not_a_close_ack_and_owner_holds_reservation_until_late_success() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let mut reservation = TapReservation::acquire(&BUSY).expect("first reservation");
+        reservation.quarantine();
+        let (release, blocked) = mpsc::channel::<()>();
+        let (done, completion) = mpsc::channel::<()>();
+        let ack = wait_for_close(
+            move || {
+                blocked.recv().expect("release the mock HAL");
+                reservation.release = true;
+                drop(reservation);
+                done.send(()).expect("test still waiting");
+                true
+            },
+            Duration::ZERO,
+        );
+        assert!(!ack);
+        assert!(TapReservation::acquire(&BUSY).is_none());
+        release.send(()).expect("mock HAL still owns reservation");
+        completion
+            .recv_timeout(Duration::from_secs(1))
+            .expect("late close completes");
+        assert!(TapReservation::acquire(&BUSY).is_some());
+    }
+
+    #[test]
+    fn failed_destroy_keeps_the_real_callback_box_fenced_and_reserved() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let path =
+            std::env::temp_dir().join(format!("murmur-test-tap-{}.pcm", uuid::Uuid::new_v4()));
+        let (producer, track) =
+            Track::open(path.clone(), 16_000, 1, Box::new(|_| {})).expect("synthetic track");
+        let gate = Arc::new(CaptureGate::new(Arc::new(AtomicBool::new(false))));
+        gate.recording.store(true, Ordering::Release);
+        let client = Box::into_raw(Box::new(ClientData {
+            producer,
+            channels: 1,
+            gate: Arc::clone(&gate),
+            detector: probe::Detector::new(16_000, 1),
+            numer: 1,
+            denom: 1,
+        }));
+        let hardware = Hardware {
+            tap: 1,
+            aggregate: 2,
+            io_proc: Some(io_proc_callback),
+            client,
+            start_attempted: true,
+            proc_uncertain: false,
+            reservation: TapReservation::acquire(&BUSY).expect("fake owner"),
+            gate: Arc::clone(&gate),
+        };
+        assert!(!hardware.close_with(|owner, step| {
+            assert!(owner.gate.fenced(), "fence before any HAL call");
+            if step == CloseStep::DestroyProc {
+                -1
+            } else {
+                0
+            }
+        }));
+        assert_eq!(Arc::strong_count(&gate), 2, "the callback box is retained");
+        assert!(TapReservation::acquire(&BUSY).is_none());
+        // SAFETY: the mock owns no real HAL resources; a late mock callback
+        // after the failure sees the fence before it can read any buffers.
+        unsafe {
+            assert_eq!(
+                io_proc_callback(
+                    2,
+                    NonNull::dangling(),
+                    NonNull::dangling(),
+                    NonNull::dangling(),
+                    NonNull::dangling(),
+                    NonNull::dangling(),
+                    client.cast()
+                ),
+                0
+            );
+            // Only the test can reclaim: no real callback was registered.
+            drop(Box::from_raw(client));
+        }
+        assert_eq!(track.stop(STOP_TIMEOUT).frames, 0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn gate_fences_later_callbacks_without_affecting_independent_source() {
+        let mac_cancel = Arc::new(AtomicBool::new(false));
+        let mic_cancel = AtomicBool::new(false);
+        let gate = CaptureGate::new(Arc::clone(&mac_cancel));
+        gate.recording.store(true, Ordering::Release);
+        mic_cancel.store(true, Ordering::Release);
+        assert!(!gate.fenced());
+        mac_cancel.store(true, Ordering::Release);
+        assert!(gate.fenced());
+        let gate = CaptureGate::new(Arc::new(AtomicBool::new(false)));
+        gate.fence();
+        assert!(gate.fenced());
+    }
 
     #[test]
     fn the_timebase_conversion_is_monotonic_and_bounded() {

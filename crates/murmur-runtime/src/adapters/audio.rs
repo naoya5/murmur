@@ -22,11 +22,14 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
+use murmur_core::ports::CancelToken;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 use serde::Serialize;
+
+use crate::mic_lease::MicLease;
 
 /// Output sample rate of every recording (what the speech engine expects).
 const TARGET_RATE: u32 = 16_000;
@@ -116,6 +119,7 @@ struct Shared {
     pcm: Mutex<Option<Vec<f32>>>,
     paused: AtomicBool,
     stop_owner: AtomicBool,
+    capture_cancel: CancelToken,
     stop_converter: AtomicBool,
     /// Set by the stream error callback (or never, for the WAV device).
     failed: AtomicBool,
@@ -137,6 +141,7 @@ impl Shared {
             pcm: Mutex::new(Some(Vec::with_capacity(TARGET_RATE as usize * 15))),
             paused: AtomicBool::new(false),
             stop_owner: AtomicBool::new(false),
+            capture_cancel: CancelToken::new(),
             stop_converter: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
@@ -144,6 +149,10 @@ impl Shared {
             converter_wake: Mutex::new(()),
             converter_wake_cv: Condvar::new(),
         }
+    }
+
+    fn owner_stopped(&self) -> bool {
+        self.stop_owner.load(Ordering::Acquire) || self.capture_cancel.is_cancelled()
     }
 
     /// Lock-free and allocation-free: safe to call from the audio callback.
@@ -174,10 +183,49 @@ pub struct Recorder {
 impl Recorder {
     /// Opens the device (or the system default; falls back to default if the named one is gone) and starts.
     /// Returns within 3 s (`AudioError::OpenTimeout`). Does NOT check permissions (the controller does, G8).
-    pub fn start(
+    #[cfg(test)]
+    fn start(
         cfg: AudioConfig,
         on_event: Box<dyn Fn(AudioEvent) + Send + Sync>,
     ) -> Result<Recorder, AudioError> {
+        Self::start_inner(
+            cfg,
+            on_event,
+            None,
+            CancelToken::new(),
+            OPEN_TIMEOUT,
+            owner_main,
+        )
+    }
+
+    /// Production capture retains the same reservation as the controller until the
+    /// physical stream owner exits, even if the caller times out or drops the recorder.
+    pub(crate) fn start_with_lease(
+        cfg: AudioConfig,
+        on_event: Box<dyn Fn(AudioEvent) + Send + Sync>,
+        lease: Arc<MicLease>,
+        cancel: CancelToken,
+    ) -> Result<Recorder, AudioError> {
+        Self::start_inner(cfg, on_event, Some(lease), cancel, OPEN_TIMEOUT, owner_main)
+    }
+
+    fn start_inner(
+        cfg: AudioConfig,
+        on_event: Box<dyn Fn(AudioEvent) + Send + Sync>,
+        lease: Option<Arc<MicLease>>,
+        cancel: CancelToken,
+        open_timeout: Duration,
+        run_owner: impl FnOnce(
+            Option<String>,
+            &Arc<Shared>,
+            Instant,
+            &mpsc::Sender<Result<Opened, AudioError>>,
+        ) + Send
+        + 'static,
+    ) -> Result<Recorder, AudioError> {
+        if cancel.is_cancelled() {
+            return Err(cancelled_open());
+        }
         let started = Instant::now();
         let AudioConfig {
             device,
@@ -189,7 +237,9 @@ impl Recorder {
         }
         let spool = File::create(&spool_path).map_err(|e| AudioError::Io(e.to_string()))?;
 
-        let shared = Arc::new(Shared::new());
+        let mut shared = Shared::new();
+        shared.capture_cancel = cancel;
+        let shared = Arc::new(shared);
         let (open_tx, open_rx) = mpsc::channel::<Result<Opened, AudioError>>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
 
@@ -199,13 +249,20 @@ impl Recorder {
             thread::Builder::new()
                 .name("murmur-audio-owner".into())
                 .spawn(move || {
-                    owner_main(device, &shared, started, &open_tx);
+                    if shared.capture_cancel.is_cancelled() {
+                        let _ = open_tx.send(Err(cancelled_open()));
+                    } else {
+                        run_owner(device, &shared, started, &open_tx);
+                    }
+                    // The CPAL stream is local to owner_main and has been dropped. The
+                    // owner, not a controller timeout or converter, releases this share.
+                    drop(lease);
                     let _ = done_tx.send(());
                 })
                 .map_err(|e| AudioError::Device(e.to_string()))?
         };
 
-        let opened = match open_rx.recv_timeout(OPEN_TIMEOUT) {
+        let opened = match open_rx.recv_timeout(open_timeout) {
             Ok(Ok(opened)) => opened,
             Ok(Err(e)) => {
                 let _ = std::fs::remove_file(&spool_path);
@@ -225,7 +282,7 @@ impl Recorder {
         };
 
         let (converter_tx, converter_done) = mpsc::channel();
-        {
+        let converter = {
             let shared = Arc::clone(&shared);
             thread::Builder::new()
                 .name("murmur-audio-converter".into())
@@ -234,8 +291,15 @@ impl Recorder {
                         converter_main(opened, &shared, spool, on_event.as_ref(), tap.as_deref());
                     let _ = converter_tx.send(result);
                 })
-                .map_err(|e| AudioError::Device(e.to_string()))?
         };
+        if let Err(error) = converter {
+            // The device is already open. Without a converter, the owner still needs
+            // an explicit stop request; its lease will be released only when it exits.
+            shared.stop_owner.store(true, Ordering::Release);
+            owner.thread().unpark();
+            let _ = std::fs::remove_file(&spool_path);
+            return Err(AudioError::Device(error.to_string()));
+        }
 
         Ok(Recorder {
             shared,
@@ -260,12 +324,16 @@ impl Recorder {
     }
 
     /// Closes the stream and flushes the spool. Returns what was captured, also after a disconnect.
-    pub fn stop(mut self) -> Result<CapturedAudio, AudioError> {
+    pub fn stop(self) -> Result<CapturedAudio, AudioError> {
+        self.stop_inner(CLOSE_TIMEOUT)
+    }
+
+    fn stop_inner(mut self, owner_timeout: Duration) -> Result<CapturedAudio, AudioError> {
         self.shared.stop_owner.store(true, Ordering::Release);
         if let Some(owner) = self.owner.take() {
             owner.thread().unpark();
             // Join only when the owner confirmed; a stuck OS call must not hang the caller (G5).
-            if self.owner_done.recv_timeout(CLOSE_TIMEOUT).is_ok() {
+            if self.owner_done.recv_timeout(owner_timeout).is_ok() {
                 let _ = owner.join();
             }
         }
@@ -378,12 +446,20 @@ pub fn read_spool(path: &Path) -> Result<Vec<f32>, AudioError> {
 // Owner thread: device or WAV source.
 // ---------------------------------------------------------------------------------------------
 
+fn cancelled_open() -> AudioError {
+    AudioError::Device("capture cancelled before device open".to_owned())
+}
+
 fn owner_main(
     device: Option<String>,
     shared: &Arc<Shared>,
     started: Instant,
     open_tx: &mpsc::Sender<Result<Opened, AudioError>>,
 ) {
+    if shared.owner_stopped() {
+        let _ = open_tx.send(Err(cancelled_open()));
+        return;
+    }
     #[cfg(debug_assertions)]
     if let Some(path) = device.as_deref().and_then(|d| d.strip_prefix("wav:")) {
         wav_source_main(Path::new(path), shared, started, open_tx);
@@ -391,6 +467,10 @@ fn owner_main(
     }
     match open_device(device.as_deref(), shared, started) {
         Ok((stream, opened)) => {
+            if shared.owner_stopped() {
+                let _ = open_tx.send(Err(cancelled_open()));
+                return;
+            }
             if open_tx.send(Ok(opened)).is_err() {
                 return; // `start` gave up (timeout); drop the stream.
             }
@@ -404,7 +484,7 @@ fn owner_main(
 }
 
 fn park_until_stopped(shared: &Shared) {
-    while !shared.stop_owner.load(Ordering::Acquire) {
+    while !shared.owner_stopped() {
         thread::park_timeout(Duration::from_millis(50));
     }
 }
@@ -428,6 +508,9 @@ fn open_device(
     shared: &Arc<Shared>,
     started: Instant,
 ) -> Result<(Stream, Opened), AudioError> {
+    if shared.owner_stopped() {
+        return Err(cancelled_open());
+    }
     let host = cpal::default_host();
     let device = select_device(&host, name)?;
     let supported = device.default_input_config().map_err(|e| device_err(&e))?;
@@ -439,14 +522,29 @@ fn open_device(
     }
     let config = supported.config();
     let (prod, cons) = HeapRb::<f32>::new(rate as usize * channels * RING_SECONDS).split();
-    let shared = Arc::clone(shared);
+    if shared.owner_stopped() {
+        return Err(cancelled_open());
+    }
+    let callback_shared = Arc::clone(shared);
     let stream = match format {
-        SampleFormat::F32 => build_stream_f32(&device, config, prod, shared, started, channels),
-        SampleFormat::I16 => build_stream::<i16>(&device, config, prod, shared, started, channels),
-        SampleFormat::I32 => build_stream::<i32>(&device, config, prod, shared, started, channels),
-        SampleFormat::U16 => build_stream::<u16>(&device, config, prod, shared, started, channels),
-        SampleFormat::I8 => build_stream::<i8>(&device, config, prod, shared, started, channels),
-        SampleFormat::U8 => build_stream::<u8>(&device, config, prod, shared, started, channels),
+        SampleFormat::F32 => {
+            build_stream_f32(&device, config, prod, callback_shared, started, channels)
+        }
+        SampleFormat::I16 => {
+            build_stream::<i16>(&device, config, prod, callback_shared, started, channels)
+        }
+        SampleFormat::I32 => {
+            build_stream::<i32>(&device, config, prod, callback_shared, started, channels)
+        }
+        SampleFormat::U16 => {
+            build_stream::<u16>(&device, config, prod, callback_shared, started, channels)
+        }
+        SampleFormat::I8 => {
+            build_stream::<i8>(&device, config, prod, callback_shared, started, channels)
+        }
+        SampleFormat::U8 => {
+            build_stream::<u8>(&device, config, prod, callback_shared, started, channels)
+        }
         other => {
             return Err(AudioError::Device(format!(
                 "unsupported sample format {other:?}"
@@ -454,6 +552,9 @@ fn open_device(
         }
     }
     .map_err(|e| device_err(&e))?;
+    if shared.owner_stopped() {
+        return Err(cancelled_open());
+    }
     stream.play().map_err(|e| device_err(&e))?;
     Ok((
         stream,
@@ -483,6 +584,9 @@ where
         config,
         // Real-time callback: no locks, no allocation, no logging.
         move |data: &[T], _| {
+            if shared.capture_cancel.is_cancelled() {
+                return;
+            }
             shared.mark_first_callback(started);
             if shared.paused.load(Ordering::Relaxed) {
                 return;
@@ -575,6 +679,10 @@ fn wav_source_main(
         }
     };
     let (mut prod, cons) = HeapRb::<f32>::new(rate as usize * channels * RING_SECONDS).split();
+    if shared.owner_stopped() {
+        let _ = open_tx.send(Err(cancelled_open()));
+        return;
+    }
     if open_tx
         .send(Ok(Opened {
             cons,
@@ -589,12 +697,12 @@ fn wav_source_main(
     let silence = vec![0.0_f32; rate as usize / 10 * channels];
     let clock = Instant::now();
     let mut delivered: usize = 0; // frames handed out so far (file, then silence)
-    while !shared.stop_owner.load(Ordering::Acquire) {
+    while !shared.owner_stopped() {
         thread::park_timeout(Duration::from_millis(10));
         shared.mark_first_callback(started);
         let due = (clock.elapsed().as_secs_f64() * f64::from(rate)) as usize;
         while delivered < due {
-            if shared.stop_owner.load(Ordering::Acquire) {
+            if shared.owner_stopped() {
                 return;
             }
             let remaining = due - delivered;
@@ -1062,10 +1170,19 @@ pub struct MeetingMicConfig {
     pub path: PathBuf,
 }
 
+/// Result of stopping one microphone segment. A sealed track is not proof the
+/// hardware owner released its stream; the coordinator must distinguish the two.
+pub(crate) struct MeetingMicStop {
+    pub(crate) stats: crate::adapters::track::TrackStats,
+    pub(crate) closed: bool,
+}
+
 /// One open meeting microphone. The cpal stream lives on the owner thread; `stop` seals the
-/// track and returns what reached the disk.
+/// track and reports whether the hardware owner acknowledged closure.
 pub struct MeetingMic {
     stop_owner: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
+    configured_device: Option<String>,
     lost: Arc<AtomicBool>,
     owner: Option<JoinHandle<()>>,
     owner_done: mpsc::Receiver<()>,
@@ -1083,7 +1200,27 @@ impl MeetingMic {
         self.track.as_ref().map_or(0.0, |track| track.level())
     }
 
+    /// Reopened input is disarmed until the coordinator accepts this exact
+    /// operation and has durably reserved its file.
+    pub(crate) fn arm(&self) {
+        if !self.stop_owner.load(Ordering::Acquire) {
+            if let Some(track) = &self.track {
+                track.enable_checkpoint();
+            }
+            self.armed.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn configured_device(&self) -> Option<String> {
+        self.configured_device.clone()
+    }
+
+    pub(crate) fn checkpoint(&self) -> Option<crate::adapters::track::TrackStats> {
+        self.track.as_ref()?.checkpoint()
+    }
+
     pub(crate) fn stop_input(&self) {
+        self.stop_owner.store(true, Ordering::Release);
         if let Some(track) = &self.track {
             track.stop_input();
         }
@@ -1109,24 +1246,28 @@ impl MeetingMic {
         self.lost.load(Ordering::Acquire)
     }
 
-    /// Closes the stream, then seals the track. Bounded: a stuck device call cannot hang the
-    /// session.
-    pub fn stop(mut self, timeout: Duration) -> crate::adapters::track::TrackStats {
+    /// Fences input, waits for a hardware-owner acknowledgment, then seals the track.
+    /// A timeout detaches the owner without freeing its microphone lease.
+    pub(crate) fn stop(mut self, timeout: Duration) -> MeetingMicStop {
         self.stop_inner(timeout)
     }
 
-    fn stop_inner(&mut self, timeout: Duration) -> crate::adapters::track::TrackStats {
+    fn stop_inner(&mut self, timeout: Duration) -> MeetingMicStop {
+        self.stop_input();
         self.stop_owner.store(true, Ordering::Release);
-        if let Some(owner) = self.owner.take() {
-            owner.thread().unpark();
-            if self.owner_done.recv_timeout(MEETING_CLOSE_TIMEOUT).is_ok() {
-                let _ = owner.join();
-            }
-        }
-        match self.track.take() {
+        let closed = self.owner.take().is_some_and(|owner| {
+            wait_for_meeting_owner(owner, &self.owner_done, MEETING_CLOSE_TIMEOUT)
+        });
+        let mut stats = match self.track.take() {
             Some(track) => track.stop(timeout),
             None => crate::adapters::track::TrackStats::empty(),
+        };
+        if !closed {
+            stats.error.get_or_insert_with(|| {
+                "meeting microphone owner did not acknowledge closure".into()
+            });
         }
+        MeetingMicStop { stats, closed }
     }
 }
 
@@ -1139,31 +1280,59 @@ impl Drop for MeetingMic {
 }
 
 /// Opens the microphone for a meeting. Does not check permissions (the coordinator does, G8).
-pub fn open_meeting_microphone(
+pub(crate) fn open_meeting_microphone(
     cfg: MeetingMicConfig,
+    lease: Arc<crate::mic_lease::MicLease>,
+    stop_owner: Arc<AtomicBool>,
     on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
 ) -> Result<MeetingMic, AudioError> {
+    open_meeting_microphone_impl(cfg, lease, stop_owner, on_event, true)
+}
+
+pub(crate) fn open_meeting_microphone_disarmed(
+    cfg: MeetingMicConfig,
+    lease: Arc<crate::mic_lease::MicLease>,
+    stop_owner: Arc<AtomicBool>,
+    on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
+) -> Result<MeetingMic, AudioError> {
+    open_meeting_microphone_impl(cfg, lease, stop_owner, on_event, false)
+}
+
+fn open_meeting_microphone_impl(
+    cfg: MeetingMicConfig,
+    lease: Arc<crate::mic_lease::MicLease>,
+    stop_owner: Arc<AtomicBool>,
+    on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
+    initially_armed: bool,
+) -> Result<MeetingMic, AudioError> {
     use crate::adapters::track::Track;
-    let stop_owner = Arc::new(AtomicBool::new(false));
+    if stop_owner.load(Ordering::Acquire) {
+        return Err(AudioError::OpenTimeout);
+    }
     let lost = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(initially_armed));
     let (open_tx, open_rx) = mpsc::channel::<Result<(Track, u32, usize), AudioError>>();
     let (done_tx, done) = mpsc::channel::<()>();
     let owner = {
         let stop_owner = Arc::clone(&stop_owner);
         let lost = Arc::clone(&lost);
+        let armed = Arc::clone(&armed);
         let device = cfg.device.clone();
         let path = cfg.path.clone();
         thread::Builder::new()
             .name("murmur-meeting-mic".into())
             .spawn(move || {
-                meeting_mic_owner(device, path, &stop_owner, &lost, &open_tx, on_event);
-                let _ = done_tx.send(());
+                meeting_owner_with_lease(lease, done_tx, || {
+                    meeting_mic_owner(device, path, &stop_owner, &armed, &lost, &open_tx, on_event);
+                });
             })
             .map_err(|e| AudioError::Device(e.to_string()))?
     };
     match open_rx.recv_timeout(MEETING_OPEN_TIMEOUT) {
         Ok(Ok((track, rate, channels))) => Ok(MeetingMic {
             stop_owner,
+            armed,
+            configured_device: cfg.device,
             lost,
             owner: Some(owner),
             owner_done: done,
@@ -1186,24 +1355,83 @@ pub fn open_meeting_microphone(
     }
 }
 
+/// The owner itself holds the lease from before device open until the stream has
+/// been dropped. Closing the controller or timing out the join cannot release it.
+fn meeting_owner_with_lease(
+    lease: Arc<crate::mic_lease::MicLease>,
+    done: mpsc::Sender<()>,
+    run: impl FnOnce(),
+) {
+    run();
+    drop(lease);
+    let _ = done.send(());
+}
+
+fn wait_for_meeting_owner(
+    owner: JoinHandle<()>,
+    done: &mpsc::Receiver<()>,
+    timeout: Duration,
+) -> bool {
+    owner.thread().unpark();
+    if done.recv_timeout(timeout).is_ok() {
+        owner.join().is_ok()
+    } else {
+        // Dropping the handle does not terminate the owner. Its lease remains alive.
+        false
+    }
+}
+
+/// A meeting with an explicit configured microphone may not silently switch to
+/// the default on resume (or at initial open). None intentionally follows the
+/// system default; ordinary dictation keeps its existing selection policy.
+fn select_meeting_device(
+    host: &cpal::Host,
+    name: Option<&str>,
+) -> Result<cpal::Device, AudioError> {
+    let Some(name) = name else {
+        return host.default_input_device().ok_or(AudioError::NoDevice);
+    };
+    let devices = host.input_devices().map_err(|_| AudioError::NoDevice)?;
+    unique_meeting_input(
+        devices.filter(|device| device.description().is_ok_and(|d| d.name() == name)),
+    )
+}
+
+fn unique_meeting_input<T>(mut matching: impl Iterator<Item = T>) -> Result<T, AudioError> {
+    let selected = matching.next().ok_or(AudioError::NoDevice)?;
+    if matching.next().is_some() {
+        return Err(AudioError::Device(
+            "the configured meeting microphone is ambiguous".into(),
+        ));
+    }
+    Ok(selected)
+}
+
 /// The owner thread: open the device, create the track, run the stream, then drop it.
 fn meeting_mic_owner(
     device: Option<String>,
     path: PathBuf,
     stop_owner: &Arc<AtomicBool>,
+    armed: &Arc<AtomicBool>,
     lost: &Arc<AtomicBool>,
     open_tx: &mpsc::Sender<Result<(crate::adapters::track::Track, u32, usize), AudioError>>,
     on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
 ) {
     use crate::adapters::track::Track;
+    if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
     let host = cpal::default_host();
-    let selected = match select_device(&host, device.as_deref()) {
+    let selected = match select_meeting_device(&host, device.as_deref()) {
         Ok(device) => device,
         Err(error) => {
             let _ = open_tx.send(Err(error));
             return;
         }
     };
+    if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
     let supported = match selected.default_input_config() {
         Ok(supported) => supported,
         Err(error) => {
@@ -1218,6 +1446,9 @@ fn meeting_mic_owner(
         let _ = open_tx.send(Err(AudioError::Device("device reports no channels".into())));
         return;
     }
+    if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
     let config = supported.config();
     // The track's events are forwarded through a channel-free closure: the level meter is the
     // only producer, on the converter thread.
@@ -1228,17 +1459,35 @@ fn meeting_mic_owner(
             return;
         }
     };
+    if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
     let lost_flag = Arc::clone(lost);
-    let stream =
-        match build_meeting_stream(&selected, config, format, channels, producer, lost_flag) {
-            Ok(stream) => stream,
-            Err(error) => {
-                let _ = open_tx.send(Err(device_err(&error)));
-                return;
-            }
-        };
+    let stream = match build_meeting_stream(
+        &selected,
+        config,
+        format,
+        channels,
+        producer,
+        lost_flag,
+        (Arc::clone(stop_owner), Arc::clone(armed)),
+    ) {
+        Ok(stream) => stream,
+        Err(error) => {
+            let _ = open_tx.send(Err(device_err(&error)));
+            return;
+        }
+    };
+    // Device calls can return after the caller's open timeout. Do not start a stream
+    // when an already observed timeout cancelled its owner.
+    if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
     if let Err(error) = stream.play() {
         let _ = open_tx.send(Err(device_err(&error)));
+        return;
+    }
+    if stop_owner.load(Ordering::Acquire) {
         return;
     }
     if open_tx.send(Ok((track, rate, channels))).is_err() {
@@ -1251,6 +1500,25 @@ fn meeting_mic_owner(
     drop(stream);
 }
 
+/// Gate each callback block even if a device call returns after startup cancelled.
+/// This is an admission fence, not proof that the OS stream itself has closed.
+fn push_meeting_samples(
+    producer: &mut crate::adapters::track::Producer,
+    samples: &[f32],
+    channels: usize,
+    stop_owner: &AtomicBool,
+    armed: &AtomicBool,
+    host_ns: u64,
+) {
+    if stop_owner.load(Ordering::Acquire) || !armed.load(Ordering::Acquire) {
+        return;
+    }
+    let frames = samples.len() / channels.max(1);
+    if frames > 0 {
+        producer.push(&samples[..frames * channels.max(1)], host_ns);
+    }
+}
+
 /// The stream whose callback pushes into the meeting track.
 fn build_meeting_stream(
     device: &cpal::Device,
@@ -1259,17 +1527,25 @@ fn build_meeting_stream(
     channels: usize,
     mut producer: crate::adapters::track::Producer,
     lost: Arc<AtomicBool>,
+    gates: (Arc<AtomicBool>, Arc<AtomicBool>),
 ) -> Result<Stream, cpal::Error> {
+    let (stop_owner, armed) = gates;
     use crate::adapters::track::host_now_ns;
     let error_callback = move |_e: cpal::Error| {
         lost.store(true, Ordering::Release);
     };
     // Real-time callback: one host clock read, one lock-free push.
+    let cancelled = Arc::clone(&stop_owner);
+    let admission = Arc::clone(&armed);
     let push = move |producer: &mut crate::adapters::track::Producer, samples: &[f32]| {
-        let frames = samples.len() / channels.max(1);
-        if frames > 0 {
-            producer.push(&samples[..frames * channels.max(1)], host_now_ns());
-        }
+        push_meeting_samples(
+            producer,
+            samples,
+            channels,
+            &cancelled,
+            &admission,
+            host_now_ns(),
+        );
     };
     match format {
         SampleFormat::F32 => device.build_input_stream(
@@ -1285,6 +1561,9 @@ fn build_meeting_stream(
                     // A stack buffer, as the dictation recorder does: no allocation here.
                     let mut buffer = [0.0_f32; 1024];
                     for chunk in data.chunks(buffer.len()) {
+                        if stop_owner.load(Ordering::Acquire) || !armed.load(Ordering::Acquire) {
+                            return;
+                        }
                         for (dst, src) in buffer.iter_mut().zip(chunk) {
                             *dst = f32::from(*src);
                         }
@@ -1302,11 +1581,208 @@ fn build_meeting_stream(
     }
 }
 
+/// Synthetic device owner using the same gated producer, track writer and close
+/// acknowledgment as a live capture, without opening any OS audio device.
+#[cfg(test)]
+pub(crate) struct SyntheticMeetingInput {
+    producer: crate::adapters::track::Producer,
+    stop_owner: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
+}
+
+#[cfg(test)]
+impl SyntheticMeetingInput {
+    pub(crate) fn push(&mut self, pcm: &[f32], host_ns: u64) {
+        push_meeting_samples(
+            &mut self.producer,
+            pcm,
+            1,
+            &self.stop_owner,
+            &self.armed,
+            host_ns,
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_meeting_mic(
+    path: PathBuf,
+    lease: Arc<crate::mic_lease::MicLease>,
+    stop_owner: Arc<AtomicBool>,
+    initially_armed: bool,
+) -> (MeetingMic, SyntheticMeetingInput) {
+    let (producer, track) =
+        crate::adapters::track::Track::open(path, 16_000, 1, Box::new(|_| {})).unwrap();
+    let armed = Arc::new(AtomicBool::new(initially_armed));
+    let owner_fence = Arc::clone(&stop_owner);
+    let (done_tx, owner_done) = mpsc::channel();
+    let owner = thread::spawn(move || {
+        meeting_owner_with_lease(lease, done_tx, || {
+            while !owner_fence.load(Ordering::Acquire) {
+                thread::park_timeout(Duration::from_millis(5));
+            }
+        })
+    });
+    let mic = MeetingMic {
+        stop_owner: Arc::clone(&stop_owner),
+        armed: Arc::clone(&armed),
+        configured_device: None,
+        lost: Arc::default(),
+        owner: Some(owner),
+        owner_done,
+        track: Some(track),
+        rate: 16_000,
+        channels: 1,
+    };
+    (
+        mic,
+        SyntheticMeetingInput {
+            producer,
+            stop_owner,
+            armed,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(debug_assertions)]
     use std::sync::Mutex;
+
+    // No physical input is opened. The owner closure is deliberately delayed behind a channel
+    // so the tests can expire the caller's wait independently of physical closure.
+    fn assert_owner_released(arbiter: &crate::mic_lease::MicArbiter) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(next) = arbiter.try_acquire(crate::mic_lease::Holder::Dictation) {
+                // Once a new owner can acquire, no delayed release from the old owner can
+                // make another acquisition succeed: the previous owner dropped its last
+                // share before this slot was available.
+                assert_eq!(arbiter.current(), Some(crate::mic_lease::Holder::Dictation));
+                assert!(
+                    arbiter
+                        .try_acquire(crate::mic_lease::Holder::Meeting)
+                        .is_none()
+                );
+                drop(next);
+                return;
+            }
+            assert!(Instant::now() < deadline, "owner did not release lease");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn open_timeout_retains_owner_lease_after_context_cancel() {
+        use crate::mic_lease::{Holder, MicArbiter};
+        let arbiter = MicArbiter::new();
+        let context_lease = Arc::new(arbiter.try_acquire(Holder::Dictation).unwrap());
+        let owner_lease = Arc::clone(&context_lease);
+        let cancel = CancelToken::new();
+        let dir = temp_dir("lease-open-timeout");
+        let (closed_tx, closed) = mpsc::channel();
+        let (entered_tx, entered) = mpsc::channel();
+        let result = Recorder::start_inner(
+            AudioConfig {
+                device: None,
+                spool_path: dir.join("rec.pcm"),
+                tap: None,
+            },
+            Box::new(|_| {}),
+            Some(owner_lease),
+            cancel.clone(),
+            Duration::ZERO,
+            move |_, _, _, _| {
+                let _ = entered_tx.send(());
+                let _ = closed.recv();
+            },
+        );
+        assert!(matches!(result, Err(AudioError::OpenTimeout)));
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancel.cancel();
+        drop(context_lease);
+        assert_eq!(arbiter.current(), Some(Holder::Dictation));
+        assert!(arbiter.try_acquire(Holder::Meeting).is_none());
+        assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+        closed_tx.send(()).unwrap();
+        assert_owner_released(&arbiter);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelled_open_never_calls_device_owner() {
+        use crate::mic_lease::{Holder, MicArbiter};
+        let arbiter = MicArbiter::new();
+        let lease = Arc::new(arbiter.try_acquire(Holder::Dictation).unwrap());
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let dir = temp_dir("cancelled-open");
+        let result = Recorder::start_inner(
+            AudioConfig {
+                device: None,
+                spool_path: dir.join("rec.pcm"),
+                tap: None,
+            },
+            Box::new(|_| {}),
+            Some(lease),
+            cancel,
+            Duration::from_secs(5),
+            |_, _, _, _| panic!("cancelled admission opened a device"),
+        );
+        assert!(matches!(result, Err(AudioError::Device(_))));
+        assert!(!dir.join("rec.pcm").exists());
+        assert!(arbiter.try_acquire(Holder::Meeting).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn close_timeout_retains_owner_lease_after_context_cancel() {
+        use crate::mic_lease::{Holder, MicArbiter};
+        let arbiter = MicArbiter::new();
+        let context_lease = Arc::new(arbiter.try_acquire(Holder::Dictation).unwrap());
+        let dir = temp_dir("lease-close-timeout");
+        let cancel = CancelToken::new();
+        let (closed_tx, closed) = mpsc::channel();
+        let recorder = Recorder::start_inner(
+            AudioConfig {
+                device: None,
+                spool_path: dir.join("rec.pcm"),
+                tap: None,
+            },
+            Box::new(|_| {}),
+            Some(Arc::clone(&context_lease)),
+            cancel.clone(),
+            Duration::from_secs(5),
+            move |_, _, _, opened| {
+                let (_prod, cons) = HeapRb::<f32>::new(16_000).split();
+                assert!(
+                    opened
+                        .send(Ok(Opened {
+                            cons,
+                            rate: 16_000,
+                            channels: 1,
+                        }))
+                        .is_ok()
+                );
+                let _ = closed.recv();
+            },
+        )
+        .unwrap();
+        // The controller can remove a session before the blocking stop job begins.
+        cancel.cancel();
+        drop(context_lease);
+        assert!(arbiter.try_acquire(Holder::Meeting).is_none());
+        // Converter completion cannot prove physical closure; even a bounded stop returning
+        // leaves the owner quarantined until the thread actually drops its stream.
+        let _ = recorder.stop_inner(Duration::ZERO);
+        assert_eq!(arbiter.current(), Some(Holder::Dictation));
+        assert!(arbiter.try_acquire(Holder::Meeting).is_none());
+        assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+        closed_tx.send(()).unwrap();
+        assert_owner_released(&arbiter);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn sine(rate: u32, hz: f32, secs: f32, amp: f32) -> Vec<f32> {
         let n = (rate as f32 * secs) as usize;
@@ -1762,6 +2238,154 @@ mod tests {
         );
         assert!(matches!(result, Err(AudioError::Io(_))));
         assert!(!dir.join("rec.pcm").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn meeting_named_microphone_requires_an_unambiguous_exact_match() {
+        let candidates = ["Built-in", "USB", "USB"];
+        let matching = |name| {
+            candidates
+                .into_iter()
+                .filter(move |candidate| *candidate == name)
+        };
+        assert_eq!(
+            unique_meeting_input(matching("Built-in")).unwrap(),
+            "Built-in"
+        );
+        assert!(matches!(
+            unique_meeting_input(matching("Missing")),
+            Err(AudioError::NoDevice)
+        ));
+        assert!(matches!(
+            unique_meeting_input(matching("USB")),
+            Err(AudioError::Device(_))
+        ));
+    }
+
+    #[test]
+    fn cancelled_meeting_callback_does_not_admit_any_more_pcm() {
+        use crate::adapters::track::Track;
+        let dir = temp_dir("meeting-cancelled-callback");
+        let path = dir.join("mic.pcm");
+        let (mut producer, track) = Track::open(path.clone(), 16_000, 1, Box::new(|_| {})).unwrap();
+        let fence = AtomicBool::new(false);
+        let armed = AtomicBool::new(true);
+        push_meeting_samples(
+            &mut producer,
+            &[0.25; 160],
+            1,
+            &fence,
+            &armed,
+            1_000_000_000,
+        );
+        fence.store(true, Ordering::Release);
+        push_meeting_samples(
+            &mut producer,
+            &[-0.75; 160],
+            1,
+            &fence,
+            &armed,
+            1_010_000_000,
+        );
+        let stats = track.stop(Duration::from_secs(5));
+        assert_eq!(stats.frames, 160);
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes.len(), 320);
+        assert!(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| i16::from_le_bytes(*pair) > 0)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelled_meeting_open_does_not_create_track_or_hold_lease() {
+        use crate::mic_lease::{Holder, MicArbiter};
+        let arbiter = MicArbiter::new();
+        let lease = Arc::new(arbiter.try_acquire(Holder::Meeting).unwrap());
+        let dir = temp_dir("meeting-cancelled-open");
+        let path = dir.join("mic.pcm");
+        let result = open_meeting_microphone(
+            MeetingMicConfig {
+                device: None,
+                path: path.clone(),
+            },
+            lease,
+            Arc::new(AtomicBool::new(true)),
+            Box::new(|_| {}),
+        );
+        assert!(matches!(result, Err(AudioError::OpenTimeout)));
+        assert!(!path.exists());
+        assert_eq!(arbiter.current(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn meeting_owner_timeout_keeps_microphone_reserved_until_actual_exit() {
+        use crate::mic_lease::{Holder, MicArbiter};
+        let arbiter = MicArbiter::new();
+        let lease = Arc::new(arbiter.try_acquire(Holder::Meeting).unwrap());
+        let held = Arc::clone(&lease);
+        let (started_tx, started) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let owner = thread::spawn(move || {
+            meeting_owner_with_lease(held, done_tx, || {
+                started_tx.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The coordinator's stop has expired and its session is gone.
+        assert!(!wait_for_meeting_owner(owner, &done, Duration::ZERO));
+        drop(lease);
+        assert_eq!(arbiter.current(), Some(Holder::Meeting));
+        assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+        release_tx.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(arbiter.try_acquire(Holder::Dictation).is_some());
+    }
+
+    #[test]
+    fn meeting_owner_acknowledges_exit_after_releasing_its_lease() {
+        use crate::mic_lease::{Holder, MicArbiter};
+        let arbiter = MicArbiter::new();
+        let lease = Arc::new(arbiter.try_acquire(Holder::Meeting).unwrap());
+        let (done_tx, done) = mpsc::channel();
+        let owner = thread::spawn(move || meeting_owner_with_lease(lease, done_tx, || {}));
+        assert!(wait_for_meeting_owner(owner, &done, Duration::from_secs(5)));
+        assert_eq!(arbiter.current(), None);
+    }
+
+    #[test]
+    fn meeting_stop_seals_admitted_audio_but_reports_missing_ack() {
+        use crate::adapters::track::Track;
+        let dir = temp_dir("meeting-close");
+        let (mut producer, track) =
+            Track::open(dir.join("mic.pcm"), 16_000, 1, Box::new(|_| {})).unwrap();
+        producer.push(&[0.25; 160], 1_000_000_000);
+        let (done_tx, owner_done) = mpsc::channel();
+        // Model an owner failure that disconnects without acknowledging closure.
+        let owner = thread::spawn(move || drop(done_tx));
+        let mic = MeetingMic {
+            stop_owner: Arc::default(),
+            armed: Arc::new(AtomicBool::new(true)),
+            configured_device: None,
+            lost: Arc::default(),
+            owner: Some(owner),
+            owner_done,
+            track: Some(track),
+            rate: 16_000,
+            channels: 1,
+        };
+        let sealed = mic.stop(Duration::from_secs(5));
+        assert!(!sealed.closed);
+        assert_eq!(sealed.stats.frames, 160);
+        assert!(sealed.stats.error.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 

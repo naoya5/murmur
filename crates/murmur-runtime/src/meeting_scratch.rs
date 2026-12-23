@@ -5,7 +5,8 @@
 //! ```text
 //! <uuid>/microphone.pcm   raw 16 kHz mono s16le, the frames that were captured
 //! <uuid>/mac_audio.pcm    the same for the Mac's playback
-//! <uuid>/manifest.json    versioned metadata: tracks, frame counts, gaps, stop reason
+//! <uuid>/microphone.1.pcm additional durable source segment (when present)
+//! <uuid>/manifest.json    versioned segment metadata, fixed host origin, gaps, stop reason
 //! ```
 //!
 //! Rules: the root and each child are 0700, files are 0600, a folder is created only while the
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use murmur_core::Language;
-use murmur_core::meetings::{self, SCHEMA_VERSION, Source, Warning};
+use murmur_core::meetings::{self, Source, Warning};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of user-placed bookmarks in one capture.
@@ -34,6 +35,12 @@ pub const MAX_MARKERS: usize = 32;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 /// Longest a single read of stored frames may be (an hour of one track, clamped by the caller).
 const MAX_READ_FRAMES: u64 = 60 * 60 * 16_000;
+/// Scratch file schemas, independent of the SQLite/CLI record schema. Ordinary
+/// captures retain v1 (additive fields old readers ignore); only resumed files
+/// need v2, which prevents old readers from treating them as contiguous PCM.
+const SCRATCH_SINGLE_SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCRATCH_SEGMENT_SCHEMA_VERSION: u32 = 2;
+const MAX_LATER_SEGMENTS_PER_SOURCE: u16 = 32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScratchError {
@@ -45,6 +52,10 @@ pub enum ScratchError {
     Missing,
     #[error("the stored manifest is unreadable")]
     Manifest,
+    #[error("the meeting uses a newer scratch schema")]
+    UnsupportedVersion,
+    #[error("the stored manifest exceeds this reader's size cap")]
+    ManifestTooLarge,
 }
 
 impl From<std::io::Error> for ScratchError {
@@ -78,6 +89,7 @@ pub struct TrackInfo {
     pub last_host_ns: u64,
     pub drift_ms: i64,
     /// Half-open frame ranges the transport refused and filled with silence.
+    /// For finalized counts these are relative to the segment after trim.
     #[serde(default)]
     pub gaps: Vec<(u64, u64)>,
 }
@@ -101,6 +113,29 @@ impl TrackInfo {
     }
 }
 
+/// The first file of each source is implicit segment zero for backward compatibility.
+/// Later files use consecutive, bounded indices. Offsets live on the shared session
+/// timeline, never on a concatenated sample clock. Their durable frame counts authorize
+/// exactly the recorded prefix; extra bytes after a crash are not admitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SegmentInfo {
+    pub(crate) index: u16,
+    pub(crate) offset_frames: u64,
+    pub(crate) track: TrackInfo,
+}
+
+impl SegmentInfo {
+    pub(crate) fn end_frame(&self) -> u64 {
+        self.offset_frames
+            .saturating_add(self.track.usable_frames())
+    }
+
+    pub(crate) fn session_frame(&self, disk_frame: u64) -> u64 {
+        self.offset_frames
+            .saturating_add(disk_frame.saturating_sub(self.track.trim_frames))
+    }
+}
+
 /// The versioned manifest of one draft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -119,6 +154,23 @@ pub struct Manifest {
     #[serde(default)]
     pub warnings: Vec<Warning>,
     pub tracks: Vec<TrackInfo>,
+    /// The later initial callback, fixed for every segment and bookmark.
+    /// Zero for legacy or not-yet-checkpointed captures.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    audio_origin_ns: u64,
+    /// A true entry means the initial file's stored count is final; recovery must
+    /// not reinterpret bytes appended beyond that admitted prefix.
+    #[serde(default, skip_serializing_if = "neither_final")]
+    initial_counts_final: [bool; 2],
+    /// Optional additional files: the existing per-source tracks remain segment zero.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) later_segments: Vec<SegmentInfo>,
+    /// Durable intent for a replacement microphone file. It is not admitted audio
+    /// until its first callback clock and a complete frame count are checkpointed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reserved_mic_index: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reserved_mac_index: Option<u16>,
     /// User-placed bookmarks on the same host clock as the two tracks. No text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     marker_host_ns: Vec<u64>,
@@ -127,7 +179,7 @@ pub struct Manifest {
 impl Manifest {
     pub fn new(id: String, started_at_ms: i64, language: Language, model_id: String) -> Manifest {
         Manifest {
-            schema_version: SCHEMA_VERSION,
+            schema_version: SCRATCH_SINGLE_SCHEMA_VERSION,
             id,
             started_at_ms,
             ended_at_ms: started_at_ms,
@@ -137,6 +189,11 @@ impl Manifest {
             stop_reason: None,
             warnings: Vec::new(),
             tracks: Source::ALL.iter().map(|s| TrackInfo::empty(*s)).collect(),
+            audio_origin_ns: 0,
+            initial_counts_final: [false; 2],
+            later_segments: Vec::new(),
+            reserved_mic_index: None,
+            reserved_mac_index: None,
             marker_host_ns: Vec::new(),
         }
     }
@@ -176,6 +233,9 @@ impl Manifest {
     }
 
     fn audio_origin(&self) -> u64 {
+        if self.audio_origin_ns != 0 {
+            return self.audio_origin_ns;
+        }
         self.tracks
             .iter()
             .map(|track| track.first_host_ns)
@@ -202,23 +262,342 @@ impl Manifest {
         }
     }
 
-    /// The disk files begin at each source's first callback; turns use the later clock.
+    /// Persist the original shared clock as soon as both sources have delivered.
+    /// A subsequent segment or later seal must not move this established origin.
+    pub(crate) fn checkpoint_origin(&mut self) -> bool {
+        if self.audio_origin_ns == 0
+            && Source::ALL.iter().all(|source| {
+                self.tracks
+                    .iter()
+                    .any(|track| track.source == *source && track.first_host_ns != 0)
+            })
+        {
+            self.audio_origin_ns = self.audio_origin();
+            return true;
+        }
+        false
+    }
+
+    /// Segment zero keeps its historical trim rule. A one-source capture may
+    /// finalize the origin at seal/recovery if the second never delivered.
     pub fn align(&mut self) {
         let origin = self.audio_origin();
+        self.audio_origin_ns = origin;
         for track in &mut self.tracks {
             if track.first_host_ns > 0 {
-                track.trim_frames = meetings::frame_at((origin - track.first_host_ns) / 1_000_000)
-                    .min(track.frames);
+                track.trim_frames =
+                    meetings::frame_at(origin.saturating_sub(track.first_host_ns) / 1_000_000)
+                        .min(track.frames);
             }
         }
     }
 
-    /// The shared timeline's length: the longer of the two tracks. A source that stopped early
-    /// shows up as a gap and a warning for that track, never by shortening the other one.
+    pub(crate) fn finalize_initial_count(&mut self, source: Source) {
+        self.initial_counts_final[usize::from(source.order())] = true;
+    }
+
+    fn initial_segment(&self, source: Source) -> SegmentInfo {
+        let track = self.track(source);
+        let offset_frames =
+            meetings::frame_at(track.first_host_ns.saturating_sub(self.audio_origin()) / 1_000_000);
+        SegmentInfo {
+            index: 0,
+            offset_frames,
+            track,
+        }
+    }
+
+    /// All files for a source, in capture order. Never synthesize a file for a
+    /// missing interval or concatenate samples across two file boundaries.
+    pub(crate) fn segments(&self, source: Source) -> impl Iterator<Item = SegmentInfo> + '_ {
+        std::iter::once(self.initial_segment(source)).chain(
+            self.later_segments
+                .iter()
+                .filter(move |segment| segment.track.source == source)
+                .cloned(),
+        )
+    }
+
+    pub(crate) fn origin_ns(&self) -> u64 {
+        self.audio_origin_ns
+    }
+
+    pub(crate) fn initial_count_final(&self, source: Source) -> bool {
+        self.initial_counts_final[usize::from(source.order())]
+    }
+
+    fn reservation(&self, source: Source) -> Option<u16> {
+        match source {
+            Source::Microphone => self.reserved_mic_index,
+            Source::MacAudio => self.reserved_mac_index,
+        }
+    }
+
+    fn set_reservation(&mut self, source: Source, index: Option<u16>) {
+        match source {
+            Source::Microphone => self.reserved_mic_index = index,
+            Source::MacAudio => self.reserved_mac_index = index,
+        }
+    }
+
+    fn can_reserve(&self, source: Source) -> bool {
+        self.state == DraftState::Recording
+            && self.audio_origin_ns != 0
+            && self.initial_count_final(source)
+            && self.reservation(source).is_none()
+            && self
+                .later_segments
+                .iter()
+                .filter(|s| s.track.source == source)
+                .count()
+                < usize::from(MAX_LATER_SEGMENTS_PER_SOURCE)
+    }
+
+    pub(crate) fn can_reserve_mic(&self) -> bool {
+        self.can_reserve(Source::Microphone)
+    }
+
+    fn reserve_segment(&mut self, source: Source) -> Option<u16> {
+        if !self.can_reserve(source) {
+            return None;
+        }
+        let index = self
+            .later_segments
+            .iter()
+            .filter(|s| s.track.source == source)
+            .map(|s| s.index)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.schema_version = SCRATCH_SEGMENT_SCHEMA_VERSION;
+        self.set_reservation(source, Some(index));
+        Some(index)
+    }
+
+    pub(crate) fn reserve_mic_segment(&mut self) -> Option<u16> {
+        self.reserve_segment(Source::Microphone)
+    }
+
+    pub(crate) fn has_pair_capacity(&self) -> bool {
+        Source::ALL.iter().all(|source| {
+            self.reservation(*source).is_none()
+                && self
+                    .later_segments
+                    .iter()
+                    .filter(|s| s.track.source == *source)
+                    .count()
+                    < usize::from(MAX_LATER_SEGMENTS_PER_SOURCE)
+        })
+    }
+
+    pub(crate) fn can_reserve_pair(&self) -> bool {
+        Source::ALL.iter().all(|source| self.can_reserve(*source))
+    }
+
+    pub(crate) fn reserve_pair(&mut self) -> Option<[u16; 2]> {
+        let mut candidate = self.clone();
+        let mic = candidate.reserve_segment(Source::Microphone)?;
+        let mac = candidate.reserve_segment(Source::MacAudio)?;
+        *self = candidate;
+        Some([mic, mac])
+    }
+
+    pub(crate) fn clear_mic_reservation(&mut self) {
+        self.reserved_mic_index = None;
+        self.reserved_mac_index = None;
+        if self.later_segments.is_empty() {
+            self.schema_version = SCRATCH_SINGLE_SCHEMA_VERSION;
+        }
+    }
+
+    /// Add/update only the reserved/current last microphone segment. The offset
+    /// remains tied to its first accepted callback, never to appended file bytes.
+    /// Validate transactionally before replacing admitted metadata.
+    pub(crate) fn checkpoint_mic_segment(&mut self, index: u16, track: TrackInfo) -> bool {
+        track.source == Source::Microphone && self.checkpoint_segment(index, track)
+    }
+
+    pub(crate) fn checkpoint_segment(&mut self, index: u16, mut track: TrackInfo) -> bool {
+        let source = track.source;
+        if track.first_host_ns < self.audio_origin_ns
+            || self.audio_origin_ns == 0
+            || track.frames == 0
+            || index == 0
+        {
+            return false;
+        }
+        let offset_frames =
+            meetings::frame_at((track.first_host_ns - self.audio_origin_ns) / 1_000_000);
+        let limit = MAX_READ_FRAMES.saturating_sub(offset_frames);
+        track.frames = track.frames.min(limit);
+        if track.frames == 0 {
+            return false;
+        }
+        track.trim_frames = 0;
+        track.last_host_ns = track.last_host_ns.min(
+            self.audio_origin_ns
+                .saturating_add(meetings::MAX_CAPTURE_MS.saturating_mul(1_000_000)),
+        );
+        track.gaps.retain_mut(|(from, to)| {
+            *to = (*to).min(track.frames);
+            *from < *to
+        });
+        let mut candidate = self.clone();
+        let entry = SegmentInfo {
+            index,
+            offset_frames,
+            track,
+        };
+        if candidate.reservation(source) == Some(index) {
+            candidate.later_segments.push(entry);
+            candidate.set_reservation(source, None);
+        } else if let Some(last) = candidate
+            .later_segments
+            .iter_mut()
+            .rev()
+            .find(|segment| segment.track.source == source)
+        {
+            if last.index != index
+                || last.track.first_host_ns != entry.track.first_host_ns
+                || entry.track.frames < last.track.frames
+            {
+                return false;
+            }
+            *last = entry;
+        } else {
+            return false;
+        }
+        if !candidate.valid_metadata() {
+            return false;
+        }
+        *self = candidate;
+        true
+    }
+
+    fn valid_metadata(&self) -> bool {
+        self.schema_version <= SCRATCH_SEGMENT_SCHEMA_VERSION
+            && self.tracks.len() == Source::ALL.len()
+            && Source::ALL
+                .iter()
+                .all(|source| self.tracks.iter().any(|track| track.source == *source))
+            && self.tracks.iter().all(|track| {
+                track.trim_frames <= track.frames
+                    && track.frames <= MAX_READ_FRAMES + meetings::frame_at(30_000)
+            })
+            && self.valid_segments()
+    }
+
+    /// Additional metadata is deliberately strict. No paths come from the manifest,
+    /// no overlapping coordinates, and an uncheckpointed segment cannot be inferred
+    /// from stray files. Legacy segment-zero metadata retains its old validation.
+    fn valid_segments(&self) -> bool {
+        if self.audio_origin_ns != 0 {
+            let newest = self
+                .tracks
+                .iter()
+                .map(|track| track.first_host_ns)
+                .max()
+                .unwrap_or(0);
+            if newest > self.audio_origin_ns
+                || (self.tracks.iter().all(|track| track.first_host_ns != 0)
+                    && newest != self.audio_origin_ns)
+            {
+                return false;
+            }
+        }
+        if self.audio_origin_ns != 0
+            && self.tracks.iter().any(|track| {
+                self.initial_counts_final[usize::from(track.source.order())]
+                    && track.first_host_ns != 0
+                    && track.trim_frames
+                        != meetings::frame_at(
+                            self.audio_origin_ns.saturating_sub(track.first_host_ns) / 1_000_000,
+                        )
+                        .min(track.frames)
+            })
+        {
+            return false;
+        }
+        if Source::ALL.iter().any(|source| {
+            self.reservation(*source).is_some_and(|index| {
+                self.schema_version != SCRATCH_SEGMENT_SCHEMA_VERSION
+                    || self.audio_origin_ns == 0
+                    || !self.initial_count_final(*source)
+                    || index
+                        != self
+                            .later_segments
+                            .iter()
+                            .filter(|s| s.track.source == *source)
+                            .map(|s| s.index)
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_add(1)
+                    || index == 0
+                    || index > MAX_LATER_SEGMENTS_PER_SOURCE
+            })
+        }) {
+            return false;
+        }
+        if self.later_segments.is_empty() {
+            return true;
+        }
+        if self.schema_version != SCRATCH_SEGMENT_SCHEMA_VERSION
+            || self.audio_origin_ns == 0
+            || self.later_segments.len()
+                > usize::from(MAX_LATER_SEGMENTS_PER_SOURCE) * Source::ALL.len()
+        {
+            return false;
+        }
+        for source in Source::ALL {
+            let mut previous_end = self.initial_segment(source).end_frame();
+            for (expected, segment) in (1_u16..).zip(
+                self.later_segments
+                    .iter()
+                    .filter(|segment| segment.track.source == source),
+            ) {
+                let track = &segment.track;
+                let offset = meetings::frame_at(
+                    track.first_host_ns.saturating_sub(self.audio_origin_ns) / 1_000_000,
+                );
+                if !self.initial_counts_final[usize::from(source.order())]
+                    || segment.index != expected
+                    || segment.index > MAX_LATER_SEGMENTS_PER_SOURCE
+                    || track.first_host_ns < self.audio_origin_ns
+                    || track.last_host_ns < track.first_host_ns
+                    || track.last_host_ns.saturating_sub(self.audio_origin_ns) / 1_000_000
+                        > meetings::MAX_CAPTURE_MS
+                    || track.trim_frames != 0
+                    || segment.offset_frames != offset
+                    || segment.offset_frames < previous_end
+                    || segment
+                        .offset_frames
+                        .checked_add(track.frames)
+                        .is_none_or(|end| end > MAX_READ_FRAMES)
+                    || track
+                        .gaps
+                        .iter()
+                        .any(|(from, to)| from >= to || *to > track.frames)
+                    || track
+                        .gaps
+                        .windows(2)
+                        .any(|ranges| ranges[1].0 < ranges[0].1)
+                {
+                    return false;
+                }
+                previous_end = segment.end_frame();
+            }
+        }
+        true
+    }
+
+    /// The latest admitted sample on the absolute shared timeline. An intentional
+    /// gap before a later segment extends time without inventing samples.
     pub fn duration_frames(&self) -> u64 {
         Source::ALL
             .iter()
-            .map(|source| self.track(*source).usable_frames())
+            .flat_map(|source| self.segments(*source))
+            .filter(|segment| segment.track.usable_frames() > 0)
+            .map(|segment| segment.end_frame())
             .max()
             .unwrap_or(0)
     }
@@ -227,6 +606,14 @@ impl Manifest {
     pub fn usable(&self) -> bool {
         self.duration_frames() > 0
     }
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+fn neither_final(value: &[bool; 2]) -> bool {
+    !value[0] && !value[1]
 }
 
 /// The scratch root. It exists only while the experiment is on; nothing here runs when it is off.
@@ -259,7 +646,7 @@ impl Scratch {
 
     /// Creates one draft's folder and writes its first manifest.
     pub fn create(&self, manifest: &Manifest) -> Result<(), ScratchError> {
-        if !valid_id(&manifest.id) {
+        if !valid_id(&manifest.id) || !manifest.valid_metadata() {
             return Err(ScratchError::Invalid);
         }
         self.ensure_root()?;
@@ -270,7 +657,7 @@ impl Scratch {
 
     /// Replaces the manifest atomically: a reader sees the old file or the new one, never half.
     pub fn write_manifest(&self, manifest: &Manifest) -> Result<(), ScratchError> {
-        if !valid_id(&manifest.id) {
+        if !valid_id(&manifest.id) || !manifest.valid_metadata() {
             return Err(ScratchError::Invalid);
         }
         let dir = self.root.join(&manifest.id);
@@ -294,6 +681,9 @@ impl Scratch {
             file.sync_all()?;
         }
         fs::rename(&temporary, dir.join("manifest.json"))?;
+        // The count authorizes audio after interruption. Sync the directory entry
+        // as well as the contents before treating this checkpoint as durable.
+        fs::File::open(&dir)?.sync_all()?;
         Ok(())
     }
 
@@ -310,21 +700,32 @@ impl Scratch {
         let mut body = Vec::new();
         file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut body)?;
         if body.len() as u64 > MAX_MANIFEST_BYTES {
-            return Err(ScratchError::Manifest);
+            return Err(ScratchError::ManifestTooLarge);
         }
-        let mut manifest: Manifest =
-            serde_json::from_slice(&body).map_err(|_| ScratchError::Manifest)?;
-        if manifest.schema_version > SCHEMA_VERSION
-            || manifest.id != id
-            || manifest.tracks.len() != Source::ALL.len()
-            || Source::ALL
-                .iter()
-                .any(|source| !manifest.tracks.iter().any(|t| t.source == *source))
-            || manifest.tracks.iter().any(|track| {
-                track.trim_frames > track.frames
-                    || track.frames > MAX_READ_FRAMES + meetings::frame_at(30_000)
-            })
-        {
+        let decoded = serde_json::from_slice::<Manifest>(&body);
+        let mut manifest = match decoded {
+            Ok(manifest) => manifest,
+            Err(_) => {
+                // A later schema may add a state our full decoder does not know.
+                // Parse only the bounded envelope to distinguish it from corrupt
+                // current metadata; never auto-delete its private audio.
+                #[derive(Deserialize)]
+                struct Header {
+                    schema_version: u32,
+                    id: String,
+                }
+                if serde_json::from_slice::<Header>(&body).is_ok_and(|header| {
+                    header.id == id && header.schema_version > SCRATCH_SEGMENT_SCHEMA_VERSION
+                }) {
+                    return Err(ScratchError::UnsupportedVersion);
+                }
+                return Err(ScratchError::Manifest);
+            }
+        };
+        if manifest.id == id && manifest.schema_version > SCRATCH_SEGMENT_SCHEMA_VERSION {
+            return Err(ScratchError::UnsupportedVersion);
+        }
+        if manifest.id != id || !manifest.valid_metadata() {
             return Err(ScratchError::Manifest);
         }
         // Ignore excess numeric bookmark metadata rather than refusing otherwise usable audio.
@@ -335,22 +736,72 @@ impl Scratch {
         Ok(manifest)
     }
 
-    /// After a process exit there was no seal. Trust complete s16 frames, not the initial
-    /// manifest's zero counters. Never recover the verification phase or invent missing samples.
+    /// After a process exit, recover complete s16 frames from any still-running initial
+    /// file as before; finalized files and later segments are capped to the durable admitted
+    /// counts. Never recover the verification phase or invent missing samples.
     pub fn recover(&self, manifest: &mut Manifest) -> Result<(), ScratchError> {
-        if manifest.state != DraftState::Recording || !valid_id(&manifest.id) {
+        if manifest.state != DraftState::Recording
+            || !valid_id(&manifest.id)
+            || !manifest.valid_metadata()
+        {
             return Err(ScratchError::Invalid);
         }
         check_dir(&self.root)?;
         check_dir(&self.root.join(&manifest.id))?;
         for track in &mut manifest.tracks {
-            track.frames = match open_regular(&self.track_path(&manifest.id, track.source)) {
+            let actual = match open_regular(&self.track_path(&manifest.id, track.source)) {
                 Ok(file) => (file.metadata()?.len() / 2).min(MAX_READ_FRAMES),
                 Err(ScratchError::Missing) => 0,
                 Err(error) => return Err(error),
             };
+            if manifest.initial_counts_final[usize::from(track.source.order())] {
+                let admitted = track.usable_frames();
+                track.frames = track.frames.min(actual);
+                track.trim_frames = track.trim_frames.min(track.frames);
+                let recovered = track.usable_frames();
+                if recovered < admitted {
+                    manifest.warnings.push(Warning::Gap {
+                        source: track.source,
+                        from_ms: meetings::ms_at_frame(recovered),
+                        to_ms: meetings::ms_at_frame(admitted),
+                    });
+                }
+                track.gaps.retain_mut(|(from, to)| {
+                    *to = (*to).min(recovered);
+                    *from < *to
+                });
+            } else {
+                // Legacy or still-running segment zero: recover complete frames as
+                // before. Extra segments of this source require a finalized zero.
+                track.frames = actual;
+            }
         }
         manifest.align();
+        manifest.initial_counts_final = [true; 2];
+        for segment in &mut manifest.later_segments {
+            let path = self.segment_path(&manifest.id, segment.track.source, segment.index)?;
+            let actual = match open_regular(&path) {
+                Ok(file) => file.metadata()?.len() / 2,
+                Err(ScratchError::Missing) => 0,
+                Err(error) => return Err(error),
+            };
+            // Only durable admitted metadata can authorize a resumed file's bytes.
+            // Never infer an excluded interval, or a stray file, from length alone.
+            let intended = segment.track.frames;
+            segment.track.frames = actual.min(intended);
+            if segment.track.frames < intended {
+                manifest.warnings.push(Warning::Gap {
+                    source: segment.track.source,
+                    from_ms: meetings::ms_at_frame(segment.end_frame()),
+                    to_ms: meetings::ms_at_frame(segment.offset_frames.saturating_add(intended)),
+                });
+            }
+            segment.track.gaps.retain_mut(|(from, to)| {
+                *to = (*to).min(segment.track.frames);
+                *from < *to
+            });
+        }
+        manifest.clear_mic_reservation();
         manifest.state = DraftState::Interrupted;
         manifest.stop_reason = Some(meetings::ErrorCode::Shutdown.code().into());
         manifest.ended_at_ms = manifest.started_at_ms.saturating_add(
@@ -362,6 +813,26 @@ impl Scratch {
     /// The path of one track's file. The caller creates it through the track adapter.
     pub fn track_path(&self, id: &str, source: Source) -> PathBuf {
         self.root.join(id).join(source.file_name())
+    }
+
+    /// Additional names are derived entirely from the validated UUID, source and index.
+    pub(crate) fn segment_path(
+        &self,
+        id: &str,
+        source: Source,
+        index: u16,
+    ) -> Result<PathBuf, ScratchError> {
+        if !valid_id(id) || index > MAX_LATER_SEGMENTS_PER_SOURCE {
+            return Err(ScratchError::Invalid);
+        }
+        if index == 0 {
+            return Ok(self.track_path(id, source));
+        }
+        let stem = match source {
+            Source::Microphone => "microphone",
+            Source::MacAudio => "mac_audio",
+        };
+        Ok(self.root.join(id).join(format!("{stem}.{index}.pcm")))
     }
 
     /// Every draft whose manifest is readable, newest first.
@@ -415,8 +886,10 @@ impl Scratch {
         Ok(())
     }
 
-    /// Removes drafts older than `retention_ms` that are not in `keep`, and every folder without
-    /// a readable manifest. Returns the ids it removed.
+    /// Removes expired known drafts and corrupt debris. Unsupported or oversized
+    /// metadata cannot establish age/ownership of the files; leave it for a compatible
+    /// reader or explicit removal rather than destroying private recovery audio.
+    /// Returns the ids it removed.
     pub fn cleanup(&self, now_ms: i64, retention_ms: u64) -> Vec<String> {
         if check_dir(&self.root).is_err() {
             return Vec::new();
@@ -437,7 +910,13 @@ impl Scratch {
                     now_ms.saturating_sub(manifest.ended_at_ms)
                         <= i64::try_from(retention_ms).unwrap_or(i64::MAX)
                 }
-                // Unreadable manifest: a folder this app cannot account for is debris.
+                Err(
+                    error @ (ScratchError::UnsupportedVersion | ScratchError::ManifestTooLarge),
+                ) => {
+                    tracing::warn!(%error, "preserving meeting scratch that this reader cannot recover");
+                    true
+                }
+                // Invalid known metadata or missing manifest: debris, as before.
                 Err(_) => false,
             };
             if !keep && self.delete(&name).is_ok() {
@@ -450,9 +929,21 @@ impl Scratch {
     /// Whether one of the draft's tracks still holds frames.
     pub fn audio_present(&self, id: &str) -> bool {
         match self.read(id) {
-            Ok(_) => Source::ALL
-                .iter()
-                .any(|source| file_frames(&self.track_path(id, *source)) > 0),
+            Ok(manifest) => Source::ALL.iter().any(|source| {
+                manifest.segments(*source).any(|segment| {
+                    self.segment_path(id, *source, segment.index)
+                        .is_ok_and(|path| {
+                            let actual = file_frames(&path);
+                            if segment.index == 0
+                                && !manifest.initial_counts_final[usize::from(source.order())]
+                            {
+                                actual > 0
+                            } else {
+                                actual.min(segment.track.frames) > 0
+                            }
+                        })
+                })
+            }),
             Err(_) => false,
         }
     }
@@ -466,10 +957,40 @@ impl Scratch {
         from: u64,
         to: u64,
     ) -> Result<Vec<f32>, ScratchError> {
-        if !valid_id(id) {
+        self.read_file_frames(id, source, 0, from, to)
+    }
+
+    /// Read a bounded sealed segment. The durable count is authoritative even if the
+    /// underlying file has uncheckpointed trailing bytes. Calls cannot span segments.
+    pub(crate) fn read_segment_frames(
+        &self,
+        id: &str,
+        segment: &SegmentInfo,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<f32>, ScratchError> {
+        let from = from
+            .max(segment.track.trim_frames)
+            .min(segment.track.frames);
+        let to = to.min(segment.track.frames);
+        let pcm = self.read_file_frames(id, segment.track.source, segment.index, from, to)?;
+        // Unlike the live tail reader, a durable sealed count must exist on disk.
+        // Do not finish a successful transcript after silently losing a suffix.
+        if pcm.len() as u64 != to.saturating_sub(from) {
             return Err(ScratchError::Invalid);
         }
-        let path = self.track_path(id, source);
+        Ok(pcm)
+    }
+
+    fn read_file_frames(
+        &self,
+        id: &str,
+        source: Source,
+        index: u16,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<f32>, ScratchError> {
+        let path = self.segment_path(id, source, index)?;
         check_dir(&self.root)?;
         check_dir(&self.root.join(id))?;
         let mut file = open_regular(&path)?;
@@ -693,6 +1214,317 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_capture_checkpoint_still_decodes_as_v1_for_older_readers() {
+        #[derive(Deserialize)]
+        struct V1View {
+            schema_version: u32,
+            tracks: Vec<TrackInfo>,
+            state: DraftState,
+        }
+        let root = temp_root("v1-compatible");
+        let scratch = Scratch::new(root.join("meetings"));
+        let mut manifest = draft(&scratch);
+        manifest.tracks[0].first_host_ns = 1_000_000_000;
+        manifest.tracks[1].first_host_ns = 1_100_000_000;
+        assert!(manifest.checkpoint_origin());
+        scratch.write_manifest(&manifest).unwrap();
+        let path = scratch.root().join(&manifest.id).join("manifest.json");
+        let old_view: V1View = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(old_view.schema_version, 1);
+        assert_eq!(old_view.state, DraftState::Recording);
+        assert_eq!(old_view.tracks, manifest.tracks);
+        fs::write(
+            scratch.track_path(&manifest.id, Source::Microphone),
+            vec![0_u8; 6_400],
+        )
+        .unwrap();
+        fs::write(
+            scratch.track_path(&manifest.id, Source::MacAudio),
+            vec![0_u8; 3_200],
+        )
+        .unwrap();
+        scratch.recover(&mut manifest).unwrap();
+        let old_view: V1View = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(old_view.schema_version, 1);
+        assert_eq!(old_view.state, DraftState::Interrupted);
+        assert_eq!(old_view.tracks, manifest.tracks);
+        assert_eq!(old_view.tracks[0].trim_frames, 1_600);
+        assert_eq!(manifest.duration_frames(), 1_600);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn legacy_manifest_recovers_without_new_fields_and_preserves_origin() {
+        let root = temp_root("legacy-segment-zero");
+        let scratch = Scratch::new(root.join("meetings"));
+        let mut manifest = draft(&scratch);
+        manifest.schema_version = 1;
+        manifest.tracks[0].first_host_ns = 1_000_000_000;
+        manifest.tracks[1].first_host_ns = 1_100_000_000;
+        assert!(manifest.mark(1_400_000_000));
+        scratch.write_manifest(&manifest).unwrap();
+        let body =
+            fs::read_to_string(scratch.root().join(&manifest.id).join("manifest.json")).unwrap();
+        assert!(!body.contains("audio_origin_ns"));
+        assert!(!body.contains("later_segments"));
+        assert!(!body.contains("initial_counts_final"));
+        fs::write(
+            scratch.track_path(&manifest.id, Source::Microphone),
+            vec![0_u8; 6_400],
+        )
+        .unwrap();
+        fs::write(
+            scratch.track_path(&manifest.id, Source::MacAudio),
+            vec![0_u8; 3_200],
+        )
+        .unwrap();
+        let mut recovered = scratch.read(&manifest.id).unwrap();
+        scratch.recover(&mut recovered).unwrap();
+        assert_eq!(recovered.state, DraftState::Interrupted);
+        assert_eq!(recovered.schema_version, SCRATCH_SINGLE_SCHEMA_VERSION);
+        assert_eq!(recovered.track(Source::Microphone).trim_frames, 1_600);
+        assert_eq!(recovered.duration_frames(), 1_600);
+        assert_eq!(recovered.marker_offsets_ms(), [300]);
+        assert_eq!(recovered.segments(Source::Microphone).count(), 1);
+        assert_eq!(scratch.read(&manifest.id).unwrap(), recovered);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn later_manifest(scratch: &Scratch) -> Manifest {
+        let mut manifest = draft(scratch);
+        manifest.set_track(TrackInfo {
+            source: Source::Microphone,
+            frames: 160,
+            trim_frames: 0,
+            first_host_ns: 1_000_000_000,
+            last_host_ns: 1_010_000_000,
+            drift_ms: 0,
+            gaps: Vec::new(),
+        });
+        manifest.set_track(TrackInfo {
+            source: Source::MacAudio,
+            frames: 160,
+            trim_frames: 0,
+            first_host_ns: 1_000_000_000,
+            last_host_ns: 1_010_000_000,
+            drift_ms: 0,
+            gaps: Vec::new(),
+        });
+        assert!(manifest.checkpoint_origin());
+        manifest.finalize_initial_count(Source::Microphone);
+        manifest.schema_version = SCRATCH_SEGMENT_SCHEMA_VERSION;
+        manifest.later_segments.push(SegmentInfo {
+            index: 1,
+            offset_frames: 32_000,
+            track: TrackInfo {
+                source: Source::Microphone,
+                frames: 160,
+                trim_frames: 0,
+                first_host_ns: 3_000_000_000,
+                last_host_ns: 3_010_000_000,
+                drift_ms: 0,
+                gaps: vec![(40, 160)],
+            },
+        });
+        scratch.write_manifest(&manifest).unwrap();
+        manifest
+    }
+
+    #[test]
+    fn a_reserved_but_unadmitted_mic_file_is_not_recovered_as_speech() {
+        let root = temp_root("reservation-crash");
+        let scratch = Scratch::new(root.join("meetings"));
+        let mut manifest = draft(&scratch);
+        for source in Source::ALL {
+            let mut track = TrackInfo::empty(source);
+            track.first_host_ns = 1_000_000_000;
+            manifest.set_track(track);
+        }
+        assert!(manifest.checkpoint_origin());
+        let mut mic = manifest.track(Source::Microphone);
+        mic.frames = 160;
+        mic.last_host_ns = 1_010_000_000;
+        manifest.set_track(mic);
+        manifest.finalize_initial_count(Source::Microphone);
+        let index = manifest.reserve_mic_segment().unwrap();
+        assert_eq!(index, 1);
+        scratch.write_manifest(&manifest).unwrap();
+        fs::write(
+            scratch.track_path(&manifest.id, Source::Microphone),
+            vec![0_u8; 320],
+        )
+        .unwrap();
+        fs::write(
+            scratch
+                .segment_path(&manifest.id, Source::Microphone, index)
+                .unwrap(),
+            vec![0xff_u8; 32_000],
+        )
+        .unwrap();
+        let pending_path = scratch
+            .segment_path(&manifest.id, Source::Microphone, index)
+            .unwrap();
+        assert!(
+            crate::adapters::track::Track::open(pending_path.clone(), 16_000, 1, Box::new(|_| {}))
+                .is_err()
+        );
+        assert_eq!(fs::read(pending_path).unwrap(), vec![0xff_u8; 32_000]);
+        let mut recovered = scratch.read(&manifest.id).unwrap();
+        scratch.recover(&mut recovered).unwrap();
+        assert_eq!(recovered.state, DraftState::Interrupted);
+        assert!(recovered.later_segments.is_empty());
+        assert!(!recovered.can_reserve_mic());
+        assert_eq!(recovered.duration_frames(), 160);
+        assert_eq!(recovered.segments(Source::Microphone).count(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resumed_recovery_only_admits_checkpointed_bytes_and_keeps_absolute_offsets() {
+        let root = temp_root("resume-crash");
+        let scratch = Scratch::new(root.join("meetings"));
+        let mut manifest = later_manifest(&scratch);
+        let first = scratch.track_path(&manifest.id, Source::Microphone);
+        let resumed = scratch
+            .segment_path(&manifest.id, Source::Microphone, 1)
+            .unwrap();
+        // Bytes beyond the durable initial count are not admitted; the later file
+        // contains an odd/truncated tail. A stray unlisted file is never read.
+        fs::write(first, vec![0_u8; 640]).unwrap();
+        fs::write(&resumed, vec![0_u8; 161]).unwrap();
+        let mut lower = manifest.later_segments[0].track.clone();
+        lower.frames = 80;
+        lower.gaps.clear();
+        assert!(!manifest.checkpoint_mic_segment(1, lower));
+        assert_eq!(manifest.later_segments[0].track.frames, 160);
+        assert!(
+            scratch
+                .read_segment_frames(&manifest.id, &manifest.later_segments[0], 0, 160)
+                .is_err()
+        );
+        fs::write(
+            scratch
+                .segment_path(&manifest.id, Source::Microphone, 2)
+                .unwrap(),
+            vec![0xff_u8; 1000],
+        )
+        .unwrap();
+        scratch.recover(&mut manifest).unwrap();
+        let saved = scratch.read(&manifest.id).unwrap();
+        assert_eq!(saved.track(Source::Microphone).frames, 160);
+        assert_eq!(saved.later_segments[0].track.frames, 80);
+        assert_eq!(saved.later_segments[0].track.gaps, [(40, 80)]);
+        assert_eq!(saved.duration_frames(), 32_080);
+        assert!(saved.warnings.contains(&Warning::Gap {
+            source: Source::Microphone,
+            from_ms: 2_005,
+            to_ms: 2_010,
+        }));
+        assert_eq!(saved.segments(Source::Microphone).count(), 2);
+        assert!(scratch.audio_present(&manifest.id));
+        assert_eq!(
+            scratch
+                .read_segment_frames(&manifest.id, &saved.later_segments[0], 0, 999)
+                .unwrap()
+                .len(),
+            80
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn malformed_or_overlapping_segments_are_rejected_on_write_and_read() {
+        let root = temp_root("bad-segments");
+        let scratch = Scratch::new(root.join("meetings"));
+        let manifest = later_manifest(&scratch);
+        let mut bad = Vec::new();
+        let mut duplicate = manifest.clone();
+        duplicate
+            .later_segments
+            .push(duplicate.later_segments[0].clone());
+        bad.push(duplicate);
+        let mut overlap = manifest.clone();
+        overlap.later_segments[0].offset_frames = 80;
+        overlap.later_segments[0].track.first_host_ns = 1_005_000_000;
+        bad.push(overlap);
+        let mut forged_offset = manifest.clone();
+        forged_offset.later_segments[0].offset_frames += 160;
+        bad.push(forged_offset);
+        let mut over_cap = manifest.clone();
+        over_cap.later_segments[0].track.frames = u64::MAX;
+        bad.push(over_cap);
+        let mut unfinalized = manifest.clone();
+        unfinalized.initial_counts_final[0] = false;
+        bad.push(unfinalized);
+        let mut bad_gap = manifest.clone();
+        bad_gap.later_segments[0].track.gaps = vec![(0, 161)];
+        bad.push(bad_gap);
+        let mut bad_index = manifest.clone();
+        bad_index.later_segments[0].index = 2;
+        bad.push(bad_index);
+        let mut bad_origin = manifest.clone();
+        bad_origin.audio_origin_ns = 1;
+        bad.push(bad_origin);
+        let mut bad_trim = manifest.clone();
+        bad_trim.tracks[0].trim_frames = 80;
+        bad.push(bad_trim);
+        let mut legacy_with_segments = manifest.clone();
+        legacy_with_segments.schema_version = 1;
+        bad.push(legacy_with_segments);
+        for invalid in bad {
+            assert!(scratch.write_manifest(&invalid).is_err());
+            fs::write(
+                scratch.root().join(&manifest.id).join("manifest.json"),
+                serde_json::to_vec(&invalid).unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                scratch.read(&manifest.id),
+                Err(ScratchError::Manifest)
+            ));
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn later_segment_symlink_and_unlisted_audio_are_not_admitted() {
+        let root = temp_root("later-segment-symlink");
+        let scratch = Scratch::new(root.join("meetings"));
+        let mut manifest = later_manifest(&scratch);
+        let outside = root.join("different.pcm");
+        fs::write(&outside, [1_u8, 2]).unwrap();
+        let path = scratch
+            .segment_path(&manifest.id, Source::Microphone, 1)
+            .unwrap();
+        std::os::unix::fs::symlink(&outside, path).unwrap();
+        fs::write(
+            scratch
+                .segment_path(&manifest.id, Source::Microphone, 2)
+                .unwrap(),
+            [1_u8, 2],
+        )
+        .unwrap();
+        assert!(!scratch.audio_present(&manifest.id));
+        assert!(
+            scratch
+                .read_segment_frames(&manifest.id, &manifest.later_segments[0], 0, 1)
+                .is_err()
+        );
+        assert!(scratch.recover(&mut manifest).is_err());
+        assert!(
+            scratch
+                .segment_path(&manifest.id, Source::Microphone, u16::MAX)
+                .is_err()
+        );
+        assert!(
+            scratch
+                .segment_path("../outside", Source::Microphone, 1)
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn cleanup_removes_expired_and_unreadable_drafts_only() {
         let root = temp_root("cleanup");
         let scratch = Scratch::new(root.join("meetings"));
@@ -732,7 +1564,7 @@ mod tests {
         let root = temp_root("schema");
         let scratch = Scratch::new(root.join("meetings"));
         let mut manifest = draft(&scratch);
-        manifest.schema_version = SCHEMA_VERSION + 1;
+        manifest.schema_version = SCRATCH_SEGMENT_SCHEMA_VERSION + 1;
         let body = serde_json::to_vec(&manifest).expect("the manifest serializes");
         fs::write(
             scratch.root().join(&manifest.id).join("manifest.json"),
@@ -741,9 +1573,56 @@ mod tests {
         .expect("the manifest is written");
         assert!(matches!(
             scratch.read(&manifest.id),
-            Err(ScratchError::Manifest)
+            Err(ScratchError::UnsupportedVersion)
         ));
+        assert!(!scratch.cleanup(wall_now_ms(), 0).contains(&manifest.id));
+        assert!(scratch.root().join(&manifest.id).exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_preserves_future_unknown_state_and_over_cap_manifests() {
+        let root = temp_root("unreadable-recovery");
+        let scratch = Scratch::new(root.join("meetings"));
+        let future = draft(&scratch);
+        let oversized = draft(&scratch);
+        let future_path = scratch.root().join(&future.id).join("manifest.json");
+        let mut body = serde_json::to_value(&future).unwrap();
+        body["schema_version"] = (SCRATCH_SEGMENT_SCHEMA_VERSION + 1).into();
+        body["state"] = "future_capture_state".into();
+        fs::write(future_path, serde_json::to_vec(&body).unwrap()).unwrap();
+        fs::write(
+            scratch.track_path(&future.id, Source::Microphone),
+            [1_u8, 2],
+        )
+        .unwrap();
+        fs::write(
+            scratch.root().join(&oversized.id).join("manifest.json"),
+            vec![b' '; MAX_MANIFEST_BYTES as usize + 1],
+        )
+        .unwrap();
+        fs::write(
+            scratch.track_path(&oversized.id, Source::MacAudio),
+            [1_u8, 2],
+        )
+        .unwrap();
+        assert!(matches!(
+            scratch.read(&future.id),
+            Err(ScratchError::UnsupportedVersion)
+        ));
+        assert!(matches!(
+            scratch.read(&oversized.id),
+            Err(ScratchError::ManifestTooLarge)
+        ));
+        let removed = scratch.cleanup(wall_now_ms(), 0);
+        assert!(!removed.contains(&future.id));
+        assert!(!removed.contains(&oversized.id));
+        assert!(scratch.track_path(&future.id, Source::Microphone).exists());
+        assert!(scratch.track_path(&oversized.id, Source::MacAudio).exists());
+        // Explicit user deletion remains available; we do not just hide the files.
+        scratch.delete(&future.id).unwrap();
+        scratch.delete(&oversized.id).unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
