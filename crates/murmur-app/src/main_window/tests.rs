@@ -2523,9 +2523,13 @@ fn render_meeting_paused_preview() {
     let gpu = Gpu::headless();
     let target = Offscreen::new(&gpu.device, w, h);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    for (japanese, name) in [
-        (true, "Murmur-Paused-JA.png"),
-        (false, "Murmur-Paused-EN.png"),
+    for (japanese, mode, name) in [
+        (true, PauseMode::Paused, "Murmur-Paused-JA.png"),
+        (false, PauseMode::Paused, "Murmur-Paused-EN.png"),
+        (true, PauseMode::Resuming, "Murmur-Resuming-JA.png"),
+        (false, PauseMode::Resuming, "Murmur-Resuming-EN.png"),
+        (true, PauseMode::Live, "Murmur-Resumed-JA.png"),
+        (false, PauseMode::Live, "Murmur-Resumed-EN.png"),
     ] {
         let mut screen = meetings_screen(
             "meeting-paused-render",
@@ -2544,12 +2548,16 @@ fn render_meeting_paused_preview() {
                 .as_mut()
                 .unwrap()
                 .snapshot;
-            s.pause_mode = PauseMode::Paused;
-            s.pause_ready = true;
+            s.pause_mode = mode;
+            s.pause_ready = mode != PauseMode::Resuming;
             s.mic_mode = Some(MicMode::Recording);
-            s.mic_control_ready = false;
+            s.mic_control_ready = mode == PauseMode::Live;
             s.preview_blocked = true;
-            s.levels = [0.0, 0.0];
+            s.levels = if mode == PauseMode::Live {
+                [0.4, 0.65]
+            } else {
+                [0.0, 0.0]
+            };
         });
         screen.settle();
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut screen.rt);
