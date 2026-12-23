@@ -2045,11 +2045,12 @@ fn meeting_mic_controls_show_acknowledged_state_and_caption_notice_in_both_langu
         let mut screen = meetings_screen("meeting-mic-control", true, japanese, (720.0, 480.0));
         screen.press("nav-meetings");
         fake_recording(&mut screen, "live-mic-fixture", 74_000);
-        for (mode, ready) in [
-            (MicMode::Recording, true),
-            (MicMode::Muting, false),
-            (MicMode::Muted, true),
-            (MicMode::Resuming, false),
+        for (mode, ready, dictation) in [
+            (MicMode::Recording, true, false),
+            (MicMode::Muting, false, false),
+            (MicMode::Muted, true, false),
+            (MicMode::Muted, false, true),
+            (MicMode::Resuming, false, false),
         ] {
             screen.update(move |main| {
                 let s = &mut main
@@ -2062,6 +2063,7 @@ fn meeting_mic_controls_show_acknowledged_state_and_caption_notice_in_both_langu
                     .snapshot;
                 s.mic_mode = Some(mode);
                 s.mic_control_ready = ready;
+                s.mic_dictation_active = dictation;
                 s.preview_blocked = mode != MicMode::Recording;
             });
             screen.settle();
@@ -2069,6 +2071,7 @@ fn meeting_mic_controls_show_acknowledged_state_and_caption_notice_in_both_langu
             let status = match mode {
                 MicMode::Recording => labels.state_recording,
                 MicMode::Muting => labels.mic_muting,
+                MicMode::Muted if dictation => labels.mic_dictation_active,
                 MicMode::Muted => labels.mic_muted,
                 MicMode::Resuming => labels.mic_resuming,
             };

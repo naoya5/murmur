@@ -1037,11 +1037,13 @@ fn explicit_mic_mute_resume_acks_closure_and_excludes_pcm_with_absolute_clock() 
     input.push(&vec![0.25; 16_000], origin);
     system.push(&vec![0.5; 16_000], origin);
     assert!(!owner.set_mic_muted("old-uuid", true));
+    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
     assert!(owner.set_mic_muted(&id, true));
     assert_eq!(owner.snapshot().mic_mode, Some(MicMode::Muting));
     assert!(!owner.snapshot().mic_control_ready);
     assert!(owner.snapshot().preview_blocked);
     assert!(!owner.set_mic_muted(&id, false));
+    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
     input.push(&[-0.75; 160], origin + 1_000_000_000);
     wait_until(|| {
         poll_without_open(&owner, &id).unwrap();
@@ -1056,11 +1058,69 @@ fn explicit_mic_mute_resume_acks_closure_and_excludes_pcm_with_absolute_clock() 
             .frames,
         16_000
     );
-    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
+    // A loan is possible only after the acknowledged and persisted close.
+    let dictation = Arc::new(arbiter.try_acquire(Holder::Dictation).unwrap());
+    assert!(owner.snapshot().mic_dictation_active);
+    assert!(!owner.snapshot().mic_control_ready);
+    assert!(!owner.set_mic_muted(&id, false));
+    assert!(owner.lock().session.as_ref().unwrap().mic.is_none());
+    for holder in [
+        Holder::Meeting,
+        Holder::Translation,
+        Holder::Annotation,
+        Holder::HaasEnrollment,
+    ] {
+        assert!(arbiter.try_acquire(holder).is_none());
+    }
     // Mac playback is independent and keeps accepting samples through local mute.
     system.push(&vec![0.5; 16_000], origin + 1_000_000_000);
     system.push(&vec![0.5; 16_000], origin + 2_000_000_000);
+    // The real dictation recorder path accepts a private WAV fixture (no device/TCC).
+    #[cfg(debug_assertions)]
+    {
+        use crate::adapters::audio::{AudioConfig, Recorder};
+        let wav = root.join("dictation-fixture.wav");
+        let mut writer = hound::WavWriter::create(
+            &wav,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..16_000 {
+            writer.write_sample(-24_576_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let recorder = Recorder::start_with_lease(
+            AudioConfig {
+                device: Some(format!("wav:{}", wav.display())),
+                spool_path: root.join("dictation.pcm"),
+                tap: None,
+            },
+            Box::new(|_| {}),
+            Arc::clone(&dictation),
+            CancelToken::new(),
+        )
+        .unwrap();
+        wait_until(|| recorder.first_callback_micros().is_some());
+        std::thread::sleep(Duration::from_millis(200));
+        let pcm = recorder.stop().unwrap().pcm;
+        assert!(
+            pcm.iter().any(|v| *v < -0.7),
+            "private dictation fixture was not recorded"
+        );
+    }
+    // Finishing the device is not auto-unmute; while the dictation reservation is live,
+    // even an explicit resume is refused.
+    assert!(!owner.set_mic_muted(&id, false));
+    drop(dictation);
+    assert_eq!(owner.snapshot().mic_mode, Some(MicMode::Muted));
+    assert!(!owner.snapshot().mic_dictation_active);
     assert!(owner.set_mic_muted(&id, false));
+    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
     assert_eq!(owner.snapshot().mic_mode, Some(MicMode::Resuming));
     let (input_tx, input_rx) = std::sync::mpsc::channel();
     let scratch = owner.scratch.clone();
@@ -1118,6 +1178,13 @@ fn explicit_mic_mute_resume_acks_closure_and_excludes_pcm_with_absolute_clock() 
     assert_eq!(segments[1].track.frames, 16_000);
     assert_eq!(segments[1].offset_frames, 80_000);
     assert_eq!(manifest.track(Source::MacAudio).frames, 64_000);
+    let system_segment = manifest.segments(Source::MacAudio).next().unwrap();
+    let system_pcm = owner
+        .scratch
+        .read_segment_frames(&id, &system_segment, 0, system_segment.track.frames)
+        .unwrap();
+    assert_eq!(system_pcm.len(), 64_000);
+    assert!(system_pcm.iter().all(|v| (*v - 0.5).abs() < 0.0001));
     for (segment, sample) in segments.iter().zip([0.25, 0.125]) {
         let pcm = owner
             .scratch
@@ -1131,6 +1198,37 @@ fn explicit_mic_mute_resume_acks_closure_and_excludes_pcm_with_absolute_clock() 
     }
     assert_eq!(manifest.duration_frames(), 96_000);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn stop_or_disable_while_muted_borrowed_never_releases_dictation() {
+    for disable in [false, true] {
+        let root = temp_root("coexist-stop");
+        let (owner, id, arbiter, mut input, origin) = mic_control_fixture(&root);
+        input.push(&[0.25; 160], origin);
+        assert!(owner.set_mic_muted(&id, true));
+        wait_until(|| {
+            poll_without_open(&owner, &id).unwrap();
+            owner.snapshot().mic_mode == Some(MicMode::Muted)
+        });
+        let dictation = Arc::new(arbiter.try_acquire(Holder::Dictation).unwrap());
+        let device = Arc::clone(&dictation);
+        if disable {
+            owner.set_enabled(false);
+        } else {
+            owner.stop_if(None, true, owner.recording_generation_for(&id));
+        }
+        assert!(owner.lock().session.is_none());
+        assert_eq!(arbiter.current(), Some(Holder::Dictation));
+        assert!(arbiter.try_acquire(Holder::Meeting).is_none());
+        assert!(!owner.set_mic_muted(&id, false));
+        drop(dictation);
+        assert!(arbiter.try_acquire(Holder::Meeting).is_none());
+        drop(device);
+        assert!(arbiter.try_acquire(Holder::Meeting).is_some());
+        owner.set_enabled(false);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[test]
@@ -1173,7 +1271,7 @@ fn stop_while_pending_reopen_fences_job_and_keeps_previous_capture() {
 #[test]
 fn failed_mute_ack_never_publishes_muted_and_keeps_prefix() {
     let root = temp_root("mic-missing-ack");
-    let (owner, id, _, mut input, origin) = mic_control_fixture(&root);
+    let (owner, id, arbiter, mut input, origin) = mic_control_fixture(&root);
     input.push(&[0.25; 160], origin);
     let mic = owner.lock().session.as_mut().unwrap().mic.take().unwrap();
     let mut sealed = mic.stop(SEAL_TIMEOUT);
@@ -1192,6 +1290,8 @@ fn failed_mute_ack_never_publishes_muted_and_keeps_prefix() {
     }
     assert_eq!(poll_without_open(&owner, &id), Err(ErrorCode::SourceLost));
     assert_eq!(owner.snapshot().mic_mode, Some(MicMode::Muting));
+    assert!(!owner.snapshot().mic_dictation_active);
+    assert!(arbiter.try_acquire(Holder::Dictation).is_none());
     let generation = owner.recording_generation_for(&id).unwrap();
     owner.stop_if(Some(ErrorCode::SourceLost), true, Some(generation));
     let manifest = owner.scratch.read(&id).unwrap();

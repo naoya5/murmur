@@ -58,6 +58,9 @@ pub(super) fn canvas(
     let stop_id = snapshot.capture_id.clone();
     let mic_id = snapshot.capture_id.clone();
     let (mic_action, mic_status, mute) = match snapshot.mic_mode {
+        Some(MicMode::Muted) if snapshot.mic_dictation_active => {
+            (labels.resume_mic, labels.mic_dictation_active, false)
+        }
         Some(MicMode::Muted) => (labels.resume_mic, labels.mic_muted, false),
         Some(MicMode::Muting) => (labels.mic_muting, labels.mic_muting, true),
         Some(MicMode::Resuming) => (labels.mic_resuming, labels.mic_resuming, false),
