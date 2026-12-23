@@ -16,7 +16,7 @@ pub mod haas_profile;
 pub mod hotkeys;
 pub mod image;
 #[cfg(target_os = "macos")]
-pub(crate) mod import_audio;
+pub(crate) use murmur_import_codec as import_audio;
 pub mod models;
 pub mod output;
 pub mod pointer;

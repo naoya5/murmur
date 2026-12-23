@@ -19,6 +19,7 @@ pub struct ImportSelection {
 fn decode_error(error: crate::adapters::import_audio::DecodeError) -> ImportError {
     use crate::adapters::import_audio::DecodeError;
     match error {
+        DecodeError::HelperUnavailable => ImportError::Unsupported,
         DecodeError::Cancelled => ImportError::Cancelled,
         DecodeError::Timeout => ImportError::Timeout,
         DecodeError::Limit => ImportError::Limit,
@@ -440,26 +441,21 @@ fn run_import(
     mut progress: impl FnMut(ImportStatus),
     recognize: impl FnMut(MeetingWindowRequest) -> Result<Option<MeetingWindowText>, InferenceError>,
 ) -> Result<(u64, Vec<ImportTurn>), ImportError> {
-    use crate::adapters::import_audio::{DecodeError, Limits, decode_selected};
+    use crate::adapters::import_audio::{DecodeError, decode_isolated};
     use std::io::Write;
 
     let mut file = scratch.import_file().map_err(|_| ImportError::Storage)?;
-    let frames = decode_selected(
-        &selection.selection,
-        Limits::default(),
-        &job.decode_cancel,
-        |pcm| {
-            for chunk in pcm.chunks(8192) {
-                let mut bytes = [0_u8; 8192 * 2];
-                for (sample, dest) in chunk.iter().zip(bytes.as_chunks_mut::<2>().0) {
-                    *dest = sample.to_le_bytes();
-                }
-                file.write_all(&bytes[..chunk.len() * 2])
-                    .map_err(|_| DecodeError::Sink)?;
+    let frames = decode_isolated(&selection.selection, &job.decode_cancel, |pcm| {
+        for chunk in pcm.chunks(8192) {
+            let mut bytes = [0_u8; 8192 * 2];
+            for (sample, dest) in chunk.iter().zip(bytes.as_chunks_mut::<2>().0) {
+                *dest = sample.to_le_bytes();
             }
-            Ok(())
-        },
-    )
+            file.write_all(&bytes[..chunk.len() * 2])
+                .map_err(|_| DecodeError::Sink)?;
+        }
+        Ok(())
+    })
     .map_err(decode_error)?;
     if job.cancelled() {
         return Err(ImportError::Cancelled);

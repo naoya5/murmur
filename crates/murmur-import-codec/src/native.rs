@@ -3,7 +3,7 @@
 //! No device, permission request, process launch, original-file write, model or user data.
 //! The caller owns an uncommitted, bounded scratch sink and may publish it only on Ok.
 //! Native codec work is cooperatively cancelled; a native call that stalls cannot be
-//! forcibly interrupted here. Production integration needs an appropriate worker boundary.
+//! forcibly interrupted here. It runs only in the one-shot helper in production.
 
 use murmur_core::meetings::{FRAME_HZ, MAX_CAPTURE_MS, frame_at};
 use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioStreamBasicDescription as Asbd};
@@ -22,7 +22,7 @@ const MAX_INPUT_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_PAYLOAD_READ: usize = 8 * 1024 * 1024;
 const CHUNK_FRAMES: usize = 8192;
 const MAX_CONTAINER_CHUNKS: usize = 4096;
-const MAX_TIME: Duration = Duration::from_secs(120);
+pub(crate) const MAX_TIME: Duration = Duration::from_secs(120);
 const PCM: u32 = u32::from_be_bytes(*b"lpcm");
 const WAVE: u32 = u32::from_be_bytes(*b"WAVE");
 const M4A: u32 = u32::from_be_bytes(*b"m4af");
@@ -30,7 +30,8 @@ const AAC: u32 = u32::from_be_bytes(*b"aac ");
 const ALAC: u32 = u32::from_be_bytes(*b"alac");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DecodeError {
+pub enum DecodeError {
+    HelperUnavailable,
     NotLocalFile,
     Changed,
     InvalidFormat,
@@ -61,7 +62,7 @@ impl Default for Limits {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stamp {
+pub(crate) struct Stamp {
     device: libc::dev_t,
     inode: libc::ino_t,
     size: u64,
@@ -108,7 +109,7 @@ impl Drop for NoMaterialization {
     }
 }
 
-fn stamp(file: &File) -> Result<Stamp, DecodeError> {
+pub(crate) fn stamp(file: &File) -> Result<Stamp, DecodeError> {
     let mut stat = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: this File owns a valid descriptor; fstat writes the result on success.
     if unsafe { libc::fstat(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
@@ -144,13 +145,13 @@ fn require_local_mount(file: &File) -> Result<(), DecodeError> {
 /// Metadata-only identity pin made by an explicitly chosen local-file URL,
 /// before the user's processing confirmation. Keeping the event FD alive
 /// prevents reuse of the inode. No source bytes are read here.
-pub(crate) struct Selection {
+pub struct Selection {
     path: std::path::PathBuf,
     event: File,
     before: Stamp,
 }
 
-pub(crate) fn inspect(path: &Path) -> Result<Selection, DecodeError> {
+pub fn inspect(path: &Path) -> Result<Selection, DecodeError> {
     if !path.is_absolute()
         || path
             .components()
@@ -478,8 +479,26 @@ fn check_status(input: &Input<'_>, status: i32) -> Result<(), DecodeError> {
 /// Synchronously deliver bounded chunks of mixed mono signed PCM, 16 kHz.
 /// On *any* Err the caller must discard the whole uncommitted sink.
 /// No native output or source metadata/path survives this call.
-pub(crate) fn decode_selected(
+#[cfg(test)]
+fn decode_selected(
     selection: &Selection,
+    limits: Limits,
+    cancelled: &AtomicBool,
+    sink: impl FnMut(&[i16]) -> Result<(), DecodeError>,
+) -> Result<u64, DecodeError> {
+    let (file, _) = selection.open_input()?;
+    decode_file(file, limits, cancelled, sink)
+}
+
+impl Selection {
+    pub(crate) fn open_input(&self) -> Result<(File, Stamp), DecodeError> {
+        let _policy = NoMaterialization::enter()?;
+        open_selected(self, MAX_INPUT_BYTES)
+    }
+}
+
+pub(crate) fn decode_file(
+    file: File,
     limits: Limits,
     cancelled: &AtomicBool,
     mut sink: impl FnMut(&[i16]) -> Result<(), DecodeError>,
@@ -496,9 +515,15 @@ pub(crate) fn decode_selected(
     if max_frames == 0 {
         return Err(DecodeError::Limit);
     }
-
     let _policy = NoMaterialization::enter()?;
-    let (file, before) = open_selected(selection, limits.bytes)?;
+    require_local_mount(&file)?;
+    let before = stamp(&file)?;
+    if before.size == 0 {
+        return Err(DecodeError::InvalidLength);
+    }
+    if before.size > limits.bytes.min(MAX_INPUT_BYTES) {
+        return Err(DecodeError::Limit);
+    }
     let input = Input {
         file,
         before,
@@ -710,5 +735,5 @@ fn decode(
 }
 
 #[cfg(test)]
-#[path = "import_audio/tests.rs"]
+#[path = "native_tests.rs"]
 mod tests;
