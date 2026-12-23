@@ -12,7 +12,7 @@ The existing selected local recognition model and VAD, vocabulary, format
 options and bounded recognition windows are shared with recorded meetings.
 The result is a single mixed-audio transcript on the original audio clock.
 The source file is opened only for reading; its original name/path/metadata
-and audio are not saved to the database. The decoder writes private PCM
+and audio are not saved to the database. The parent writes decoded PCM
 into an anonymous file unlinked before the first byte is written, reserving
 the existing one-hour and scratch/disk budget. No partial transcript is
 published on failure or cancellation. To retry, choose the file again.
@@ -36,25 +36,37 @@ completion cannot reinsert a cancelled record. Result commit and
 cancellation are ordered under the same state lock; old copy/delete
 actions require the current import epoch and origin-scoped record ID.
 
-## Remaining production gate
+## Decoder process boundary
 
-The native AudioToolbox decoder has cooperative, not forcible, cancellation
-and a cooperative two-minute decoding deadline. A native codec call can
-stall before returning to a cancellation checkpoint; the UI must show
-"Cancelling" rather than claim it finished. The reservation is not
-released while that worker owns PCM or inference. If stuck, quitting and
-reopening the app frees anonymous PCM and leaves no incomplete DB record.
-In debug/unwind builds a worker panic is converted to a failure and releases
-the reservation. Release's panic=abort terminates the process, with the
-same anonymous-descriptor and SQLite atomicity protections on exit.
+Only the explicit import path starts a one-shot `Contents/MacOS/murmur-audio-decode`.
+The metadata-only selection stays pinned in the parent; after consent, the parent
+reopens the file read-only and checks its identity before and after the decode.
+There is no lookup via PATH, an environment override or unsigned fallback.
+The helper is signed without the app's entitlements, then its CDHash is sealed
+into the parent app's Info.plist. At import time Murmur checks the sealed
+bundle and its own running process' signed requirement, and verifies the
+specific child PID before passing a read-only input descriptor via SCM_RIGHTS.
+The child starts at / with an empty environment, a local protocol socket,
+stderr discarded, and core dumps disabled. It does not get a source pathname,
+the database, model files, scratch storage or user settings.
 
-Before exposing imports in a public release, assess a small isolated,
-signed decoder helper with a read-only descriptor and bounded IPC,
-termination/exit acknowledgement and restart recovery. This would provide
-a hard timeout/resource containment not achievable inside the current
-native library call. Real Voice Memos, network volumes, file-provider
-placeholders and malformed native decoder stalls are not verified.
-Do not treat the draft as a release-ready security sandbox.
+The versioned local stream carries only bounded 16 kHz mono signed PCM chunks,
+an explicit final frame count or an error code. The parent alone writes
+anonymous PCM. Valid chunks, correct nonzero count (at most one hour), no
+trailing data, EOF, successful exit and unchanged input must ALL hold before
+transcription. The import job remains reserved while the worker cancels.
+Cancellation or the two-minute deadline terminates **only the child it
+spawned** and reaps it before returning; partial PCM is discarded. UI/SQLite
+publication is still governed by the existing job and epoch fences.
+A separate child alarm bounds orphan lifetime in normal OS conditions.
+
+This is process/timeout isolation, **not an OS security sandbox**. It does
+not promise hard bounds for kernel-level file I/O, scheduling, ASR, or OS
+crash reporting/swap. File-provider metadata access before the media check
+cannot be guaranteed network-free. The packaged hash targets the current
+single-slice macOS distribution; a universal binary would need separate
+per-architecture hash admission. Test actual Voice Memo variants before
+promising compatibility with every encoder.
 
 ## Validation
 
@@ -71,3 +83,19 @@ download is involved.
 The separate UI stage must additionally test actual Rune navigation,
 consent/title/selection/cancel, stale UI actions, and detail/deletion
 independent of captured meetings.
+
+
+Run the real synthetic-audio test in a temporary ad-hoc-signed test bundle
+without touching the installed app or a release:
+
+```sh
+MURMUR_TEST_MODELS="$verified_test_model_dir" bash scripts/test-bundled-import.sh runtime
+# Once the separate Rune import view is integrated:
+MURMUR_TEST_MODELS="$verified_test_model_dir" bash scripts/test-bundled-import.sh rune
+```
+
+The default workspace gate also uses a synthetic signed app to check
+WAV/AAC/ALAC, exact lossless PCM, input preservation and rejection of a
+different signed helper. Protocol tests simulate silence, partial and
+post-terminal stalls, early exits, failed authentication and cancellation,
+and verify the owned PID is reaped on every path.

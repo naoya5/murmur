@@ -37,6 +37,13 @@ check_bundle() {
     return 1
   fi
   cmp target/bundle/Murmur.app/Contents/MacOS/murmur-haas-coreml "$helper"
+  local codec="$app/Contents/MacOS/murmur-audio-decode"
+  test -x "$codec"
+  cmp target/bundle/Murmur.app/Contents/MacOS/murmur-audio-decode "$codec"
+  local codec_hash
+  codec_hash=$(/usr/libexec/PlistBuddy -c "Print :MurmurImportCodecCDHash" "$app/Contents/Info.plist")
+  [[ "$codec_hash" =~ ^[[:xdigit:]]{40}$ ]]
+  codesign --verify --strict -R "=cdhash H\"$codec_hash\"" "$codec"
   cmp "$license" "$app/Contents/Resources/Haas-ASR-LICENSE"
   codesign --verify --deep --strict "$app"
   codesign --verify --strict "$helper"
@@ -47,4 +54,4 @@ check_bundle "$scratch/updater/Murmur.app"
 hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mount" "$artifact.dmg"
 mounted=1
 check_bundle "$mount/Murmur.app"
-printf 'Both release artifacts include the sealed Haas helper and matching license.\n'
+printf 'Both artifacts contain the pinned import decoder, sealed Haas helper and matching license.\n'
