@@ -4,6 +4,7 @@
 use murmur_core::catalog;
 use murmur_core::meeting_notes::{Citation, Kind};
 use murmur_core::meetings::{RecordState, Source, State, clock, ms_at_frame};
+use murmur_runtime::adapters::store::TurnRow;
 use murmur_runtime::meetings::{
     Detail,
     notes::{Failure, Status},
@@ -16,7 +17,7 @@ use crate::theme::{Tokens, radius, space, text as type_};
 use crate::ui;
 
 fn excerpt<'a>(detail: &'a Detail, cite: &Citation, s: &Strings) -> Option<(String, &'a str)> {
-    let turn = detail.turns.get(cite.turn)?;
+    let turn = TurnRow::by_id(&detail.turns, cite.turn)?;
     let quote = cite.quote(&turn.text)?;
     let label = match turn.source {
         Source::Microphone => s.meetings.level_mic,
@@ -27,7 +28,7 @@ fn excerpt<'a>(detail: &'a Detail, cite: &Citation, s: &Strings) -> Option<(Stri
             "{} · {} · #{}",
             clock(ms_at_frame(turn.start_frame)),
             label,
-            cite.turn + 1
+            u64::from(cite.turn.0) + 1
         ),
         quote,
     ))
@@ -151,19 +152,34 @@ pub(super) fn panel(main: &Main, t: Tokens, detail: &Detail, state: State) -> El
                                 .w_full()
                                 .gap(space::S1)
                                 .child({
-                                    let jump_key = format!("meetings-turn-{}", cite.turn);
+                                    let target = detail.summary.id.clone();
+                                    let citation = cite.clone();
+                                    let jump_key = format!("meetings-turn-{}", cite.turn.0);
                                     ui::button_tx(
                                         t,
-                                        format!("notes-at-{}-{}", cite.turn, cite.bytes.start),
+                                        format!("notes-at-{}-{}", cite.turn.0, cite.bytes.start),
                                         at,
                                         false,
                                         false,
                                         move |main: &mut Main, tx| {
-                                            main.library.full = true;
-                                            tx.scroll_into_view_in(
-                                                "meetings-detail",
-                                                jump_key.clone(),
-                                            );
+                                            if main.tab() == Tab::Meetings
+                                                && !main.meeting_records_hidden
+                                                && main
+                                                    .snapshot()
+                                                    .and_then(|s| s.meetings.as_ref())
+                                                    .and_then(|v| v.detail.as_ref())
+                                                    .is_some_and(|detail| {
+                                                        detail.summary.id == target
+                                                            && excerpt(detail, &citation, main.t())
+                                                                .is_some()
+                                                    })
+                                            {
+                                                main.library.full = true;
+                                                tx.scroll_into_view_in(
+                                                    "meetings-detail",
+                                                    jump_key.clone(),
+                                                );
+                                            }
                                         },
                                     )
                                 })

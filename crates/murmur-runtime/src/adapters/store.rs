@@ -13,7 +13,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use murmur_core::Language;
-use murmur_core::meetings::{ErrorCode, RecordState, Source, Warning};
+use murmur_core::meetings::{
+    ErrorCode, MAX_CAPTURE_MS, MarkerId, RecordState, Source, TurnId, Warning, marker_label,
+};
 use murmur_core::metrics::{Counts, DayTotals};
 use murmur_core::refine::{RefineKind, RefineStatus};
 use rusqlite::types::ValueRef;
@@ -119,6 +121,8 @@ const MIGRATIONS: &[&str] = &[
         at_ms INTEGER NOT NULL CHECK (at_ms >= 0),
         PRIMARY KEY (meeting_id, ordinal)
     );",
+    // Migration 7: optional names for saved user bookmarks, never exported or used by AI.
+    "ALTER TABLE meeting_markers ADD COLUMN label TEXT;",
 ];
 
 macro_rules! annotation_columns {
@@ -240,19 +244,48 @@ impl std::fmt::Debug for MeetingRow {
 /// One stored utterance. Its `Debug` redacts the words (G7).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRow {
+    /// Identity within the meeting; the capture assigns it once, after final ordering.
+    pub ordinal: TurnId,
     pub source: Source,
     pub start_frame: u64,
     pub end_frame: u64,
     pub text: String,
 }
 
+impl TurnRow {
+    /// Stored rows are sorted by ordinal, including when a particular id is absent.
+    pub fn by_id(rows: &[Self], id: TurnId) -> Option<&Self> {
+        rows.binary_search_by_key(&id, |row| row.ordinal)
+            .ok()
+            .and_then(|index| rows.get(index))
+    }
+}
+
 impl std::fmt::Debug for TurnRow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TurnRow")
+            .field("ordinal", &self.ordinal)
             .field("source", &self.source)
             .field("start_frame", &self.start_frame)
             .field("end_frame", &self.end_frame)
             .field("chars", &self.text.chars().count())
+            .finish()
+    }
+}
+
+/// A saved moment. The user label is private, including in Debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MarkerRow {
+    pub ordinal: MarkerId,
+    pub at_ms: u64,
+    pub label: Option<String>,
+}
+
+impl std::fmt::Debug for MarkerRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarkerRow")
+            .field("ordinal", &self.ordinal)
+            .field("at_ms", &self.at_ms)
             .finish()
     }
 }
@@ -734,7 +767,17 @@ impl Store {
     /// Commits a finished meeting and its turns in one transaction. Fails if the id exists: a
     /// retry uses [`Store::complete_meeting`].
     pub fn insert_meeting(&self, row: &MeetingRow, turns: &[TurnRow]) -> Result<(), StoreError> {
-        self.write_meeting(row, turns, &[], false)
+        self.insert_meeting_with_markers(row, turns, &[])
+    }
+
+    /// Commits a new record from a capture with its exact bookmark offsets.
+    pub fn insert_meeting_with_markers(
+        &self,
+        row: &MeetingRow,
+        turns: &[TurnRow],
+        markers: &[u64],
+    ) -> Result<(), StoreError> {
+        self.write_meeting(row, turns, markers, false)
     }
 
     /// Replaces a draft with its finished form, in one transaction.
@@ -751,6 +794,9 @@ impl Store {
         markers: &[u64],
         replace: bool,
     ) -> Result<(), StoreError> {
+        if markers.len() > MAX_MARKERS || markers.iter().any(|&time| time > MAX_CAPTURE_MS) {
+            return Err(StoreError::BadValue("meeting_markers"));
+        }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         if replace {
@@ -761,7 +807,7 @@ impl Store {
             let mut insert = tx.prepare_cached(
                 "INSERT INTO meeting_markers (meeting_id, ordinal, at_ms) VALUES (?1,?2,?3)",
             )?;
-            for (ordinal, at_ms) in markers.iter().take(MAX_MARKERS).enumerate() {
+            for (ordinal, at_ms) in markers.iter().enumerate() {
                 insert.execute(params![row.id, ordinal as i64, to_i64(*at_ms)])?;
             }
         }
@@ -769,13 +815,66 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn meeting_markers(&self, id: &str) -> Result<Vec<u64>, StoreError> {
+    pub(crate) fn meeting_markers(&self, id: &str) -> Result<Vec<MarkerRow>, StoreError> {
         let conn = self.conn();
         let mut read = conn.prepare_cached(
-            "SELECT at_ms FROM meeting_markers WHERE meeting_id = ?1 ORDER BY ordinal LIMIT ?2",
+            "SELECT ordinal, at_ms, label FROM meeting_markers WHERE meeting_id = ?1 ORDER BY at_ms, ordinal LIMIT ?2",
         )?;
-        let rows = read.query_map(params![id, MAX_MARKERS as i64], |r| Ok(to_u64(r.get(0)?)))?;
-        rows.collect::<Result<_, _>>().map_err(Into::into)
+        let mut rows = read.query(params![id, (MAX_MARKERS + 1) as i64])?;
+        let mut markers = Vec::new();
+        while let Some(r) = rows.next()? {
+            let ordinal = MarkerId(r.get::<_, u32>(0)?);
+            let at_ms = u64::try_from(r.get::<_, i64>(1)?)
+                .map_err(|_| StoreError::BadValue("meeting_markers.at_ms"))?;
+            let label = r.get::<_, Option<String>>(2)?;
+            if markers.len() >= MAX_MARKERS
+                || ordinal.0 >= MAX_MARKERS as u32
+                || at_ms > MAX_CAPTURE_MS
+                || label
+                    .as_deref()
+                    .is_some_and(|name| marker_label(name) != Some(Some(name)))
+            {
+                return Err(StoreError::BadValue("meeting_markers"));
+            }
+            markers.push(MarkerRow {
+                ordinal,
+                at_ms,
+                label,
+            });
+        }
+        Ok(markers)
+    }
+
+    /// Only a finalized, retained record can be named. Match the expected moment and
+    /// previous value; a stale command cannot edit another row or overwrite a newer name.
+    pub(crate) fn name_meeting_marker(
+        &self,
+        id: &str,
+        marker: &MarkerRow,
+        name: Option<&str>,
+        cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        if marker.ordinal.0 >= MAX_MARKERS as u32
+            || marker.at_ms > MAX_CAPTURE_MS
+            || name.is_some_and(|label| marker_label(label) != Some(Some(label)))
+        {
+            return Err(StoreError::BadValue("meeting_markers.label"));
+        }
+        let changed = self.conn().execute(
+            "UPDATE meeting_markers SET label = ?1
+             WHERE meeting_id = ?2 AND ordinal = ?3 AND at_ms = ?4 AND label IS ?5
+             AND EXISTS (SELECT 1 FROM meetings WHERE id = ?2 AND state IN ('ready','partial')
+                 AND started_at_ms >= ?6)",
+            params![
+                name,
+                id,
+                marker.ordinal.0,
+                to_i64(marker.at_ms),
+                marker.label,
+                cutoff_ms
+            ],
+        )?;
+        Ok(changed == 1)
     }
 
     fn insert_meeting_on(
@@ -807,10 +906,10 @@ impl Store {
             "INSERT INTO meeting_turns (meeting_id, ordinal, source, start_frame, end_frame, text)
              VALUES (?1,?2,?3,?4,?5,?6)",
         )?;
-        for (ordinal, turn) in turns.iter().enumerate() {
+        for turn in turns {
             stmt.execute(params![
                 row.id,
-                i64::try_from(ordinal).unwrap_or(i64::MAX),
+                turn.ordinal.0,
                 turn.source.code(),
                 to_i64(turn.start_frame),
                 to_i64(turn.end_frame),
@@ -896,27 +995,30 @@ impl Store {
 
     fn meeting_turns_on(conn: &Connection, id: &str) -> Result<Vec<TurnRow>, StoreError> {
         let mut stmt = conn.prepare_cached(
-            "SELECT source, start_frame, end_frame, text FROM meeting_turns
+            "SELECT ordinal, source, start_frame, end_frame, text FROM meeting_turns
              WHERE meeting_id = ?1 ORDER BY ordinal ASC",
         )?;
         let rows = stmt.query_map([id], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
+                TurnId(row.get::<_, u32>(0)?),
+                row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (source, start, end, text) = row?;
-            let Some(source) = Source::from_code(&source) else {
-                continue;
-            };
+            let (ordinal, source, start_frame, end_frame, text) = row?;
+            let source =
+                Source::from_code(&source).ok_or(StoreError::BadValue("meeting_turns.source"))?;
             out.push(TurnRow {
+                ordinal,
                 source,
-                start_frame: to_u64(start),
-                end_frame: to_u64(end),
+                start_frame: u64::try_from(start_frame)
+                    .map_err(|_| StoreError::BadValue("meeting_turns.start_frame"))?,
+                end_frame: u64::try_from(end_frame)
+                    .map_err(|_| StoreError::BadValue("meeting_turns.end_frame"))?,
                 text,
             });
         }

@@ -220,9 +220,11 @@ the dot if a source drops out. Open the menu to see which source stopped or choo
 recordings until you reveal them or leave the tab.
 
 While recording, use **Mark moment** to bookmark an important point (up to 32 per meeting).
-After transcription, select its time under **Marked moments** to jump to a nearby utterance.
-A marker in a gap without nearby speech shows only its time. Markers stay on this Mac, expire
-with their meeting and are not included in transcript exports or CLI/MCP results.
+After transcription, **Marked moments** preserves each bookmark's capture-clock time (including milliseconds).
+Choose **Name** to add or clear a short private label, or jump to the utterance at that time.
+A nearby utterance is explicitly labelled as such; a moment in distant silence shows only its time.
+Markers and names stay on this Mac, expire with their meeting and are not included in transcript
+exports, AI summaries or CLI/MCP results.
 
 Choose **Stop and transcribe** within an hour. Successful transcription removes the audio.
 After an interruption, re-open Meetings and retry from the audio that made it to disk. Cleanup

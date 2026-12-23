@@ -603,7 +603,7 @@ fn detail_pane(
             |main: &mut Main| main.library.full = !main.library.full,
         ));
     }
-    for (index, turn) in detail.turns.iter().enumerate() {
+    for turn in &detail.turns {
         if !main.library.full
             && query
                 .as_ref()
@@ -613,7 +613,7 @@ fn detail_pane(
         }
         turns = turns.child(
             col()
-                .key(format!("meetings-turn-{index}"))
+                .key(format!("meetings-turn-{}", turn.ordinal.0))
                 .w_full()
                 .gap(2.0)
                 .child(

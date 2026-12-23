@@ -904,7 +904,7 @@ impl Main {
         self.toasts.clear();
         self.set_tab(Tab::Meetings);
         self.meeting_records_hidden = true;
-        self.library.clear_handoff();
+        self.library.clear_private_forms();
         self.meetings_changed();
         if let Some(handle) = self.handle() {
             handle.open();
@@ -913,7 +913,7 @@ impl Main {
 
     /// Opening the screen or dismissing this sheet never opens a device.
     pub fn meetings_start(&mut self) {
-        self.library.clear_handoff();
+        self.library.clear_private_forms();
         let strings = self.t();
         let overlay = Confirm {
             key: "confirm-start-meeting",
@@ -997,7 +997,7 @@ impl Main {
 
     /// Asks the runtime which record to show. Details are read on the next refresh.
     pub fn meetings_select(&mut self, id: Option<String>) {
-        self.library.clear_handoff();
+        self.library.clear_private_forms();
         if let Some(meetings) = self.meetings() {
             meetings.select(id);
             self.meetings_changed();
@@ -1014,7 +1014,7 @@ impl Main {
 
     /// Deletes a record and its audio, after the sheet asked.
     pub fn meetings_delete(&mut self, id: String) {
-        self.library.clear_handoff();
+        self.library.clear_private_forms();
         if let Some(meetings) = self.meetings() {
             meetings.delete(&id);
             if self.active_meeting.belongs_to(&id) {

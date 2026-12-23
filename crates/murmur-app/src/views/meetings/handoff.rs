@@ -401,6 +401,7 @@ mod tests {
 
     fn turn(from: u64, to: u64, source: Source, words: &str) -> TurnRow {
         TurnRow {
+            ordinal: murmur_core::meetings::TurnId(0),
             source,
             start_frame: frame_at(from),
             end_frame: frame_at(to),
