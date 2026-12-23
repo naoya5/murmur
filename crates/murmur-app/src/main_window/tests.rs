@@ -2353,7 +2353,6 @@ fn private_meeting_return_supersedes_the_quick_history_picker() {
 fn fresh_haas_onboarding_lists_only_the_selected_route_and_preserves_english() {
     use murmur_core::catalog::VAD_MODEL;
     use murmur_core::settings::HAAS_V15_COREML_ID;
-    use murmur_runtime::adapters::models::DownloadProgress;
     for ui_language in [UiLanguage::Ja, UiLanguage::En] {
         let mut settings = Settings {
             ui_language,
@@ -2379,21 +2378,18 @@ fn fresh_haas_onboarding_lists_only_the_selected_route_and_preserves_english() {
             "missing model cannot advance automatically"
         );
         screen.update(|main| {
-            main.models.set_progress(
-                HAAS_V15_COREML_ID,
-                Some(DownloadProgress {
-                    received: 0,
-                    total: 717_035_892,
-                    bytes_per_sec: 0.0,
-                }),
-            )
+            main.onboarding
+                .queued_downloads
+                .insert(HAAS_V15_COREML_ID.to_owned());
         });
         screen.press("onboard-use-legacy");
         assert!(
             screen.services.settings().haas_v15.dictation_enabled,
             "queued download locks route selection"
         );
-        screen.update(|main| main.models.set_progress(HAAS_V15_COREML_ID, None));
+        screen.update(|main| {
+            main.onboarding.queued_downloads.remove(HAAS_V15_COREML_ID);
+        });
         let english = format!("segment-{}", screen.rt.state.t().common.english);
         screen.press(&english);
         assert_eq!(screen.services.settings().language, Language::En);

@@ -37,6 +37,10 @@ pub struct State {
     pub test: rune::TextEdit,
     /// Whether the field has anything in it, which is the last step's own check.
     pub tested: bool,
+    /// Marks a click synchronously until the downloader reports completion.
+    /// It locks onboarding language/model selection without advertising a
+    /// not-yet-registered download as cancellable in the Models screen.
+    pub queued_downloads: std::collections::HashSet<String>,
 }
 
 impl State {
@@ -564,7 +568,8 @@ fn needed_models(
                         .progress
                         .get(id)
                         .cloned()
-                        .or_else(|| snapshot.haas_progress.clone()),
+                        .or_else(|| snapshot.haas_progress.clone())
+                        .or_else(|| queued_progress(main, id, entry.bytes)),
                     error: main.models.errors.get(id).cloned(),
                 });
                 out.push((entry, status));
@@ -581,15 +586,33 @@ fn needed_models(
                 .find(|info| info.entry.id == entry.id)
                 .map(|info| {
                     let mut status = info.status.clone();
-                    if let Some(progress) = main.models.progress.get(id) {
-                        status.downloading = Some(progress.clone());
-                    }
+                    status.downloading = main
+                        .models
+                        .progress
+                        .get(id)
+                        .cloned()
+                        .or(status.downloading)
+                        .or_else(|| queued_progress(main, id, entry.bytes));
                     status
                 })
         });
         out.push((entry, status));
     }
     out
+}
+
+fn queued_progress(
+    main: &Main,
+    id: &str,
+    total: u64,
+) -> Option<murmur_runtime::adapters::models::DownloadProgress> {
+    main.onboarding.queued_downloads.contains(id).then_some(
+        murmur_runtime::adapters::models::DownloadProgress {
+            received: 0,
+            total,
+            bytes_per_sec: 0.0,
+        },
+    )
 }
 
 /// Step four: type into a field, or dictate into it, and finish.

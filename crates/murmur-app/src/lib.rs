@@ -203,7 +203,22 @@ fn start() -> Result<Shell, String> {
     // Missing settings alone can be a pre-existing installation with a removed
     // settings file. Never change its recognition route by guessing.
     let clean_data = !paths.db.try_exists().unwrap_or(true)
-        && std::fs::read_dir(&paths.models).is_ok_and(|mut entries| entries.next().is_none());
+        && !paths
+            .settings
+            .with_file_name("settings.json.bak")
+            .try_exists()
+            .unwrap_or(true)
+        && [
+            &paths.models,
+            &paths.spool,
+            &paths.meetings,
+            &paths.annotations,
+        ]
+        .into_iter()
+        .all(|path| match std::fs::read_dir(path) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        });
     if loaded.first_run && clean_data {
         loaded.prefer_fresh_haas(true, murmur_runtime::app::haas_platform_helper_available());
         // Persist before creating the database: closing the app in the welcome

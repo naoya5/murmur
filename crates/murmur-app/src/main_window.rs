@@ -1226,32 +1226,17 @@ impl Main {
             // touch the network.
             return;
         };
-        // Mark pending synchronously, before the asynchronous downloader emits
-        // its first tick. The onboarding language/legacy switch must not race
-        // a queued download and launch a second recognition model by mistake.
-        if self.models.progress.contains_key(&id) {
+        // Lock the first-run route synchronously, before the downloader
+        // emits progress. Do not expose a cancellable Models operation until
+        // it has actually registered with the model store.
+        if self.models.progress.contains_key(&id) || self.onboarding.queued_downloads.contains(&id)
+        {
             return;
         }
-        let total = if id == murmur_core::settings::HAAS_V15_COREML_ID {
-            #[cfg(target_os = "macos")]
-            {
-                murmur_runtime::adapters::haas_engine::EXPERIMENTAL_MODEL.bytes
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                0
-            }
-        } else {
-            murmur_core::catalog::find(&id).map_or(0, |entry| entry.bytes)
-        };
-        self.models.set_progress(
-            &id,
-            Some(murmur_runtime::adapters::models::DownloadProgress {
-                received: 0,
-                total,
-                bytes_per_sec: 0.0,
-            }),
-        );
+        self.models.errors.remove(&id);
+        if !self.settings.onboarding_completed {
+            self.onboarding.queued_downloads.insert(id.clone());
+        }
         let catalogue = services.models().clone();
         let progress = handle.clone();
         let finished = handle.clone();
@@ -1289,6 +1274,7 @@ impl Main {
                 .then(|| error.to_string())
             });
             finished.update(move |main: &mut Main, _tx| {
+                main.onboarding.queued_downloads.remove(&finish_id);
                 main.models.set_progress(&finish_id, None);
                 if let Some(failure) = failure {
                     let sentence = main.download_error(&failure);
