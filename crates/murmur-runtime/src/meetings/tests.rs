@@ -2084,3 +2084,54 @@ fn missing_pair_close_results_recover_both_initial_prefixes() {
     assert_eq!(manifest.track(Source::MacAudio).frames, 320);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn failed_pair_resume_never_arms_a_partial_source() {
+    use crate::adapters::system_audio::synthetic_system_audio;
+    let root = temp_root("pair-resume-refused");
+    let (owner, id, _, mut mic, origin) = mic_control_fixture(&root);
+    let (system, mut mac) = synthetic_system_audio(
+        owner.scratch.track_path(&id, Source::MacAudio),
+        Arc::default(),
+        true,
+        true,
+    );
+    owner.lock().session.as_mut().unwrap().mac = Some(system);
+    mic.push(&vec![0.25; 160], origin);
+    mac.push(&vec![0.5; 160], origin);
+    assert!(owner.set_paused(&id, 0, true));
+    wait_until(|| {
+        owner
+            .poll_pause_control_with(&id, |_, _, _, _, _, _| panic!("unexpected reopen"))
+            .unwrap();
+        owner.snapshot().pause_mode == PauseMode::Paused
+    });
+    assert!(owner.set_paused(&id, 1, false));
+    owner
+        .poll_pause_control_with(&id, move |_, path, _, _, _, mac_fence| {
+            // Playback opened disarmed, but the second source is refused.
+            let (mac, mut input) = synthetic_system_audio(path, mac_fence, false, true);
+            input.push(&[-0.75; 160], origin + 2_000_000_000);
+            drop(mac);
+            Err(ErrorCode::MicrophoneDenied)
+        })
+        .unwrap();
+    let mut error = None;
+    wait_until(|| {
+        error = owner
+            .poll_pause_control_with(&id, |_, _, _, _, _, _| panic!("unexpected retry"))
+            .err();
+        error.is_some()
+    });
+    assert_eq!(error, Some(ErrorCode::MicrophoneDenied));
+    assert_eq!(owner.snapshot().pause_mode, PauseMode::Resuming);
+    let session = owner.lock().session.take().unwrap();
+    assert!(session.mic.is_none() && session.mac.is_none());
+    let FinishOutcome::Draft { manifest, .. } = seal_session(&owner.scratch, session, error) else {
+        panic!("partial refusal must interrupt")
+    };
+    assert!(manifest.later_segments.is_empty());
+    assert_eq!(manifest.track(Source::Microphone).frames, 160);
+    assert_eq!(manifest.track(Source::MacAudio).frames, 160);
+    let _ = std::fs::remove_dir_all(root);
+}

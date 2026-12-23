@@ -2331,10 +2331,10 @@ fn finish_session_tracks(
         }
         manifest.set_track(mac);
     }
-    if let Some((index, sealed)) = mic {
-        if let Err(error) = record_mic_stop(&mut manifest, index, sealed) {
-            reason = reason.or(Some(error));
-        }
+    if let Some((index, sealed)) = mic
+        && let Err(error) = record_mic_stop(&mut manifest, index, sealed)
+    {
+        reason = reason.or(Some(error));
     }
     // If a close owner did not report before the deadline, recover both
     // unfinished initial files. Later reservations never authorize raw lengths.
