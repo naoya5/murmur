@@ -155,10 +155,10 @@ English and alternate-language routing remain independent. See the
 
 ### App dictation profiles
 
-In **Settings → Output → App dictation profiles**, enable profiles and enter an app's exact
-macOS bundle ID (for example, `com.apple.TextEdit`). For other apps, replace the path in
-`mdls -raw -name kMDItemCFBundleIdentifier "/Applications/YourApp.app"` with the installed app's
-path. Add a profile and select a style:
+Enable **Settings → Output → App dictation profiles** and click **Choose app…**. Select an
+installed `.app` in the Mac file picker, check its bundle ID, select a style, and click
+**Add profile**. Picking an app only fills the draft; cancel leaves it unchanged. Only the ID
+and style are saved, not the app's path. You can still enter the exact ID manually.
 
 - **Plain:** keeps fillers and does not add final punctuation.
 - **Casual:** removes fillers without adding final punctuation.

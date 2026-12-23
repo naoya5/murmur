@@ -18,6 +18,8 @@ pub mod image;
 pub mod models;
 pub mod output;
 pub mod pointer;
+#[cfg(target_os = "macos")]
+pub mod profile_bundle;
 pub mod refiner;
 pub mod screen;
 pub mod settings_file;
