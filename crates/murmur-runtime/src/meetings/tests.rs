@@ -2107,6 +2107,9 @@ fn whole_pause_and_muted_dictation_are_mutually_exclusive_in_one_session() {
     assert_eq!(before.track(Source::Microphone).frames, 16_000);
     assert_eq!(before.track(Source::MacAudio).frames, 16_000);
     assert!(!owner.set_paused(&id, 0, false));
+    assert!(!owner.snapshot().mic_control_ready);
+    assert!(!owner.set_mic_muted(&id, true));
+    assert!(!owner.set_mic_muted(&id, false));
     assert!(arbiter.try_acquire(Holder::Dictation).is_none());
     assert!(owner.set_paused(&id, 1, false));
     let (tx, rx) = std::sync::mpsc::channel();
