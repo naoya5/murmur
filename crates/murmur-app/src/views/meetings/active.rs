@@ -157,7 +157,8 @@ pub(super) fn canvas(
         col().gap(space::S1).child(header).child(
             text(labels.pause_requires_mic)
                 .font(type_::SMALL)
-                .color(t.ink2),
+                .color(t.ink2)
+                .wrap(),
         )
     } else {
         header
@@ -322,11 +323,16 @@ pub(super) fn canvas(
                         )),
                 )
                 .child(
-                    text(labels.mic_scope)
-                        .key("meetings-mic-scope")
-                        .font(type_::CAPTION)
-                        .color(t.ink3)
-                        .wrap(),
+                    text(match pause_mode {
+                        PauseMode::Live => labels.mic_scope,
+                        PauseMode::Pausing => labels.pause_closing_scope,
+                        PauseMode::Paused => labels.pause_scope,
+                        PauseMode::Resuming => labels.pause_resume_scope,
+                    })
+                    .key("meetings-mic-scope")
+                    .font(type_::CAPTION)
+                    .color(t.ink3)
+                    .wrap(),
                 )
                 .child(
                     text(labels.active_local)
@@ -426,8 +432,8 @@ fn memo_panel(main: &Main, t: Tokens, id: &str, review: bool) -> El {
     let enter_id = id.to_owned();
     let box_ = TextArea::new(memo)
         .width(None)
-        .rows(6)
-        .max_height(180.0)
+        .rows(if review { 6 } else { 3 })
+        .max_height(if review { 180.0 } else { 96.0 })
         .scroll_bar(true)
         .label(s.meetings.active_memo)
         .description(s.meetings.active_memo_local)
