@@ -132,6 +132,16 @@ struct Sidecar {
     child: Mutex<Option<SharedChild>>,
 }
 
+impl Sidecar {
+    /// Consume the wait lock and park atomically on the slot's actual condition variable.
+    /// The slot guard must always be tried again, including after poison or a spurious wake.
+    fn wait_for_slot_signal(&self, waiting: MutexGuard<'_, ()>, budget: Duration) -> bool {
+        self.slot_cv
+            .wait_timeout(waiting, budget)
+            .is_ok_and(|(_, wake)| !wake.timed_out())
+    }
+}
+
 /// What the settings show about the sidecars: the last failure to start a step's sidecar or load
 /// its model, until a start succeeds. A missing model is not listed (the Models screen shows it).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -824,6 +834,29 @@ fn lock_slot<'a>(
     session: Option<&CancelToken>,
     lifecycle: Option<&CancelToken>,
 ) -> Result<SlotGuard<'a>, RefineError> {
+    lock_slot_with(
+        sidecar,
+        deadline,
+        session,
+        lifecycle,
+        Instant::now,
+        |waiting, budget| {
+            sidecar.wait_for_slot_signal(waiting, budget);
+        },
+    )
+}
+
+/// The production wrapper supplies the monotonic clock and the real condition variable.
+/// Keeping check/try-lock/deadline logic here lets tests exercise that very loop without
+/// treating the host scheduler's latency as the waiter's polling or timeout policy.
+fn lock_slot_with<'a>(
+    sidecar: &'a Sidecar,
+    deadline: Instant,
+    session: Option<&CancelToken>,
+    lifecycle: Option<&CancelToken>,
+    now: impl Fn() -> Instant,
+    mut wait: impl FnMut(MutexGuard<'_, ()>, Duration),
+) -> Result<SlotGuard<'a>, RefineError> {
     loop {
         match sidecar.slot.try_lock() {
             Ok(guard) => return Ok(SlotGuard::new(guard, sidecar)),
@@ -840,7 +873,7 @@ fn lock_slot<'a>(
         if lifecycle.is_some_and(CancelToken::is_cancelled) {
             return Err(RefineError::Unavailable(STOPPED.to_owned()));
         }
-        if Instant::now() >= deadline {
+        if now() >= deadline {
             return Err(RefineError::Timeout);
         }
         // Hold the wait lock across the second check and the wait: a slot released between them
@@ -857,12 +890,12 @@ fn lock_slot<'a>(
             }
             Err(TryLockError::WouldBlock) => {}
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(now());
         if remaining.is_zero() {
             return Err(RefineError::Timeout);
         }
         // A timeout keeps a cancel or a deadline that no release answers from waiting forever.
-        let _ = sidecar.slot_cv.wait_timeout(waiting, POLL.min(remaining));
+        wait(waiting, POLL.min(remaining));
     }
 }
 
@@ -1844,69 +1877,109 @@ done
         assert!(!is_plain_code("Bad code: 会議"));
     }
 
-    /// A caller waits on the slot itself: a release wakes it at once, not at the next poll tick.
+    /// Register a real condvar waiter before releasing the real slot. A notification,
+    /// not the ordinary 20ms timeout or a guessed scheduling delay, must let it proceed.
     #[test]
     fn releasing_the_slot_wakes_a_waiter_at_once() {
         let sidecar = Sidecar::default();
+        let watchdog = Duration::from_secs(10);
+        let (entered, registered) = mpsc::channel();
         thread::scope(|scope| {
             let held = SlotGuard::new(lock_ignoring_poison(&sidecar.slot), &sidecar);
             let waiter = scope.spawn(|| {
-                lock_slot(&sidecar, Instant::now() + SLOT_WAIT, None, None)
-                    .map(|slot| slot.last_used)
+                lock_slot_with(
+                    &sidecar,
+                    Instant::now() + SLOT_WAIT,
+                    None,
+                    None,
+                    Instant::now,
+                    |waiting, budget| {
+                        assert_eq!(budget, POLL);
+                        // We hold slot_wait: the notifier cannot pass this handshake until
+                        // wait_timeout atomically registers and releases the wait mutex.
+                        entered.send(()).unwrap();
+                        assert!(
+                            sidecar.wait_for_slot_signal(waiting, watchdog),
+                            "releasing the slot did not notify"
+                        );
+                    },
+                )
+                .map(|slot| slot.last_used)
             });
-            // Held long enough that a polling waiter is inside its sleep: the wake-up below is
-            // the release's, with room for a loaded host.
-            thread::sleep(POLL * 3);
-            let released = Instant::now();
+            registered.recv_timeout(watchdog).unwrap();
             drop(held);
-            let woken = waiter.join().unwrap();
-            assert!(woken.is_ok());
-            assert!(
-                released.elapsed() < POLL,
-                "the waiter woke {:?} after the release",
-                released.elapsed()
-            );
+            assert!(waiter.join().unwrap().is_ok());
         });
     }
 
-    /// A slot that stays taken still answers the waiters' cancel, lifecycle and deadline.
+    /// Keep the real slot locked throughout. Only clock progression and waiting are
+    /// controlled: the loop must clip its last poll to the exact remaining deadline and
+    /// observe either cancellation on the next turn, without waiting for a slot release.
     #[test]
     fn a_blocked_waiter_honours_its_cancel_lifecycle_and_deadline() {
+        use std::cell::Cell;
+
         let sidecar = Sidecar::default();
-        thread::scope(|scope| {
-            let _held = SlotGuard::new(lock_ignoring_poison(&sidecar.slot), &sidecar);
-            let started = Instant::now();
-            assert_eq!(
-                lock_slot(&sidecar, started + POLL * 2, None, None).err(),
-                Some(RefineError::Timeout)
-            );
-            assert!(started.elapsed() < POLL * 20);
+        let _held = SlotGuard::new(lock_ignoring_poison(&sidecar.slot), &sidecar);
+        let started = Instant::now();
+        let now = Cell::new(started);
+        let deadline = started + POLL * 2 + POLL / 2;
+        let mut budgets = Vec::new();
+        let result = lock_slot_with(
+            &sidecar,
+            deadline,
+            None,
+            None,
+            || now.get(),
+            |_, budget| {
+                assert!(budgets.len() < 3, "wait continued past the deadline");
+                budgets.push(budget);
+                now.set(now.get() + budget);
+            },
+        );
+        assert_eq!(result.err(), Some(RefineError::Timeout));
+        assert_eq!(budgets, [POLL, POLL, POLL / 2]);
+        assert_eq!(now.get(), deadline);
+
+        for end_lifecycle in [false, true] {
             let session = CancelToken::new();
             let lifecycle = CancelToken::new();
-            let cancelling = session.clone();
-            scope.spawn(move || {
-                thread::sleep(POLL * 3);
-                cancelling.cancel();
-            });
-            let waiting = Instant::now();
+            let cancelled = if end_lifecycle { &lifecycle } else { &session };
+            let expected = if end_lifecycle {
+                RefineError::Unavailable(STOPPED.to_owned())
+            } else {
+                RefineError::Cancelled
+            };
+            let mut waits = 0;
+            let result = lock_slot_with(
+                &sidecar,
+                started + SLOT_WAIT,
+                Some(&session),
+                Some(&lifecycle),
+                || started,
+                |_, budget| {
+                    waits += 1;
+                    assert_eq!(waits, 1, "wait continued after cancellation");
+                    assert_eq!(budget, POLL);
+                    cancelled.cancel();
+                },
+            );
+            assert_eq!(waits, 1);
+            assert_eq!(result.err(), Some(expected.clone()));
+            // An already cancelled session/lifecycle never enters the wait.
             assert_eq!(
-                lock_slot(
+                lock_slot_with(
                     &sidecar,
-                    Instant::now() + SLOT_WAIT,
+                    started + SLOT_WAIT,
                     Some(&session),
-                    Some(&lifecycle)
+                    Some(&lifecycle),
+                    || started,
+                    |_, _| panic!("already cancelled waiter slept")
                 )
                 .err(),
-                Some(RefineError::Cancelled)
+                Some(expected)
             );
-            assert!(waiting.elapsed() < POLL * 20);
-            // A lifecycle that ended before the wait answers at once.
-            lifecycle.cancel();
-            assert_eq!(
-                lock_slot(&sidecar, Instant::now() + SLOT_WAIT, None, Some(&lifecycle)).err(),
-                Some(RefineError::Unavailable(STOPPED.to_owned()))
-            );
-        });
+        }
     }
 
     fn real_refiner() -> Refiner {

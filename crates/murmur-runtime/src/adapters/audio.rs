@@ -2103,6 +2103,51 @@ mod tests {
         (audio, events)
     }
 
+    /// Runs the debug WAV producer at explicit cumulative frame positions. An ack confirms
+    /// that a complete tick was offered to the real recorder ring. The wall timeout merely
+    /// bounds a broken test; it does not decide how many samples are produced.
+    #[cfg(debug_assertions)]
+    struct WavTicks {
+        ticks: mpsc::Sender<usize>,
+        acks: mpsc::Receiver<usize>,
+    }
+
+    #[cfg(debug_assertions)]
+    impl WavTicks {
+        const WATCHDOG: Duration = Duration::from_secs(10);
+
+        fn start(
+            wav: &Path,
+            cfg: AudioConfig,
+            on_event: Box<dyn Fn(AudioEvent) + Send + Sync>,
+        ) -> (Recorder, Self) {
+            let wav = wav.to_owned();
+            let (ticks, tick_rx) = mpsc::channel::<usize>();
+            let (ack_tx, acks) = mpsc::channel::<usize>();
+            let rec = Recorder::start_inner(
+                cfg,
+                on_event,
+                None,
+                CancelToken::new(),
+                OPEN_TIMEOUT,
+                move |_device, shared, started, open_tx| {
+                    wav_source_with_ticks(&wav, shared, started, open_tx, |_, _, delivered| {
+                        ack_tx.send(delivered).ok()?;
+                        tick_rx.recv_timeout(Self::WATCHDOG).ok()
+                    });
+                },
+            )
+            .unwrap();
+            assert_eq!(acks.recv_timeout(Self::WATCHDOG).unwrap(), 0);
+            (rec, Self { ticks, acks })
+        }
+
+        fn advance(&self, due: usize) {
+            self.ticks.send(due).unwrap();
+            assert_eq!(self.acks.recv_timeout(Self::WATCHDOG).unwrap(), due);
+        }
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     fn wav_device_end_to_end_stereo_48k() {
@@ -2113,13 +2158,26 @@ mod tests {
         write_wav(&wav, 48_000, 2, &stereo);
 
         let spool = dir.join("spool").join("rec.pcm");
-        let (audio, events) = record_wav(&wav, &spool, Duration::from_millis(1500));
-
-        assert!(
-            (1400..=1650).contains(&audio.duration_ms),
-            "duration {} ms",
-            audio.duration_ms
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let (rec, ticks) = WavTicks::start(
+            &wav,
+            AudioConfig {
+                device: None,
+                spool_path: spool.clone(),
+                tap: None,
+            },
+            Box::new(move |event| sink.lock().unwrap().push(event)),
         );
+        // One second from the WAV followed by exactly 500 ms of the source's silence.
+        // Both ticks together fit in the 4-second ring even if the converter is descheduled.
+        ticks.advance(48_000);
+        ticks.advance(72_000);
+        drop(ticks);
+        let audio = rec.stop().unwrap();
+        let events = events.lock().unwrap();
+        assert_eq!(audio.duration_ms, 1_500);
+        assert_eq!(audio.pcm.len(), 24_000);
         assert_eq!(audio.spool_path, spool);
         // The first second holds the tone, the rest is silence.
         let tone_part = &audio.pcm[1600..14_400];
@@ -2151,7 +2209,7 @@ mod tests {
                 }
             })
             .collect();
-        assert!((38..=52).contains(&levels.len()), "{} levels", levels.len());
+        assert_eq!(levels.len(), 45);
         assert!(levels.iter().all(|l| (0.0..=1.0).contains(l)));
         assert!(levels.iter().copied().fold(0.0, f32::max) > 0.5);
         assert!(!events.contains(&AudioEvent::Disconnected));
@@ -2196,12 +2254,8 @@ mod tests {
 
         let tapped = Arc::new(Mutex::new(Vec::new()));
         let tap = Arc::clone(&tapped);
-        let (ticks, tick_rx) = mpsc::channel::<usize>();
-        let (ack_tx, acks) = mpsc::channel::<usize>();
-        // Bounded waits protect the test from a stuck owner, not from timing variation
-        // in the sample count. An acknowledgement means the previous tick is delivered.
-        let timeout = Duration::from_secs(10);
-        let rec = Recorder::start_inner(
+        let (rec, ticks) = WavTicks::start(
+            &wav,
             AudioConfig {
                 device: None,
                 spool_path: dir.join("rec.pcm"),
@@ -2210,28 +2264,13 @@ mod tests {
                 })),
             },
             Box::new(|_| {}),
-            None,
-            CancelToken::new(),
-            OPEN_TIMEOUT,
-            move |_device, shared, started, open_tx| {
-                wav_source_with_ticks(&wav, shared, started, open_tx, |_, _, delivered| {
-                    ack_tx.send(delivered).ok()?;
-                    tick_rx.recv_timeout(timeout).ok()
-                });
-            },
-        )
-        .unwrap();
+        );
 
-        assert_eq!(acks.recv_timeout(timeout).unwrap(), 0);
-        let advance = |due| {
-            ticks.send(due).unwrap();
-            assert_eq!(acks.recv_timeout(timeout).unwrap(), due);
-        };
-        advance(before.len());
+        ticks.advance(before.len());
         rec.set_paused(true);
-        advance(before.len() + excluded.len());
+        ticks.advance(before.len() + excluded.len());
         rec.set_paused(false);
-        advance(samples.len());
+        ticks.advance(samples.len());
         // Finish the synthetic source; stop joins the owner and drains the real converter.
         drop(ticks);
         let audio = rec.stop().unwrap();
