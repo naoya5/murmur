@@ -79,3 +79,13 @@ store returns a generic error. No server is started automatically.
 For a source build, use `cargo build --locked --release -p murmur-cli` and run
 `target/release/murmur`. Only debug builds honor the app's `MURMUR_DATA_DIR` scratch directory.
 Run `cargo test -p murmur-cli` for isolated command and MCP pipe tests.
+
+
+## Transcript edits and snapshot boundary
+
+Selected utterances removed in the GUI are absent in later reads; the saved ordinals of
+remaining turns do not change. A new CLI/MCP invocation checks its result against a second
+read snapshot before emission, including the private transcript revision. A concurrent
+change invalidates the whole response rather than mixing generations. Existing response
+shapes, read-only permissions and the accessible tables are unchanged. A response already admitted by the final validation, in flight, or previously received
+is outside this boundary and cannot be revoked.

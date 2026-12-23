@@ -52,7 +52,7 @@ fn allowed(dir: &Path) -> Option<()> {
         .then_some(())
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq, Eq)]
 pub struct Item {
     pub id: String,
     pub started_at_ms: i64,
@@ -63,7 +63,7 @@ pub struct Item {
     pub turn: Option<Turn>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq, Eq)]
 pub struct Turn {
     pub ordinal: u32,
     pub start_ms: u64,
@@ -72,10 +72,12 @@ pub struct Turn {
     pub text: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq, Eq)]
 pub struct Page {
     pub items: Vec<Item>,
     pub next_offset: Option<u32>,
+    #[serde(skip)]
+    revisions: Vec<u32>,
 }
 
 pub fn read(query: &Query<'_>) -> Result<Page, &'static str> {
@@ -85,6 +87,23 @@ pub fn read(query: &Query<'_>) -> Result<Page, &'static str> {
     // A running stdio process must not retain a grant after the switch changes.
     allowed(&dir).ok_or(DENIED)?;
     Ok(page)
+}
+
+/// A second short read snapshot just before output. The JSON/Markdown wire shape and
+/// authorized tables are unchanged. Earlier/in-flight external responses are not revocable.
+pub fn validate_page(query: &Query<'_>, page: &Page) -> Result<(), &'static str> {
+    let dir = data_dir().ok_or(DENIED)?;
+    allowed(&dir).ok_or(DENIED)?;
+    validate_snapshot(&dir.join("murmur.db"), query, page)?;
+    allowed(&dir).ok_or(DENIED)
+}
+
+fn validate_snapshot(path: &Path, query: &Query<'_>, page: &Page) -> Result<(), &'static str> {
+    let current = snapshot(path, query).map_err(|_| UNAVAILABLE)?;
+    if &current != page {
+        return Err(UNAVAILABLE);
+    }
+    Ok(())
 }
 
 fn authorize(ctx: AuthContext<'_>) -> Authorization {
@@ -119,6 +138,14 @@ fn snapshot(path: &Path, q: &Query<'_>) -> rusqlite::Result<Page> {
         Some(move || start.elapsed() > Duration::from_secs(2)),
     )?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")?;
+    // Schema 8 introduced the per-record revision. Old databases are still read-only
+    // compatible; never query unrelated tables or grant new authorizer actions.
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let revision = if version >= 8 {
+        "m.content_revision"
+    } else {
+        "0"
+    };
     db.authorizer(Some(authorize))?;
 
     // SQL fragments are constants. Bind every user value, including literal search terms.
@@ -136,7 +163,7 @@ fn snapshot(path: &Path, q: &Query<'_>) -> rusqlite::Result<Page> {
         )
     };
     let mut stmt = db.prepare(&format!(
-        "SELECT m.id, m.started_at_ms, m.duration_ms, m.state, m.title {columns}
+        "SELECT m.id, m.started_at_ms, m.duration_ms, m.state, m.title {columns}, {revision}
          FROM meetings m {join} WHERE {visible}
          AND (?3 IS NULL OR m.id = CASE WHEN ?3 = 'latest'
              THEN (SELECT id FROM meetings WHERE {visible} ORDER BY started_at_ms DESC,id DESC LIMIT 1)
@@ -156,6 +183,7 @@ fn snapshot(path: &Path, q: &Query<'_>) -> rusqlite::Result<Page> {
     let mut page = Page {
         items: Vec::new(),
         next_offset: None,
+        revisions: Vec::new(),
     };
     let mut bytes = 0;
     while let Some(row) = rows.next()? {
@@ -191,7 +219,51 @@ fn snapshot(path: &Path, q: &Query<'_>) -> rusqlite::Result<Page> {
             page.next_offset = Some(q.offset + count);
             break;
         }
+        page.revisions
+            .push(row.get(if q.tool == Tool::List { 5 } else { 10 })?);
         page.items.push(item);
     }
     Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn same_visible_page_is_stale_when_another_turn_in_the_meeting_was_removed() {
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("murmur-cli-revision-{}.db", std::process::id()));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA user_version=8;
+            CREATE TABLE meetings(id TEXT PRIMARY KEY,schema_version INTEGER,started_at_ms INTEGER,duration_ms INTEGER,state TEXT,title TEXT,content_revision INTEGER);
+            CREATE TABLE meeting_turns(meeting_id TEXT,ordinal INTEGER,source TEXT,start_frame INTEGER,end_frame INTEGER,text TEXT);
+            INSERT INTO meeting_turns VALUES ('a',3,'microphone',0,16000,'visible'),('a',7,'mac_audio',32000,48000,'other');").unwrap();
+        db.execute(
+            "INSERT INTO meetings VALUES ('a',1,?1,3000,'ready',NULL,0)",
+            [Utc::now().timestamp_millis()],
+        )
+        .unwrap();
+        let args = json!({"meeting":"a", "from":"0:00", "to":"0:01"});
+        let q = Query::parse(Tool::Show, &args).unwrap();
+        let before = snapshot(&path, &q).unwrap();
+        assert_eq!(validate_snapshot(&path, &q, &before), Ok(()));
+        db.execute_batch("BEGIN; DELETE FROM meeting_turns WHERE ordinal=7; UPDATE meetings SET content_revision=1 WHERE id='a'; COMMIT;").unwrap();
+        let after = snapshot(&path, &q).unwrap();
+        assert_eq!(
+            serde_json::to_string(&before).unwrap(),
+            serde_json::to_string(&after).unwrap()
+        );
+        assert_eq!(validate_snapshot(&path, &q, &before), Err(UNAVAILABLE));
+        assert_eq!(validate_snapshot(&path, &q, &after), Ok(()));
+        assert!(
+            before != after,
+            "the private revision invalidates even an unchanged visible page"
+        );
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
 }

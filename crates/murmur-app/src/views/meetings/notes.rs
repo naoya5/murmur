@@ -57,19 +57,26 @@ fn copy_text(detail: &Detail, s: &Strings) -> Option<String> {
     Some(output)
 }
 
-fn copy(main: &mut Main, id: &str) {
+fn copy(main: &mut Main, id: &str, revision: u32) {
     let Some(meetings) = main.meetings().cloned() else {
         return;
     };
     let id = id.to_owned();
+    let target = id.clone();
     let s = main.t();
     main.run(
         move || {
             let detail = meetings.detail(&id).ok().flatten()?;
+            if detail.summary.content_revision != revision {
+                return None;
+            }
             copy_text(&detail, s)
         },
         move |main, value| match value {
-            Some(body) => main.copy(&body),
+            Some(body) if main.tab() == Tab::Meetings && !main.meeting_records_hidden => {
+                main.meetings_copy_body(target.clone(), revision, body)
+            }
+            Some(_) => {}
             None => main.toast(s.notes().storage),
         },
     );
@@ -89,6 +96,7 @@ pub(super) fn panel(main: &Main, t: Tokens, detail: &Detail, state: State) -> El
     let s = main.t();
     let words = s.notes();
     let id = detail.summary.id.clone();
+    let revision = detail.summary.content_revision;
     let mut card = col()
         .key("meeting-notes")
         .w_full()
@@ -139,7 +147,7 @@ pub(super) fn panel(main: &Main, t: Tokens, detail: &Detail, state: State) -> El
                 words.copy,
                 false,
                 false,
-                move |main| copy(main, &id),
+                move |main| copy(main, &id, revision),
             ));
             card = card.child(head).child(hint(words.review));
             for (kind, label) in Kind::ALL.into_iter().zip(words.sections) {

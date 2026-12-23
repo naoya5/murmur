@@ -138,6 +138,7 @@ pub enum Activity {
 /// Everything the Meetings screen draws, read in one go from memory.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    pub content_epoch: u64,
     pub supported: bool,
     pub enabled: bool,
     pub state: State,
@@ -306,6 +307,7 @@ struct Inner {
 
 /// The Meetings feature's single owner.
 pub struct Meetings {
+    content_epoch: std::sync::atomic::AtomicU64,
     inner: Mutex<Inner>,
     app: Weak<App>,
     scratch: Scratch,
@@ -328,6 +330,7 @@ impl Meetings {
         supported: bool,
     ) -> Arc<Meetings> {
         Arc::new(Meetings {
+            content_epoch: std::sync::atomic::AtomicU64::new(0),
             inner: Mutex::new(Inner {
                 enabled: false,
                 supported,
@@ -536,12 +539,12 @@ impl Meetings {
 
     /// Re-reads the list from the database (memory only for the shell after this).
     fn reload_records(&self) {
+        let mut inner = self.lock();
         let rows = self.store.list_meetings(LIST_LIMIT).unwrap_or_default();
         let interrupted = rows
             .iter()
             .filter(|row| row.state == RecordState::Interrupted)
             .count();
-        let mut inner = self.lock();
         inner.records = rows;
         inner.interrupted = u32::try_from(interrupted).unwrap_or(u32::MAX);
         if let Some(selected) = inner.selected.clone()
@@ -610,6 +613,7 @@ impl Meetings {
             .map(summary)
             .collect();
         Snapshot {
+            content_epoch: self.content_epoch(),
             supported: inner.supported,
             enabled: inner.enabled,
             state,
@@ -684,12 +688,100 @@ impl Meetings {
             return Ok(None);
         }
         let turns = self.store.meeting_turns(id)?;
-        Ok(Some(Detail {
+        let detail = Detail {
             summary: summary(&row),
             notes: self.notes_status(id, &turns),
             markers: self.store.meeting_markers(id)?,
             turns,
-        }))
+        };
+        if self
+            .store
+            .meeting(id)?
+            .is_none_or(|current| current.content_revision != row.content_revision)
+        {
+            return Ok(None);
+        }
+        Ok(Some(detail))
+    }
+
+    pub fn content_epoch(&self) -> u64 {
+        self.content_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Explicit final-utterance mutation. The same-meeting gate never waits; once
+    /// acquired the coordinator and database are locked only for the short DB mutation.
+    pub fn remove_turns(
+        &self,
+        id: &str,
+        revision: u32,
+        ordinals: &[meetings::TurnId],
+    ) -> Result<bool, StoreError> {
+        let removed = self
+            .store
+            .try_meeting_gate(id, || {
+                let mut inner = self.lock();
+                if !inner.enabled
+                    || !inner.machine.state().accepts_start()
+                    || inner.scanning
+                    || inner.selected.as_deref() != Some(id)
+                {
+                    return Ok(false);
+                }
+                let removed = self.store.remove_meeting_turns_under_gate(
+                    id,
+                    revision,
+                    ordinals,
+                    library::cutoff(wall_now_ms()),
+                )?;
+                if removed {
+                    inner.cancel_notes();
+                    self.content_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    inner.records = self.store.list_meetings(LIST_LIMIT).unwrap_or_default();
+                }
+                Ok(removed)
+            })?
+            .unwrap_or(false);
+        if removed {
+            self.notify();
+        }
+        Ok(removed)
+    }
+
+    /// The final admission check is ordered against same-meeting deletion. External IO
+    /// keeps only that meeting's gate; audio controls, other meetings and SQLite can proceed.
+    pub(super) fn publish<T>(
+        &self,
+        id: &str,
+        revision: u32,
+        require_selected: bool,
+        output: impl FnOnce() -> T,
+    ) -> Result<Option<T>, StoreError> {
+        self.store
+            .try_meeting_gate(id, || {
+                let inner = self.lock();
+                let allowed = inner.enabled
+                    && (!require_selected
+                        || (inner.machine.state().accepts_start()
+                            && inner.selected.as_deref() == Some(id)))
+                    && self.store.can_publish_meeting(
+                        id,
+                        revision,
+                        library::cutoff(wall_now_ms()),
+                    )?;
+                drop(inner);
+                Ok(allowed.then(output))
+            })
+            .map(Option::flatten)
+    }
+
+    pub fn copy_at_revision(&self, id: &str, revision: u32, body: &str) -> Result<(), String> {
+        self.publish(id, revision, true, || {
+            crate::adapters::output::copy_text(body).map_err(|error| error.to_string())
+        })
+        .map_err(|_| "Meeting unavailable".to_owned())?
+        .ok_or_else(|| "Meeting changed; review it again".to_owned())?
     }
 
     /// Edits a marker only when it still belongs to the selected saved meeting.
@@ -1990,6 +2082,17 @@ impl Meetings {
         }
     }
 
+    /// Recheck under the coordinator lock at retry admission, not just before reading
+    /// scratch. A user may have deleted the interrupted row during that earlier read.
+    fn retry_target_current(&self, id: &str, now: i64) -> bool {
+        self.store.meeting(id).ok().flatten().is_some_and(|row| {
+            row.state == RecordState::Interrupted
+                && row.content_revision == 0
+                && row.started_at_ms >= library::cutoff(now)
+                && now.saturating_sub(row.ended_at_ms) <= meetings::AUDIO_RETENTION_MS as i64
+        })
+    }
+
     /// The processing run of one sealed (or draft) manifest. Every result is fenced on the
     /// generation and the cancel token.
     fn process_manifest(&self, mut manifest: Manifest, sealed: Option<Generation>) {
@@ -2011,15 +2114,23 @@ impl Meetings {
                 if sealed != generation || inner.machine.state() != State::Processing {
                     return;
                 }
-            } else if inner
-                .machine
-                .step(generation, meetings::Event::Retry)
-                .is_err()
-            {
-                inner.notice = Some(Notice::Busy);
-                drop(inner);
-                self.notify();
-                return;
+            } else {
+                if !self.retry_target_current(&manifest.id, wall_now_ms()) {
+                    inner.notice = Some(Notice::Interrupted);
+                    drop(inner);
+                    self.notify();
+                    return;
+                }
+                if inner
+                    .machine
+                    .step(generation, meetings::Event::Retry)
+                    .is_err()
+                {
+                    inner.notice = Some(Notice::Busy);
+                    drop(inner);
+                    self.notify();
+                    return;
+                }
             }
             inner.cancel_notes();
             inner.processing = Some(cancel.clone());
@@ -2201,16 +2312,27 @@ impl Meetings {
     }
 
     /// Deletes a record and its audio. A failed cleanup says so; it never claims success.
-    pub fn delete(&self, id: &str) {
+    pub fn delete(&self, id: &str) -> bool {
         // Deleting the active draft during Retry could otherwise resurrect it at commit.
         let mut inner = self.lock();
         if inner.machine.state() == State::Processing || inner.scanning {
             inner.notice = Some(Notice::DeleteFailed);
             drop(inner);
             self.notify();
-            return;
+            return false;
         }
         let deleted = self.store.delete_meeting(id);
+        if let Err(error) = deleted {
+            tracing::warn!(%error, "the meeting record could not be deleted");
+            inner.notice = Some(Notice::DeleteFailed);
+            drop(inner);
+            self.notify();
+            return false;
+        }
+        if matches!(deleted, Ok(true)) {
+            self.content_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         let scratch = self.scratch.delete(id);
         if inner.selected.as_deref() == Some(id) {
             inner.cancel_notes();
@@ -2222,15 +2344,13 @@ impl Meetings {
         } else {
             Notice::DeleteFailed
         });
-        if let Err(error) = deleted {
-            tracing::warn!(%error, "the meeting record could not be deleted");
-        }
         if let Err(error) = scratch {
             tracing::warn!(%error, "the meeting audio could not be deleted");
         }
         drop(inner);
         self.reload_records();
         self.notify();
+        ok
     }
 
     /// Quitting: stop a live capture, keep what is usable, and fence processing.
@@ -2772,6 +2892,7 @@ fn finished_row(
         error,
         // Read back from the turns subselect; the row the writer passes holds no count.
         turns: 0,
+        content_revision: 0,
     }
 }
 
@@ -2796,6 +2917,7 @@ fn summary(row: &MeetingRow) -> Summary {
         language: row.language,
         model_id: row.model_id.clone(),
         turns: row.turns,
+        content_revision: row.content_revision,
         warnings: row.warnings.clone(),
         error: row.error,
     }

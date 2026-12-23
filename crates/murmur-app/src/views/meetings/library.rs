@@ -22,6 +22,7 @@ pub struct Library {
     pub full: bool,
     pub(super) handoff: super::handoff::Handoff,
     pub(super) marker_editor: super::markers::Editor,
+    pub(super) removal: super::removal::Selection,
 }
 
 #[derive(Default)]
@@ -45,9 +46,10 @@ impl Library {
     pub fn clear_private_forms(&mut self) {
         self.clear_handoff();
         self.marker_editor.clear();
+        self.removal = Default::default();
     }
 
-    fn invalidate(&mut self) {
+    pub fn invalidate(&mut self) {
         self.clear_private_forms();
         self.generation = self.generation.wrapping_add(1);
         self.results = Results::Recent;
@@ -111,7 +113,7 @@ impl Main {
     pub fn search_meetings(&mut self) {
         self.library.invalidate();
         let query = self.library.query.text.trim().to_owned();
-        if query.is_empty() || !self.shows_meetings_tab() {
+        if query.is_empty() || !self.shows_meetings_tab() || self.pending_meeting_removal {
             return;
         }
         let Some(meetings) = self.meetings().cloned() else {
@@ -119,9 +121,16 @@ impl Main {
         };
         let generation = self.library.generation;
         self.library.results = Results::Pending;
+        let epoch = meetings.content_epoch();
         self.run(
             move || meetings.search(&query).map_err(|_| ()),
-            move |main, result| main.library.accept(generation, result),
+            move |main, result| {
+                if !main.pending_meeting_removal
+                    && main.meetings().is_some_and(|m| m.content_epoch() == epoch)
+                {
+                    main.library.accept(generation, result);
+                }
+            },
         );
     }
 }
@@ -188,6 +197,7 @@ fn export_button(main: &Main, t: Tokens, summary: &Summary, format: ExportFormat
     let accessible_label = title.clone();
     let extension = format.extension();
     let id = summary.id.clone();
+    let revision = summary.content_revision;
     let stamp = local_time(summary.started_at_ms, "%Y-%m-%d-%H%M%S");
     ui::button_tx(
         t,
@@ -222,7 +232,15 @@ fn export_button(main: &Main, t: Tokens, summary: &Summary, format: ExportFormat
                     return;
                 };
                 main.run(
-                    move || meetings.export_transcript(&id, s.locale.tight(), format, &path),
+                    move || {
+                        meetings.export_selected_revision(
+                            &id,
+                            revision,
+                            s.locale.tight(),
+                            format,
+                            &path,
+                        )
+                    },
                     move |main, result| {
                         main.toast(match result {
                             Ok(()) => s.common.saved,

@@ -77,6 +77,36 @@ impl Meetings {
         format: ExportFormat,
         path: &Path,
     ) -> Result<(), ExportError> {
+        let revision = self
+            .store
+            .meeting(id)
+            .map_err(|_| ExportError::Unavailable)?
+            .ok_or(ExportError::Unavailable)?
+            .content_revision;
+        self.export_version(id, revision, false, japanese, format, path)
+    }
+
+    /// A native Save dialog is bound to the exact displayed transcript revision.
+    pub fn export_selected_revision(
+        &self,
+        id: &str,
+        revision: u32,
+        japanese: bool,
+        format: ExportFormat,
+        path: &Path,
+    ) -> Result<(), ExportError> {
+        self.export_version(id, revision, true, japanese, format, path)
+    }
+
+    fn export_version(
+        &self,
+        id: &str,
+        revision: u32,
+        selected: bool,
+        japanese: bool,
+        format: ExportFormat,
+        path: &Path,
+    ) -> Result<(), ExportError> {
         if !path.is_absolute()
             || !path
                 .extension()
@@ -92,7 +122,8 @@ impl Meetings {
             .meeting(id)
             .map_err(|_| ExportError::Unavailable)?
             .ok_or(ExportError::Unavailable)?;
-        if row.started_at_ms < cutoff(wall_now_ms())
+        if row.content_revision != revision
+            || row.started_at_ms < cutoff(wall_now_ms())
             || row.state == RecordState::Interrupted
             || row.turns == 0
         {
@@ -116,40 +147,35 @@ impl Meetings {
                     .ok_or(ExportError::Unavailable)?
             }
         };
-        if !self.lock().enabled
-            || row.started_at_ms < cutoff(wall_now_ms())
-            || self
-                .store
-                .meeting(id)
-                .map_err(|_| ExportError::Unavailable)?
-                .is_none()
-        {
-            return Err(ExportError::Unavailable);
-        }
-
-        // Atomically create only a fresh file. Never follow a final symlink or truncate a file
-        // that appeared after the chooser closed. The user may choose a synced directory.
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path).map_err(|error| match error.kind() {
-            ErrorKind::AlreadyExists => ExportError::NameTaken,
-            _ => ExportError::Write,
-        })?;
-        if file
-            .write_all(body.as_bytes())
-            .and_then(|()| file.sync_all())
-            .is_err()
-        {
-            // Best effort: clear the incomplete private copy via the descriptor we own.
-            // Never unlink a path that may have been replaced since the initial open.
-            let _ = file.set_len(0);
-            return Err(ExportError::Write);
-        }
-        Ok(())
+        self.publish(id, revision, selected, || write_export(path, &body))
+            .map_err(|_| ExportError::Unavailable)?
+            .ok_or(ExportError::Unavailable)?
     }
+}
+
+fn write_export(path: &Path, body: &str) -> Result<(), ExportError> {
+    // Atomically create only a fresh file. Never follow a final symlink or truncate a file
+    // that appeared after the chooser closed. The user may choose a synced directory.
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| match error.kind() {
+        ErrorKind::AlreadyExists => ExportError::NameTaken,
+        _ => ExportError::Write,
+    })?;
+    if file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all())
+        .is_err()
+    {
+        // Best effort: clear the incomplete private copy via the descriptor we own.
+        // Never unlink a path that may have been replaced since the initial open.
+        let _ = file.set_len(0);
+        return Err(ExportError::Write);
+    }
+    Ok(())
 }

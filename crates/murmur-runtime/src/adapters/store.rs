@@ -7,9 +7,9 @@
 //! Where: the file lives at `<app data dir>/murmur.db`; the controller calls `Store` after the paste (G9);
 //!        `crates/murmur-app`'s History view reads it through the shell's snapshot.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use murmur_core::Language;
@@ -123,6 +123,9 @@ const MIGRATIONS: &[&str] = &[
     );",
     // Migration 7: optional names for saved user bookmarks, never exported or used by AI.
     "ALTER TABLE meeting_markers ADD COLUMN label TEXT;",
+    // Migration 8: transcript mutations advance a monotonic revision, never renumber turns.
+    "ALTER TABLE meetings ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 0
+        CHECK(content_revision BETWEEN 0 AND 4294967295);",
 ];
 
 macro_rules! annotation_columns {
@@ -202,7 +205,7 @@ macro_rules! meeting_select_columns {
     () => {
         "id, schema_version, started_at_ms, ended_at_ms, duration_ms, title, state, \
          language, model_id, warnings, error, \
-         (SELECT COUNT(*) FROM meeting_turns t WHERE t.meeting_id = meetings.id)"
+         (SELECT COUNT(*) FROM meeting_turns t WHERE t.meeting_id = meetings.id), content_revision"
     };
 }
 
@@ -224,6 +227,7 @@ pub struct MeetingRow {
     pub error: Option<ErrorCode>,
     /// How many turns the record has (read from the subselect; 0 after an insert).
     pub turns: u32,
+    pub content_revision: u32,
 }
 
 impl std::fmt::Debug for MeetingRow {
@@ -397,6 +401,9 @@ impl From<rusqlite::Error> for StoreError {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    // Only in-process publication and explicit deletion of the same meeting contend.
+    // Weak entries are swept so retention or long-running use cannot grow this map forever.
+    meeting_gates: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
 
 impl Store {
@@ -420,6 +427,7 @@ impl Store {
         migrate(&mut conn, migrations)?;
         Ok(Store {
             conn: Mutex::new(conn),
+            meeting_gates: Mutex::new(HashMap::new()),
         })
     }
 
@@ -800,7 +808,23 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         if replace {
-            tx.execute("DELETE FROM meetings WHERE id = ?1", [&row.id])?;
+            // Retry may replace only an interrupted draft, never a final record. A first
+            // interrupted capture can create its draft; a final retry requires that draft
+            // still exist (no resurrection after deletion or retention).
+            let current: Option<(String, u32)> = tx
+                .query_row(
+                    "SELECT state, content_revision FROM meetings WHERE id = ?1",
+                    [&row.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match current {
+                Some((state, 0)) if state == RecordState::Interrupted.code() => {
+                    tx.execute("DELETE FROM meetings WHERE id = ?1", [&row.id])?;
+                }
+                None if row.state == RecordState::Interrupted => {}
+                _ => return Err(StoreError::BadValue("meetings.retry_target")),
+            }
         }
         Self::insert_meeting_on(&tx, row, turns)?;
         {
@@ -1025,8 +1049,127 @@ impl Store {
         Ok(out)
     }
 
+    /// A busy output is not allowed to block recording, settings or unrelated DB
+    /// operations. Try the per-meeting gate and report busy instead of waiting.
+    pub(crate) fn try_meeting_gate<T>(
+        &self,
+        id: &str,
+        job: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let gate = {
+            let mut gates = self
+                .meeting_gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            gates.retain(|_, gate| gate.strong_count() != 0);
+            if let Some(existing) = gates.get(id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let gate = Arc::new(Mutex::new(()));
+                gates.insert(id.to_owned(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        let Ok(guard) = gate.try_lock() else {
+            return Ok(None);
+        };
+        let result = job();
+        drop(guard);
+        result.map(Some)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_meeting_turns(
+        &self,
+        id: &str,
+        revision: u32,
+        ordinals: &[TurnId],
+        cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        self.try_meeting_gate(id, || {
+            self.remove_meeting_turns_under_gate(id, revision, ordinals, cutoff_ms)
+        })
+        .map(|value| value.unwrap_or(false))
+    }
+
+    /// One atomic mutation: expected revision, exact stable IDs, retained final record.
+    /// No compaction of ordinals, no shadow transcript, no stale quote set.
+    pub(crate) fn remove_meeting_turns_under_gate(
+        &self,
+        id: &str,
+        revision: u32,
+        ordinals: &[TurnId],
+        cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let Some(next) = revision.checked_add(1) else {
+            return Ok(false);
+        };
+        if ordinals.is_empty() || ordinals.iter().collect::<HashSet<_>>().len() != ordinals.len() {
+            return Ok(false);
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE meetings SET content_revision=?1 WHERE id=?2 AND content_revision=?3
+              AND started_at_ms >= ?4 AND state IN ('ready','partial')",
+            params![next, id, revision, cutoff_ms],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        for ordinal in ordinals {
+            if tx.execute(
+                "DELETE FROM meeting_turns WHERE meeting_id=?1 AND ordinal=?2",
+                params![id, ordinal.0],
+            )? != 1
+            {
+                return Ok(false);
+            }
+        }
+        tx.execute("DELETE FROM meeting_notes WHERE meeting_id=?1", [id])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Final revision/expiry check; keep the meeting gate, not a global DB lock,
+    /// during external IO. The gate is acquired before the runtime lock.
+    pub(crate) fn can_publish_meeting(
+        &self,
+        id: &str,
+        revision: u32,
+        cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM meetings WHERE id=?1 AND content_revision=?2
+              AND started_at_ms>=?3 AND state IN ('ready','partial'))",
+            params![id, revision, cutoff_ms],
+            |row| row.get(0),
+        )?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_meeting<T>(
+        &self,
+        id: &str,
+        revision: u32,
+        cutoff_ms: i64,
+        output: impl FnOnce() -> T,
+    ) -> Result<Option<T>, StoreError> {
+        self.try_meeting_gate(id, || {
+            Ok(self
+                .can_publish_meeting(id, revision, cutoff_ms)?
+                .then(output))
+        })
+        .map(Option::flatten)
+    }
+
     /// Deletes a record and its turns in one transaction. Returns whether a row existed.
     pub fn delete_meeting(&self, id: &str) -> Result<bool, StoreError> {
+        self.try_meeting_gate(id, || self.delete_meeting_under_gate(id))?
+            .ok_or(StoreError::BadValue("meetings.output_busy"))
+    }
+
+    fn delete_meeting_under_gate(&self, id: &str) -> Result<bool, StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM meeting_turns WHERE meeting_id = ?1", [id])?;
@@ -1276,6 +1419,7 @@ fn meeting_row(r: &Row<'_>) -> rusqlite::Result<Result<MeetingRow, StoreError>> 
         warnings,
         error,
         turns: u32::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
+        content_revision: r.get(12)?,
     }))
 }
 

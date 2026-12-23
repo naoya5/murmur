@@ -173,7 +173,13 @@ impl Job {
             return Err(Failure::Unavailable);
         }
         store
-            .save_notes(&self.id, &turns, &citations, &self.cancel)
+            .save_notes(
+                &self.id,
+                row.content_revision,
+                &turns,
+                &citations,
+                &self.cancel,
+            )
             .map_err(|_| Failure::Storage)
     }
 }

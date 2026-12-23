@@ -1196,6 +1196,7 @@ fn seed_meeting_with_markers(screen: &Screen, minutes: i64, markers: &[u64]) -> 
         warnings: Vec::new(),
         error: None,
         turns: 0,
+        content_revision: 0,
     };
     let turns = vec![
         murmur_runtime::adapters::store::TurnRow {
@@ -1232,7 +1233,8 @@ fn meeting_handoff_reviews_one_time_slice_and_never_copies_a_changed_excerpt() {
         let record = store.meeting(&first).unwrap().unwrap();
         let mut turns = store.meeting_turns(&first).unwrap();
         turns[1].text = "確認用の発言".into();
-        store.complete_meeting(&record, &turns).unwrap();
+        store.delete_meeting(&record.id).unwrap();
+        store.insert_meeting(&record, &turns).unwrap();
         screen.press("nav-meetings");
         screen.press("meetings-row-1");
         screen.press("meetings-handoff-open");
@@ -1269,7 +1271,8 @@ fn meeting_handoff_reviews_one_time_slice_and_never_copies_a_changed_excerpt() {
         assert!(!excerpt.contains("the local side"));
         assert!(!excerpt.contains("the remote side"));
         turns[1].text = "更新後の発言".into();
-        store.complete_meeting(&record, &turns).unwrap();
+        store.delete_meeting(&record.id).unwrap();
+        store.insert_meeting(&record, &turns).unwrap();
         screen.press("meetings-handoff-copy");
         assert!(!screen.has("meetings-handoff-copy"));
         assert!(
@@ -1675,7 +1678,8 @@ fn meetings_search_uses_the_ime_and_saves_only_after_the_dialog() {
     row.title = Some("Weekly".into());
     let mut turns = store.meeting_turns(&id).unwrap();
     turns[1].text = "次の開発の予定".to_owned();
-    store.complete_meeting(&row, &turns).unwrap();
+    store.delete_meeting(&row.id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
     seed_meeting(&screen, 3);
     screen.press("nav-meetings");
     screen.press("meetings-search");
@@ -1739,7 +1743,8 @@ fn meetings_subtitle_buttons_export_the_full_transcript_only_after_confirmation(
         let row = store.meeting(&id).unwrap().unwrap();
         let mut turns = store.meeting_turns(&id).unwrap();
         turns[1].text = "次の開発の予定".into();
-        store.complete_meeting(&row, &turns).unwrap();
+        store.delete_meeting(&row.id).unwrap();
+        store.insert_meeting(&row, &turns).unwrap();
         screen.press("nav-meetings");
         screen.press("meetings-search");
         screen.key(Key::Text("local".into()));
@@ -1916,7 +1921,8 @@ fn meeting_notes_with_models_classify_and_reopen_from_the_japanese_detail() {
     turns[0].text =
         "リリース日は金曜日に決定しました。田中さんが木曜日までに資料を作ります。".to_owned();
     turns[1].text = "予算はどうしますか？".to_owned();
-    store.complete_meeting(&row, &turns).unwrap();
+    store.delete_meeting(&row.id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
     screen.services.meetings().unwrap().reload();
     screen.update(|main| main.meetings_select(Some(id.clone())));
     screen.press("nav-meetings");
@@ -2327,7 +2333,8 @@ fn a_marker_reveals_the_correct_transcript_turn_even_with_search_filtering() {
             },
         })
         .collect();
-    store.complete_meeting(&row, &turns).unwrap();
+    store.delete_meeting(&row.id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
     screen.press("nav-meetings");
     screen.press("meetings-search");
     screen.rt.ime(Ime::Commit("開発".into()));
@@ -2455,6 +2462,129 @@ fn render_named_moments_preview() {
         write_png(&out.join(name), w, h, &target.read(&gpu.device)).unwrap();
         if !screen.has("meetings-marker-input") {
             screen.press("meetings-marker-name-1");
+        }
+    }
+}
+
+#[test]
+fn selected_utterance_removal_asks_first_and_rejects_old_rune_snapshots() {
+    use murmur_core::meetings::TurnId;
+    for japanese in [true, false] {
+        let mut screen = meetings_screen("remove-selected", true, japanese, (980.0, 1050.0));
+        let id = seed_meeting_with_markers(&screen, 5, &[3_500]);
+        let store = screen.services.store().clone();
+        let row = store.meeting(&id).unwrap().unwrap();
+        let mut turns = store.meeting_turns(&id).unwrap();
+        turns[1].text = "SECRET removal fixture".into();
+        turns.push(murmur_runtime::adapters::store::TurnRow {
+            ordinal: TurnId(11),
+            source: murmur_core::meetings::Source::Microphone,
+            start_frame: 80_000,
+            end_frame: 96_000,
+            text: "retained fixture".into(),
+        });
+        store.delete_meeting(&row.id).unwrap();
+        store.insert_meeting(&row, &turns).unwrap();
+        screen.services.meetings().unwrap().reload();
+        screen.press("nav-meetings");
+        screen.press("meetings-row-0");
+        let stale = screen.rt.state.snapshot().unwrap().meetings.clone();
+        screen.press("meetings-select-turns");
+        screen.press("meetings-select-turn-1");
+        screen.press("meetings-remove-turns");
+        assert!(screen.has("confirm-remove-meeting-turns"));
+        assert!(screen.text().contains(if japanese {
+            "元に戻せません"
+        } else {
+            "cannot be undone"
+        }));
+        screen.press("sheet-cancel");
+        assert_eq!(store.meeting_turns(&id).unwrap().len(), 3);
+        screen.press("meetings-remove-turns");
+        screen.press("sheet-confirm");
+        assert_eq!(store.meeting(&id).unwrap().unwrap().content_revision, 1);
+        let retained = store.meeting_turns(&id).unwrap();
+        assert_eq!(
+            retained.iter().map(|t| t.ordinal).collect::<Vec<_>>(),
+            [TurnId(0), TurnId(11)]
+        );
+        assert!(!screen.text().contains("SECRET removal fixture"));
+        assert!(screen.has("meetings-turn-11"));
+        screen.update(|main| main.apply_meetings(stale));
+        assert!(!screen.text().contains("SECRET removal fixture"));
+        assert!(screen.has("meetings-turn-11"));
+        // Selection of all surviving turns is not silently limited to one row.
+        screen.press("meetings-select-turns");
+        screen.press("meetings-select-turn-0");
+        screen.press("meetings-select-turn-11");
+        screen.press("meetings-remove-turns");
+        screen.press("sheet-confirm");
+        assert!(store.meeting_turns(&id).unwrap().is_empty());
+        assert_eq!(store.meeting(&id).unwrap().unwrap().content_revision, 2);
+        assert!(screen.text().contains(if japanese {
+            "保存済みの発言はすべて削除"
+        } else {
+            "All saved utterances were deleted"
+        }));
+        assert!(!screen.has("meetings-select-turns"));
+    }
+}
+
+#[test]
+fn a_save_dialog_open_before_removal_cannot_export_the_old_revision() {
+    use murmur_core::meetings::TurnId;
+    let mut screen = meetings_screen("stale-save-removal", true, false, (980.0, 900.0));
+    let id = seed_meeting(&screen, 5);
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    screen.press("meetings-export");
+    let dir = std::env::temp_dir().join(format!("murmur-stale-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("stale.md");
+    screen.update(|main| main.meetings_remove_turns(id.clone(), 0, vec![TurnId(1)]));
+    screen.rt.resolve_file_dialog(Some(path.clone())).unwrap();
+    screen.settle();
+    assert!(!path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires GPU; set MURMUR_PREVIEW_DIR to an existing directory"]
+fn render_utterance_removal_preview() {
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+    let out = std::path::PathBuf::from(
+        std::env::var_os("MURMUR_PREVIEW_DIR").expect("preview directory"),
+    );
+    let (w, h) = (980, 900);
+    let mut screen = meetings_screen("removal-preview", true, true, (w as f32, h as f32));
+    let id = seed_meeting_with_markers(&screen, 5, &[750]);
+    let store = screen.services.store().clone();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let mut turns = store.meeting_turns(&id).unwrap();
+    turns[0].text = "次回のデザインを確認します。".into();
+    turns[1].text = "この発言は共有前に削除する例です。".into();
+    store.delete_meeting(&row.id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    screen.press("meetings-select-turns");
+    screen.press("meetings-select-turn-1");
+    let gpu = Gpu::headless();
+    let target = Offscreen::new(&gpu.device, w, h);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    for name in [
+        "Murmur-Removal-Selected.png",
+        "Murmur-Removal-Confirm.png",
+        "Murmur-Removal-Done.png",
+    ] {
+        screen.settle();
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut screen.rt);
+        write_png(&out.join(name), w, h, &target.read(&gpu.device)).unwrap();
+        if name.contains("Selected") {
+            screen.press("meetings-remove-turns");
+        }
+        if name.contains("Confirm") {
+            screen.press("sheet-confirm");
         }
     }
 }
