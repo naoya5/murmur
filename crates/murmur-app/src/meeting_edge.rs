@@ -192,14 +192,17 @@ fn view(card: &Card, _: &mut Cx<Card>) -> El {
             .hit()
             .on_press(move |card: &mut Card| (card.open)(capture))
             .child(text("↗").font(type_::SMALL).color(t.ink2).a11y_hidden())
-            .child(
+            .child(if live.pause == PauseMode::Live {
                 row().items_center().gap(3.0).a11y_hidden().children(
                     [5.0, 9.0, 6.0]
                         .into_iter()
                         .map(|height| el().size(3.0, height).radius(radius::FULL).fill(signal))
                         .collect::<Vec<_>>(),
-                ),
-            )
+                )
+            } else {
+                // Distinct from the amber source-loss waveform, even without color.
+                text("Ⅱ").font(type_::SMALL).color(signal).a11y_hidden()
+            })
             .child(
                 text(clock)
                     .key("elapsed")

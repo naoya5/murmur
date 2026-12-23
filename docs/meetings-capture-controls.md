@@ -178,7 +178,7 @@ unacknowledged close interrupts instead of claiming successful resumption.
 The durable v2 reservation records both next source indices before either file is
 opened. Both initial durable resumed counts must be available and valid against
 the original host origin before one atomic manifest replacement admits them.
-Stop during a pending resume excludes unadmitted files. Recovery never infers
+Stop during a pending resume excludes unadmitted files. If Stop wins the race with the durable checkpoint publication, both new prefixes can be excluded together; never report a partial pair. Recovery never infers
 a reserved segment's audio from file length. A crash after atomic pair checkpoint
 recovers the admitted prefixes of both sources; it does not restart recording.
 Normal one-segment v1 captures remain unchanged. As before, old v1-only builds
@@ -191,7 +191,7 @@ duration is the last admitted sample, so a trailing pause does not add silence
 to the file. Bookmarks during the acknowledged pause keep absolute offsets and
 can remain unmatched to a turn; transition-time markers are temporarily disabled.
 The toolbar, status-item clock and edge indicator distinguish paused/transitional
-states; Stop stays available. Live preview remains disabled after the first
+states; Stop stays available. The bounded pending-operation wait can take up to forty seconds on a blocked device call; a timeout is not a close acknowledgement. Live preview remains disabled after the first
 capture-control action, with a visible explanation.
 
 No real audio devices, permission prompts, or signal playback are used in the
