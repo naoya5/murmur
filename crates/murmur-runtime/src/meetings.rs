@@ -157,6 +157,8 @@ pub struct Snapshot {
     pub pause_mode: PauseMode,
     pub pause_ready: bool,
     pub pause_epoch: u64,
+    /// Ordinary dictation holds the muted microphone reservation; resume is unavailable.
+    pub mic_dictation_active: bool,
     pub preview_blocked: bool,
     /// Completed recognition windows and the total for this run.
     pub progress: Option<(u32, u32)>,
@@ -203,7 +205,7 @@ struct Session {
     pause: PauseControl,
     mac: Option<SystemAudio>,
     manifest: Manifest,
-    /// Held while the capture is live: the microphone is not available to a dictation.
+    /// The meeting reservation survives a mute; a checked, muted state permits a dictation loan.
     lease: Option<Arc<MicLease>>,
     started_at: Instant,
     ticking: Arc<AtomicBool>,
@@ -229,7 +231,12 @@ impl Session {
                                 .as_ref()
                                 .is_some_and(|mac| mac.first_host_ns() != 0)))
             }
-            MicMode::Muted => self.lease.is_some() && self.manifest.can_reserve_mic(),
+            MicMode::Muted => {
+                self.lease
+                    .as_ref()
+                    .is_some_and(|lease| !lease.dictation_active())
+                    && self.manifest.can_reserve_mic()
+            }
             MicMode::Muting | MicMode::Resuming => false,
         }
     }
@@ -420,6 +427,9 @@ impl Meetings {
                 stop.store(true, Ordering::Release);
             }
             if !enabled && let Some(session) = inner.session.as_ref() {
+                if let Some(lease) = &session.lease {
+                    lease.revoke_dictation();
+                }
                 session.mic_control.cancel_pending();
                 session.pause.cancel();
                 if let Some(mic) = &session.mic {
@@ -635,6 +645,13 @@ impl Meetings {
                     inner.machine.source_state(*source) != meetings::SourceState::Failed
                 })
                 && inner.session.as_ref().is_some_and(Session::pause_ready),
+            mic_dictation_active: inner.session.as_ref().is_some_and(|session| {
+                session.mic_control.mode == MicMode::Muted
+                    && session
+                        .lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.dictation_active())
+            }),
             preview_blocked: inner
                 .session
                 .as_ref()
@@ -1169,6 +1186,15 @@ impl Meetings {
         if !session.pause_ready() || session.pause.epoch != epoch {
             return false;
         }
+        // Whole-source transitions never lend the reserved microphone. A child lease
+        // must not be active even if a stale view requested an all-source transition.
+        if !session
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.try_block_dictation())
+        {
+            return false;
+        }
         match (session.pause.mode, paused) {
             (PauseMode::Live, true) if session.prepare_mic_mute() => {
                 let (Some(mic), Some(mac)) = (session.mic.take(), session.mac.take()) else {
@@ -1396,8 +1422,8 @@ impl Meetings {
     }
 
     /// Explicit local microphone action bound to this recording UUID. A second
-    /// click during an in-flight operation has no effect. Never releases the
-    /// session's lease and never alters or reopens the Mac audio source.
+    /// click during an in-flight operation has no effect. The session retains its primary
+    /// reservation but may lend the closed microphone to ordinary dictation.
     pub fn set_mic_muted(&self, id: &str, muted: bool) -> bool {
         let mut inner = self.lock();
         if !inner.enabled
@@ -1411,6 +1437,8 @@ impl Meetings {
             return false;
         };
         if !session.mic_control_ready() {
+            drop(inner);
+            self.notify();
             return false;
         }
         match (session.mic_control.mode, muted) {
@@ -1433,6 +1461,16 @@ impl Meetings {
                 inner.levels[0] = 0.0;
             }
             (MicMode::Muted, false) => {
+                // An exclusive atomic transition prevents dictation from racing the reopen.
+                if !session
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.try_block_dictation())
+                {
+                    drop(inner);
+                    self.notify();
+                    return false;
+                }
                 // The ticker writes the durable reservation before queuing an open.
                 session.mic_control.mode = MicMode::Resuming;
             }
@@ -1501,11 +1539,26 @@ impl Meetings {
                         .map_err(|_| ErrorCode::Storage)?;
                     result?;
                     let mut inner = self.lock();
-                    if let Some(session) = inner
-                        .session
-                        .as_mut()
-                        .filter(|s| s.id == id && s.mic_control.mode == MicMode::Muting)
+                    if inner.enabled
+                        && inner.machine.state() == State::Recording
+                        && inner.machine.source_state(Source::Microphone)
+                            != meetings::SourceState::Failed
+                        && inner.machine.source_state(Source::MacAudio)
+                            != meetings::SourceState::Failed
+                        && let Some(session) = inner.session.as_mut().filter(|s| {
+                            s.id == id
+                                && s.pause.mode == PauseMode::Live
+                                && s.mic_control.mode == MicMode::Muting
+                        })
                     {
+                        // Only a confirmed microphone close and durable checkpoint may lend it.
+                        if !session
+                            .lease
+                            .as_ref()
+                            .is_some_and(|lease| lease.allow_dictation())
+                        {
+                            return Err(ErrorCode::Busy);
+                        }
                         session.mic_control.mode = MicMode::Muted;
                     }
                     return Ok(());
@@ -1774,6 +1827,9 @@ impl Meetings {
             }
             // Cancel before sealing, even if the blocking pool has not picked up the seal.
             if let Some(session) = inner.session.as_mut() {
+                if let Some(lease) = &session.lease {
+                    lease.revoke_dictation();
+                }
                 session.preview = None;
                 session.mic_control.cancel_pending();
                 session.pause.cancel();
