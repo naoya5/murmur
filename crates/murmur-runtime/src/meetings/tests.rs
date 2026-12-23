@@ -2069,7 +2069,9 @@ fn missing_pair_close_results_recover_both_initial_prefixes() {
     let root = temp_root("pair-timeout-recovery");
     let scratch = Scratch::new(root.join("meetings"));
     let id = uuid::Uuid::new_v4().to_string();
-    let manifest = draft(&scratch, &id, wall_now_ms(), 0);
+    let mut manifest = draft(&scratch, &id, wall_now_ms(), 0);
+    manifest.state = DraftState::Recording;
+    scratch.write_manifest(&manifest).unwrap();
     write_track(&scratch, &id, Source::Microphone, &[123; 160]);
     write_track(&scratch, &id, Source::MacAudio, &[456; 320]);
     let FinishOutcome::Draft { manifest, code } =
