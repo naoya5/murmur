@@ -1,17 +1,28 @@
-# Editor and OS noise
-node_modules
+# Local tooling and OS noise
+node_modules/
 *.local
 *.log
-
-# Rust
-/target/
-
-# Editors and OS
-.vscode/*
-!.vscode/extensions.json
-.idea
+.vscode/
+.idea/
+.fleet/
+*.code-workspace
 .DS_Store
 *.sw?
+
+# Local environment configuration (keep intentional, secret-free examples shareable).
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.sample
+!.env.*.sample
+!.env.template
+!.env.*.template
+.direnv/
+
+# Rust and local build outputs
+/target/
+/dist/
 
 # Local-only docs: the maintainer's planning notes, work tickets, internal reviews and
 # investigation logs. They stay on the maintainer's machine. Never `git add -f` them.
