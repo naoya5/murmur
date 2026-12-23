@@ -15,6 +15,8 @@ pub mod haas_model;
 pub mod haas_profile;
 pub mod hotkeys;
 pub mod image;
+#[cfg(all(test, target_os = "macos"))]
+mod import_audio;
 pub mod models;
 pub mod output;
 pub mod pointer;
