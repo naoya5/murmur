@@ -21,16 +21,19 @@
 
 ---
 
-Murmur は、話した言葉を Mac の GPU で文字にします。停止から貼り付けまで 1 秒もかかりません。
-アカウントもサブスクリプションも利用回数の制限もなく、音声も文字も Mac の外には出ません。
+Murmur は、話した言葉を Mac の中だけで文字にします。アカウント、サブスクリプション、利用回数の制限はありません。
+認識は端末内で行い、コピー・貼り付け・書き出し先は自分で選びます。待ち時間はモデル、端末、録音の長さ、
+モデルの読み込み状態によって変わります。
 
-- **日本語と英語。** 日本語は [Haas-ja-v1.0](https://huggingface.co/third-intelligence/Haas-ja-v1.0)、
-  英語は [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)。
-  どちらも [speech.cpp](https://github.com/nyosegawa/speech.cpp) で Metal の上で動きます。
+- **日本語と英語。** 対応端末での新規インストールでは、日本語の音声入力に
+  [Haas-ja-v1.5 Core ML](https://huggingface.co/third-intelligence/Haas-ja-v1.5-CoreML) を選択します。
+  [Haas-ja-v1.0](https://huggingface.co/third-intelligence/Haas-ja-v1.0) は従来モデルとして利用でき、
+  会議などの日本語認識にも使います。英語は [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
+  を [speech.cpp](https://github.com/nyosegawa/speech.cpp) と Metal で動かします。
 - **作業の邪魔をしない。** 録音中は小さなガラスのピルが出るだけです。入力中のアプリからフォーカスを
   奪いません。
-- **録音を失わない。** 結果はすべて Mac の中の履歴に残ります。録音のあとで何かが失敗しても音声は残り、
-  もう一度文字にできます。`Esc` で取り消し、3 秒以内にもう一度 `Esc` で取り消しを元に戻せます。
+- **ローカル履歴と復旧。** 結果は保存期間の設定に従って Mac の中に残ります。文字起こしに失敗した場合も、
+  保存できた音声があれば再試行できます。`Esc` で取り消し、3 秒以内にもう一度 `Esc` で取り消しを元に戻せます。
 - **言葉を覚える。** 辞書に「Claude Code」や「Tauri」のような名前や用語を登録できます。
   誤認識があれば、**履歴 > 辞書で修正** で実際に出た表記と正しい表記を入力して保存します。
   過去の履歴は変わらず、次回以降の音声入力に適用されます。編集内容を自動で学習することはありません。
@@ -56,9 +59,11 @@ Murmur は、話した言葉を Mac の GPU で文字にします。停止から
 
 ## 動作環境
 
-- macOS 14 Sonoma 以降
-- Apple シリコンの Mac (M1 以降)
-- 言語モデル 1 つにつき約 0.7 GB の空き容量
+- macOS 14 Sonoma 以降、Apple シリコンの Mac (M1 以降)
+- Haas-ja v1.5 と会議は macOS 15 以降。v1.5 には署名済みアプリ内の検証済み Core ML ヘルパーも必要です。
+  macOS 14 では従来の speech.cpp モデルを利用できます。
+- モデルごとの保存容量が必要です。Haas-ja v1.5 の取得には 5 GiB 以上の空き容量
+  (モデル 717 MB と処理用領域) が必要です。他のモデルは別途必要なものを取得します。
 
 ## インストール
 
@@ -69,7 +74,9 @@ Murmur は、話した言葉を Mac の GPU で文字にします。停止から
    下までスクロールして **このまま開く** をクリックします。これは最初の 1 回だけです。アプリ内の
    アップデートでは聞かれません。
 3. ようこそ画面が 4 つの手順を案内します。マイクの許可、アクセシビリティの許可、話す言語のモデルの
-   ダウンロード、試しの録音です。
+   ダウンロード、試しの録音です。対応端末の新規インストールでは日本語音声入力に Haas-ja v1.5 を選択します。
+   ダウンロードを押したときだけ v1.5 と Silero VAD を取得します。初期設定で従来のモデルに変更できます。
+   既存ユーザーの設定・モデル・選択はアップデートによって変更しません。
 
 Murmur は使う権限だけを、使う直前に求めます。
 
@@ -102,13 +109,39 @@ Murmur は使う権限だけを、使う直前に求めます。
 
 | モデル | 用途 | サイズ | ライセンス |
 |---|---|---|---|
-| Haas-ja-v1.0 (Q8_0) | 日本語 (既定) | 656 MB | Apache-2.0 |
+| Haas-ja-v1.5 (Core ML, int8) | 日本語の音声入力、対応新規インストールの既定 | 717 MB | Apache-2.0 |
+| Haas-ja-v1.0 (Q8_0) | 従来の日本語既定・会議・翻訳・アノテーション | 656 MB | Apache-2.0 |
 | Haas-ja-v1.0 Light (Q5_K) | 日本語、軽量版 | 428 MB | Apache-2.0 |
 | Parakeet TDT 0.6B v3 (Q8_0) | 英語 (既定) | 668 MB | CC-BY-4.0 |
 | Qwen3-ASR 0.6B (Q8_0) | 日本語と英語、任意 | 842 MB | Apache-2.0 |
 | Silero VAD v6.2 | 発話を見つけ、無音をモデルに渡さない | 1.2 MB | MIT |
 | Qwen3.5-2B (Q4_K_M) | 整形 (実験的) | 1.28 GB | Apache-2.0 |
 | LFM2-350M-ENJP-MT (Q4_K_M) | 翻訳 (実験的) | 229 MB | LFM Open License v1.0 |
+
+### Haas-ja v1.5 の日本語音声入力
+
+macOS 15 以降の Apple シリコン端末で、署名済みアプリに検証済みヘルパーが含まれる場合は、
+新規インストール時に v1.5 が選択されます。モデルは勝手に取得されません。
+**モデル** で Haas-ja v1.5 と音声検出モデル (Silero VAD) を必要に応じてダウンロードしてください。
+既存ユーザーは両方のモデルを取得後に **音声入力に Haas-ja v1.5 を使う** を選択できます。
+**従来の日本語モデルを使う** を選べば戻せます。v1.5 がない場合や読み込みに失敗した場合に、
+自動で v1.0 に切り替えることはありません。取得だけで保存済みの選択が変わることもありません。
+
+検証済みのエンジンを読み込むと、そのエンジンが対応する専用設定が表示されます。
+
+- Verbatim (原文、既定) と Intended (意図重視、つなぎ言葉の除去など)。結果は音声によって異なります。
+- ライブ処理 Off (既定)、Stream、Draft。Stream では Fast / Balanced / Stable の遅延プリセットを選択できます。
+  どの方式も停止後に文字を出力し、リアルタイム字幕ではありません。
+- Core ML の計算ユニット (CPU + GPU、CPU のみ、CPU + Neural Engine、自動) と日本語辞書のバイアス設定。
+  計算ユニットは使用を許す範囲であり、実際のアクセラレータの使用を保証するものではありません。
+  辞書のバイアスは単語を強制するものではありません。
+- 任意の話者フォーカス。本人の同意を得た 2〜20 秒の 16 kHz モノラル PCM16 WAV を明示的に選び、
+  端末内の音声プロファイルを作成・有効化・削除します。ライブ処理選択中でも停止後に処理され、
+  話者分離や会議には使いません。
+
+v1.5 は日本語音声入力専用です。会議・翻訳・画面アノテーションでは別に選んだ従来の日本語モデルを使用するため、
+これらを使う場合は従来モデルも取得してください。英語認識は従来通りです。
+ビルドと検証については [Core ML ヘルパーの説明 (英語)](tools/haas-coreml/README.md) を参照してください。
 
 ## 実験的な機能
 
@@ -143,6 +176,12 @@ Murmur は使う権限だけを、使う直前に求めます。
 マイクを開きます。通知音も含めて Mac で鳴る音とマイクの音を別々に録るため、ヘッドホンがおすすめです。
 確認に失敗したら、**システム設定 > プライバシーとセキュリティ** でシステムオーディオの収録を許可し、
 もう一度お試しください。
+
+録音中の会議画面には「要約」「メモ」「文字起こし」タブ、音源別メーター、コンパクト／拡大レイアウトがあります。
+ライブ字幕は録音ごとに任意で有効にする暫定表示で、停止後に最終文字起こしを確定します。
+会議中のメモを編集でき、保存済み会議のローカル要約から根拠の発言に移動できます。
+通話アプリを開いたときに会議画面を案内する任意設定もありますが、自動で録音は開始しません。
+保存された会議をタイトル・日付・発言から検索できます。
 
 会議画面が手前にないときは、メインディスプレイの右端に経過時間が表示されます。
 押すと録音中の会議に戻ります。過去の録音は表示せず、録音を止めると表示は消えます。
@@ -199,6 +238,7 @@ Murmur が保存するものは、すべて Mac の中にあります。
 |---|---|
 | 履歴、統計、設定 | `~/Library/Application Support/io.github.naoya5.murmur/` |
 | ダウンロードしたモデル | 同じフォルダの `models/` |
+| 任意の Haas 話者プロファイル | 明示的に作成したアプリ専用のローカルデータ |
 | 復旧のために残す、終わっていない録音の音声 | 同じフォルダの `spool/` |
 | 文字起こしが終わっていない会議の音声 | 同じフォルダの `meetings/` (自分のアカウントだけが読めます) |
 | 画面アノテーション | 同じフォルダの `annotations/` (自分のユーザーだけが読めます) |
@@ -213,7 +253,8 @@ Murmur が保存するものは、すべて Mac の中にあります。
 | Murmur を開けないと表示される | **システム設定 > プライバシーとセキュリティ** で **このまま開く** をクリックします ([インストール](#インストール) を参照)。 |
 | コピーはされるが貼り付けられない | **システム設定 > プライバシーとセキュリティ > アクセシビリティ** で Murmur を許可します。パスワード欄などのセキュアな入力欄は貼り付けを受け付けないので、自分で `Cmd + V` を押します。 |
 | 何も録音されない | **システム設定 > プライバシーとセキュリティ > マイク** で Murmur を許可し、設定で使うマイクを確認します。 |
-| 結果が失敗した | 履歴の画面を開きます。失敗した録音は音声が残っているので、もう一度文字にできます。 |
+| 日本語 v1.5 を利用できない | モデル画面で検証済み v1.5 と音声検出モデルを取得するか、従来の日本語モデルを明示的に選びます。macOS 15 以降と同梱ヘルパーが必要です。 |
+| 結果が失敗した | 履歴の画面を開き、保存済み音声があれば再試行できます。 |
 
 [バグを報告する](https://github.com/naoya5/murmur/issues/new/choose) ときは、ログが役に立ちます。
 ログに文字起こしの内容は入っていませんが、添付する前に中身を確認してください。
@@ -250,8 +291,18 @@ xcodebuild -downloadComponent MetalToolchain   # `xcrun metal --version` が失�
 bash scripts/build-sidecar.sh                  # 言語モデルの補助プロセス (整形、翻訳)
 bash scripts/check.sh                          # fmt、clippy、テスト、ガードレール
 cargo run -p murmur-app                        # アプリを起動
-bash scripts/bundle-macos.sh --dmg             # 署名済みの .app と .dmg
+bash scripts/bundle-macos.sh --dmg             # Core ML ヘルパーなしのローカル署名 .app / .dmg
 ```
+
+v1.5 対応ビルドでは検証済みヘルパーとライセンスを用意して同梱します。
+
+```sh
+bash tools/haas-coreml/build.sh target/sidecar/murmur-haas-coreml
+bash scripts/bundle-macos.sh --dmg --with-haas-coreml
+```
+
+ヘルパーには Apple シリコン/macOS 15 以降が必要です。配布版に同梱されますが、バンドルを作っていない
+開発実行では検証済み Core ML ルートを選択できません。
 
 署名、エンドツーエンドのテスト、プルリクエストの流れは [CONTRIBUTING.md](CONTRIBUTING.md) (英語) に
 あります。コードの地図は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (英語) です。
@@ -271,7 +322,7 @@ Murmur は [MIT ライセンス](LICENSE) です。次のものを同梱、ま�
 |---|---|
 | [speech.cpp](https://github.com/nyosegawa/speech.cpp) とその ggml のフォーク ([naoya5/speech.cpp](https://github.com/naoya5/speech.cpp) のフォークからビルド) | MIT |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) ([llama-cpp-2](https://crates.io/crates/llama-cpp-2) クレート経由) | MIT |
-| [Haas-ja-v1.0](https://huggingface.co/third-intelligence/Haas-ja-v1.0) (Third Intelligence) | Apache-2.0 |
+| [Haas-ja-v1.0](https://huggingface.co/third-intelligence/Haas-ja-v1.0) と [Haas-ja-v1.5 Core ML](https://huggingface.co/third-intelligence/Haas-ja-v1.5-CoreML) (Third Intelligence) | Apache-2.0 |
 | [parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (NVIDIA) | CC-BY-4.0 |
 | [Qwen3-ASR](https://huggingface.co/Qwen) (Qwen チーム、任意) | Apache-2.0 |
 | [Silero VAD](https://github.com/snakers4/silero-vad) (Silero Team) | MIT |

@@ -2348,3 +2348,103 @@ fn private_meeting_return_supersedes_the_quick_history_picker() {
     assert!(!screen.has("quick-history-picker"));
     assert!(screen.rt.state.meeting_records_hidden);
 }
+
+#[test]
+fn fresh_haas_onboarding_lists_only_the_selected_route_and_preserves_english() {
+    use murmur_core::catalog::VAD_MODEL;
+    use murmur_core::settings::HAAS_V15_COREML_ID;
+    use murmur_runtime::adapters::models::DownloadProgress;
+    for ui_language in [UiLanguage::Ja, UiLanguage::En] {
+        let mut settings = Settings {
+            ui_language,
+            ..Settings::default()
+        };
+        settings.haas_v15.dictation_enabled = true;
+        let mut screen = Screen::sized("fresh-haas-onboarding", settings, &[], (1000.0, 900.0));
+        screen.update(|main| {
+            main.onboarding.step = 2;
+            let snapshot = main.snapshot.as_mut().unwrap();
+            snapshot.haas_helper = true;
+            snapshot.haas_installed = false;
+            snapshot.haas_ready = false;
+        });
+        screen.settle();
+        assert!(screen.text().contains("Haas-ja-v1.5 (Core ML)"));
+        assert!(!screen.text().contains("Haas-ja-v1.0 (Q8_0)"));
+        assert!(screen.has("onboard-download"));
+        assert!(screen.has("onboard-use-legacy"));
+        screen.press("onboard-next");
+        assert_eq!(
+            screen.rt.state.onboarding.step, 2,
+            "missing model cannot advance automatically"
+        );
+        screen.update(|main| {
+            main.models.set_progress(
+                HAAS_V15_COREML_ID,
+                Some(DownloadProgress {
+                    received: 0,
+                    total: 717_035_892,
+                    bytes_per_sec: 0.0,
+                }),
+            )
+        });
+        screen.press("onboard-use-legacy");
+        assert!(
+            screen.services.settings().haas_v15.dictation_enabled,
+            "queued download locks route selection"
+        );
+        screen.update(|main| main.models.set_progress(HAAS_V15_COREML_ID, None));
+        let english = format!("segment-{}", screen.rt.state.t().common.english);
+        screen.press(&english);
+        assert_eq!(screen.services.settings().language, Language::En);
+        assert!(screen.services.settings().haas_v15.dictation_enabled);
+        assert!(!screen.text().contains("Haas-ja-v1.5 (Core ML)"));
+        assert!(screen.text().contains("Parakeet"));
+        let japanese = format!("segment-{}", screen.rt.state.t().common.japanese);
+        screen.press(&japanese);
+        screen.update(|main| {
+            let snapshot = main.snapshot.as_mut().unwrap();
+            snapshot.haas_helper = true;
+            snapshot.haas_installed = true;
+            snapshot.haas_ready = true;
+            snapshot
+                .models
+                .iter_mut()
+                .find(|info| info.entry.id == VAD_MODEL)
+                .unwrap()
+                .status
+                .installed = true;
+        });
+        screen.press("onboard-next");
+        assert_eq!(
+            screen.rt.state.onboarding.step, 3,
+            "verified model and VAD are sufficient"
+        );
+        screen.update(|main| main.onboarding.step = 2);
+        screen.press("onboard-use-legacy");
+        assert!(!screen.services.settings().haas_v15.dictation_enabled);
+        assert!(!screen.text().contains("Haas-ja-v1.5 (Core ML)"));
+        assert!(screen.text().contains("Haas-ja-v1.0"));
+    }
+}
+
+#[test]
+fn onboarding_with_missing_haas_helper_offers_explicit_legacy_choice() {
+    let mut settings = Settings {
+        ui_language: UiLanguage::Ja,
+        ..Settings::default()
+    };
+    settings.haas_v15.dictation_enabled = true;
+    let mut screen = Screen::sized("haas-onboarding-no-helper", settings, &[], (1000.0, 900.0));
+    screen.update(|main| {
+        main.onboarding.step = 2;
+        let snapshot = main.snapshot.as_mut().unwrap();
+        snapshot.haas_helper = false;
+        snapshot.haas_installed = false;
+    });
+    assert!(screen.has("onboard-haas-scope"));
+    assert!(screen.text().contains("検証済みエンジンが利用できません"));
+    screen.press("onboard-use-legacy");
+    assert!(!screen.services.settings().haas_v15.dictation_enabled);
+    assert!(screen.text().contains("Haas-ja-v1.0"));
+}

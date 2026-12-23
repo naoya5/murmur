@@ -94,7 +94,21 @@ impl PrivacyPane {
 /// bundle floor stays 14.0. Nothing here resolves a symbol: the check is the CPU and the running
 /// system version, so an older Mac never loads the tap path.
 pub fn meetings_supported() -> bool {
-    cfg!(target_arch = "aarch64") && macos_major_version() >= 15
+    macos15_apple_silicon(cfg!(target_arch = "aarch64"), macos_major_version())
+}
+
+fn macos15_apple_silicon(apple_silicon: bool, major: u32) -> bool {
+    apple_silicon && major >= 15
+}
+
+#[cfg(test)]
+#[test]
+fn coreml_and_meetings_platform_floor_is_apple_silicon_macos15() {
+    assert!(!macos15_apple_silicon(true, 14));
+    assert!(!macos15_apple_silicon(false, 15));
+    assert!(!macos15_apple_silicon(false, 26));
+    assert!(macos15_apple_silicon(true, 15));
+    assert!(macos15_apple_silicon(true, 26));
 }
 
 /// The running macOS major version (11 and later report their marketing major).

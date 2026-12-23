@@ -85,6 +85,18 @@ fn support_dir(folder: &str) -> Result<PathBuf, String> {
     Ok(home.join("Library").join(folder).join(BUNDLE_ID))
 }
 
+/// A fresh installation must have the same verified helper and platform
+/// support as an explicit model installation; no model is fetched here.
+pub fn haas_platform_helper_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::macos::meetings_supported()
+            && crate::adapters::haas_model::bundled_helper().is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 pub struct App {
     #[cfg(target_os = "macos")]
     haas_focus: crate::haas_focus::FocusManager,
@@ -215,17 +227,9 @@ impl App {
         Some((model, vad))
     }
 
-    /// Check the opt-in helper once from a blocking settings/view task.
+    /// Check the helper once from a blocking settings/view task.
     pub fn haas_helper_available(&self) -> bool {
-        *self.haas_helper.get_or_init(|| {
-            #[cfg(target_os = "macos")]
-            {
-                crate::platform::macos::meetings_supported()
-                    && crate::adapters::haas_model::bundled_helper().is_some()
-            }
-            #[cfg(not(target_os = "macos"))]
-            false
-        })
+        *self.haas_helper.get_or_init(haas_platform_helper_available)
     }
 
     fn haas_model_path(&self) -> Option<&PathBuf> {
@@ -373,9 +377,21 @@ impl App {
 
     /// Performs startup readiness off the UI thread when this route was selected.
     pub fn prepare_haas_dictation(&self) {
-        if self.settings().haas_v15.dictation_enabled
+        let settings = self.settings();
+        if settings.haas_v15.dictation_enabled
+            && settings.language == Language::Ja
             && self.check_haas_dictation()
             && let Some((model, vad)) = self.dictation_model_specs(Language::Ja, true)
+            && self.inference.loaded_model() != Some(model.entry.id)
+        {
+            self.inference.preload(model, vad);
+        }
+    }
+
+    /// Preload only the route selected for ordinary dictation. Legacy callers
+    /// (Meetings, translation, annotations) keep using model_specs separately.
+    pub fn ensure_dictation_model_loaded(&self, language: Language, use_haas: bool) {
+        if let Some((model, vad)) = self.dictation_model_specs(language, use_haas)
             && self.inference.loaded_model() != Some(model.entry.id)
         {
             self.inference.preload(model, vad);

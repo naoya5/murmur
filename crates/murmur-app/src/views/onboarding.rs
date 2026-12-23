@@ -13,7 +13,7 @@
 
 use murmur_core::Language;
 use murmur_core::catalog::VAD_MODEL;
-use murmur_core::settings::Settings;
+use murmur_core::settings::{HAAS_V15_COREML_ID, Settings};
 use murmur_runtime::adapters::models::ModelStatus;
 use murmur_runtime::platform::macos::Permission;
 use rune::{El, col, el, row, text};
@@ -24,7 +24,6 @@ use crate::hotkey::display_accelerator;
 use crate::main_window::Main;
 use crate::theme::{Tokens, radius, space, text as type_};
 use crate::ui;
-use crate::views::ModelInfo;
 
 /// How many steps the guide has.
 pub const STEPS: usize = 4;
@@ -309,11 +308,13 @@ fn model_step(main: &Main, t: Tokens) -> El {
     let needed = needed_models(main);
     let installed = needed
         .iter()
-        .all(|(_, status)| status.is_some_and(|status| status.installed))
+        .all(|(_, status)| status.as_ref().is_some_and(|status| status.installed))
         && needed.len() == 2;
-    let downloading = needed
-        .iter()
-        .any(|(_, status)| status.is_some_and(|status| status.downloading.is_some()));
+    let downloading = needed.iter().any(|(_, status)| {
+        status
+            .as_ref()
+            .is_some_and(|status| status.downloading.is_some())
+    });
     let mut column = col()
         .key("onboard-model")
         .w_full()
@@ -360,6 +361,47 @@ fn model_step(main: &Main, t: Tokens) -> El {
                 },
             )),
     );
+    let haas_selected = language == Language::Ja && settings.haas_v15.dictation_enabled;
+    let haas_available = main.snapshot().is_some_and(|s| s.haas_helper);
+    if haas_selected {
+        let note = if !haas_available {
+            if ja {
+                "Haas-ja v1.5 の検証済みエンジンが利用できません。従来のモデルを選ぶか、対応版をインストールしてください。"
+            } else {
+                "The verified Haas-ja v1.5 helper is unavailable. Choose the legacy model or install a compatible build."
+            }
+        } else if ja {
+            "日本語の音声入力は Haas-ja v1.5 です。空き容量は5 GiB以上必要です。会議・翻訳・画面アノテーションには別途従来のモデルが必要です。"
+        } else {
+            "Haas-ja v1.5 is selected for dictation. At least 5 GiB free is required. Meetings, translation and annotations need the separate legacy model."
+        };
+        column = column.child(
+            text(note)
+                .key("onboard-haas-scope")
+                .font(type_::SMALL)
+                .color(t.ink2)
+                .align(rune::Align::Center)
+                .wrap()
+                .max_w(460.0),
+        );
+        column = column.child(ui::button(
+            t,
+            "onboard-use-legacy",
+            if ja {
+                "従来の日本語モデルを使う"
+            } else {
+                "Use other Japanese model"
+            },
+            false,
+            downloading,
+            |main: &mut Main| {
+                main.save(|settings| {
+                    settings.haas_v15.dictation_enabled = false;
+                    settings.haas_v15.focus_enabled = false;
+                })
+            },
+        ));
+    }
     let mut rows = col()
         .key("onboard-model-rows")
         .w_full()
@@ -395,19 +437,22 @@ fn model_step(main: &Main, t: Tokens) -> El {
                     .child(ui::badge(
                         t,
                         format!("onboard-model-state-{entry_index}"),
-                        if status.is_some_and(|status| status.installed) {
+                        if status.as_ref().is_some_and(|status| status.installed) {
                             s.models.installed
                         } else {
                             s.models.not_installed
                         },
-                        if status.is_some_and(|status| status.installed) {
+                        if status.as_ref().is_some_and(|status| status.installed) {
                             crate::theme::Tone::Ok
                         } else {
                             crate::theme::Tone::Default
                         },
                     )),
             );
-        if let Some(progress) = status.and_then(|status| status.downloading.as_ref()) {
+        if let Some(progress) = status
+            .as_ref()
+            .and_then(|status| status.downloading.as_ref())
+        {
             let fraction = if progress.total > 0 {
                 progress.received as f32 / progress.total as f32
             } else {
@@ -449,7 +494,7 @@ fn model_step(main: &Main, t: Tokens) -> El {
     } else {
         let ids: Vec<String> = needed
             .iter()
-            .filter(|(_, status)| !status.is_some_and(|status| status.installed))
+            .filter(|(_, status)| !status.as_ref().is_some_and(|status| status.installed))
             .map(|(entry, _)| entry.id.to_owned())
             .collect();
         column = column.child(ui::button(
@@ -461,7 +506,7 @@ fn model_step(main: &Main, t: Tokens) -> El {
                 s.onboarding.download_all
             },
             true,
-            downloading,
+            downloading || (haas_selected && !haas_available),
             move |main: &mut Main| {
                 for id in &ids {
                     main.download_model(id.clone());
@@ -470,10 +515,19 @@ fn model_step(main: &Main, t: Tokens) -> El {
         ));
         let errors: Vec<String> = needed
             .iter()
-            .filter_map(|(_, status)| status.and_then(|status| status.error.clone()))
+            .filter_map(|(entry, status)| {
+                main.models.errors.get(entry.id).cloned().or_else(|| {
+                    status.as_ref().and_then(|status| {
+                        status
+                            .error
+                            .as_ref()
+                            .map(|error| main.download_error(error))
+                    })
+                })
+            })
             .collect();
         if let Some(error) = errors.first() {
-            column = column.child(ui::error_text(t, main.download_error(error)));
+            column = column.child(ui::error_text(t, error.clone()));
         }
     }
     column
@@ -484,12 +538,39 @@ fn needed_models(
     main: &Main,
 ) -> Vec<(
     &'static murmur_core::catalog::ModelEntry,
-    Option<&ModelStatus>,
+    Option<ModelStatus>,
 )> {
     let language = main.settings().language;
-    let want = [main.settings().models.for_language(language), VAD_MODEL];
+    let use_haas = language == Language::Ja && main.settings().haas_v15.dictation_enabled;
+    let want = [
+        if use_haas {
+            HAAS_V15_COREML_ID
+        } else {
+            main.settings().models.for_language(language)
+        },
+        VAD_MODEL,
+    ];
     let mut out = Vec::new();
     for id in want {
+        if id == HAAS_V15_COREML_ID {
+            #[cfg(target_os = "macos")]
+            {
+                let entry = &murmur_runtime::adapters::haas_engine::EXPERIMENTAL_MODEL;
+                let status = main.snapshot().map(|snapshot| ModelStatus {
+                    id: id.to_owned(),
+                    installed: snapshot.haas_helper && snapshot.haas_installed,
+                    downloading: main
+                        .models
+                        .progress
+                        .get(id)
+                        .cloned()
+                        .or_else(|| snapshot.haas_progress.clone()),
+                    error: main.models.errors.get(id).cloned(),
+                });
+                out.push((entry, status));
+            }
+            continue;
+        }
         let Some(entry) = murmur_core::catalog::find(id) else {
             continue;
         };
@@ -498,7 +579,13 @@ fn needed_models(
                 .models
                 .iter()
                 .find(|info| info.entry.id == entry.id)
-                .map(|info: &ModelInfo| &info.status)
+                .map(|info| {
+                    let mut status = info.status.clone();
+                    if let Some(progress) = main.models.progress.get(id) {
+                        status.downloading = Some(progress.clone());
+                    }
+                    status
+                })
         });
         out.push((entry, status));
     }
@@ -597,7 +684,7 @@ fn footer(main: &Main, t: Tokens) -> El {
             !(needed.len() == 2
                 && needed
                     .iter()
-                    .all(|(_, status)| status.is_some_and(|status| status.installed)))
+                    .all(|(_, status)| status.as_ref().is_some_and(|status| status.installed)))
         }
         _ => false,
     };
