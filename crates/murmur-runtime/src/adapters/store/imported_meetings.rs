@@ -201,17 +201,27 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn list_imports(
         &self,
         cutoff: i64,
         limit: u32,
     ) -> Result<Vec<ImportSummary>, StoreError> {
+        self.list_import_page(cutoff, limit, 0)
+    }
+
+    pub(crate) fn list_import_page(
+        &self,
+        cutoff: i64,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<ImportSummary>, StoreError> {
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM imported_meetings WHERE created_at_ms>=?1
-             ORDER BY created_at_ms DESC,id DESC LIMIT ?2"
+             ORDER BY created_at_ms DESC,id DESC LIMIT ?2 OFFSET ?3"
         ))?;
-        let rows = stmt.query_map(params![cutoff, limit], decode_summary)?;
+        let rows = stmt.query_map(params![cutoff, limit, offset], decode_summary)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row??);
