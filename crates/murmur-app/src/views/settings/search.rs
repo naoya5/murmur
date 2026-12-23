@@ -383,7 +383,7 @@ fn destination(main: &Main, entry: Entry) -> &'static str {
 fn jump(main: &mut Main, tx: &mut Tx, entry: Entry) {
     let key = destination(main, entry);
     main.settings_ui.search.close();
-    main.settings_ui.tab = entry.tab;
+    main.settings_ui.select_tab(entry.tab);
     tx.scroll_into_view_in("settings-tab-panel", key);
     tx.focus(
         if key == "settings-meetings-export-folder" {

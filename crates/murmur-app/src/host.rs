@@ -146,7 +146,8 @@ impl RuneHost {
         main.open();
         main.update(|main: &mut Main, _tx| {
             // The About tab first, so the check's answer shows where the button was pressed.
-            main.settings_ui.tab = crate::views::settings::SettingsTab::About;
+            main.settings_ui
+                .select_tab(crate::views::settings::SettingsTab::About);
             main.set_tab(crate::main_window::Tab::Settings);
             main.check_updates();
         });

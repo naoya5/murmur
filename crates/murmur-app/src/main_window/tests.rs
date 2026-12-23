@@ -24,6 +24,8 @@ use crate::i18n;
 use crate::tests::{Scratch, app_on_scratch};
 
 mod desktop;
+#[cfg(target_os = "macos")]
+mod profile_picker;
 
 /// The runtime port, with no shell behind it: every notification and window operation is a no-op.
 struct SilentHost;
