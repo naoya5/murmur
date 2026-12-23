@@ -1,4 +1,4 @@
-//! Decode experiment, built only by the test target until import storage/UX are designed.
+//! The local audio-file decoder. The import worker owns consent and publication.
 //!
 //! No device, permission request, process launch, original-file write, model or user data.
 //! The caller owns an uncommitted, bounded scratch sink and may publish it only on Ok.
@@ -30,7 +30,7 @@ const AAC: u32 = u32::from_be_bytes(*b"aac ");
 const ALAC: u32 = u32::from_be_bytes(*b"alac");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DecodeError {
+pub(crate) enum DecodeError {
     NotLocalFile,
     Changed,
     InvalidFormat,
@@ -44,7 +44,7 @@ enum DecodeError {
 }
 
 #[derive(Clone, Copy)]
-struct Limits {
+pub(crate) struct Limits {
     bytes: u64,
     frames: u64,
     time: Duration,
@@ -141,7 +141,16 @@ fn require_local_mount(file: &File) -> Result<(), DecodeError> {
     Ok(())
 }
 
-fn open_local(path: &Path, max_bytes: u64) -> Result<(File, Stamp), DecodeError> {
+/// Metadata-only identity pin made by an explicitly chosen local-file URL,
+/// before the user's processing confirmation. Keeping the event FD alive
+/// prevents reuse of the inode. No source bytes are read here.
+pub(crate) struct Selection {
+    path: std::path::PathBuf,
+    event: File,
+    before: Stamp,
+}
+
+pub(crate) fn inspect(path: &Path) -> Result<Selection, DecodeError> {
     if !path.is_absolute()
         || path
             .components()
@@ -149,10 +158,7 @@ fn open_local(path: &Path, max_bytes: u64) -> Result<(File, Stamp), DecodeError>
     {
         return Err(DecodeError::NotLocalFile);
     }
-    // O_NOFOLLOW_ANY refuses symlinks even in parent components. O_EVTONLY lets
-    // us reject directories, special files and remote mounts before reading data.
-    // Both opens are read-only, nonblocking, CLOEXEC. The second must be the same
-    // unchanged inode. From this point the codec receives this FD, never a path.
+    let _policy = NoMaterialization::enter()?;
     let flags = libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_CLOEXEC;
     let event = OpenOptions::new()
         .read(true)
@@ -164,19 +170,43 @@ fn open_local(path: &Path, max_bytes: u64) -> Result<(File, Stamp), DecodeError>
     if before.size == 0 {
         return Err(DecodeError::InvalidLength);
     }
+    if before.size > MAX_INPUT_BYTES {
+        return Err(DecodeError::Limit);
+    }
+    Ok(Selection {
+        path: path.to_owned(),
+        event,
+        before,
+    })
+}
+
+fn open_selected(selection: &Selection, max_bytes: u64) -> Result<(File, Stamp), DecodeError> {
+    let before = selection.before;
     if before.size > max_bytes.min(MAX_INPUT_BYTES) {
         return Err(DecodeError::Limit);
     }
+    if stamp(&selection.event)? != before {
+        return Err(DecodeError::Changed);
+    }
+    // A user-selected path may have been replaced while the confirmation
+    // was visible. Open read-only and prove the descriptor is the same
+    // unchanged object BEFORE handing bytes to native callbacks.
+    let flags = libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK | libc::O_CLOEXEC;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(flags)
-        .open(path)
+        .open(&selection.path)
         .map_err(|_| DecodeError::NotLocalFile)?;
     require_local_mount(&file)?;
     if stamp(&file)? != before {
         return Err(DecodeError::Changed);
     }
     Ok((file, before))
+}
+
+#[cfg(test)]
+fn open_local(path: &Path, max_bytes: u64) -> Result<(File, Stamp), DecodeError> {
+    open_selected(&inspect(path)?, max_bytes)
 }
 
 struct Input<'a> {
@@ -448,8 +478,8 @@ fn check_status(input: &Input<'_>, status: i32) -> Result<(), DecodeError> {
 /// Synchronously deliver bounded chunks of mixed mono signed PCM, 16 kHz.
 /// On *any* Err the caller must discard the whole uncommitted sink.
 /// No native output or source metadata/path survives this call.
-fn decode(
-    path: &Path,
+pub(crate) fn decode_selected(
+    selection: &Selection,
     limits: Limits,
     cancelled: &AtomicBool,
     mut sink: impl FnMut(&[i16]) -> Result<(), DecodeError>,
@@ -468,7 +498,7 @@ fn decode(
     }
 
     let _policy = NoMaterialization::enter()?;
-    let (file, before) = open_local(path, limits.bytes)?;
+    let (file, before) = open_selected(selection, limits.bytes)?;
     let input = Input {
         file,
         before,
@@ -663,6 +693,20 @@ fn decode(
     drop(native);
     input.check()?;
     Ok(total)
+}
+
+#[cfg(test)]
+fn decode(
+    path: &Path,
+    limits: Limits,
+    cancelled: &AtomicBool,
+    sink: impl FnMut(&[i16]) -> Result<(), DecodeError>,
+) -> Result<u64, DecodeError> {
+    // A test-only explicit path selection, without the UI.
+    if cancelled.load(Ordering::Acquire) {
+        return Err(DecodeError::Cancelled);
+    }
+    decode_selected(&inspect(path)?, limits, cancelled, sink)
 }
 
 #[cfg(test)]

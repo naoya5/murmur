@@ -1,10 +1,9 @@
 # Meetings: local audio import decoder experiment
 
-This PR is only a **macOS test-target experiment**. It does not add an import
+PR #56 was a **macOS test-target experiment**. It does not add an import
 button, recording permission, live-capture route, transcript, database
 migration, file watcher, model request, persistence, CLI/MCP access or
-production code path. Do not activate the module until the import workflow,
-storage identity and explicit user-confirmation design are implemented.
+production code path. The subsequent worker PR uses this boundary with explicit consent, anonymous scratch, and origin-separated storage. The UI is added separately.
 
 ## Proposed decoder boundary
 

@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::meeting_scratch::MAX_MARKERS;
 
+mod imported_meetings;
 mod meeting_notes;
+pub use imported_meetings::{ImportDetail, ImportId, ImportSummary, ImportTurn};
+pub(crate) use imported_meetings::{MAX_IMPORT_TURNS, import_title};
 
 /// Append-only. Index N holds the SQL that takes `user_version` N to N + 1. Never edit a shipped entry.
 const MIGRATIONS: &[&str] = &[
@@ -126,6 +129,24 @@ const MIGRATIONS: &[&str] = &[
     // Migration 8: transcript mutations advance a monotonic revision, never renumber turns.
     "ALTER TABLE meetings ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 0
         CHECK(content_revision BETWEEN 0 AND 4294967295);",
+    // Migration 9: imported audio is a different origin, never a third capture source.
+    // Do NOT add these tables to the CLI/MCP read allowlist.
+    "CREATE TABLE imported_meetings (
+        id TEXT PRIMARY KEY,
+        created_at_ms INTEGER NOT NULL,
+        duration_frames INTEGER NOT NULL CHECK(duration_frames BETWEEN 1 AND 57600000),
+        title TEXT,
+        language TEXT NOT NULL
+    );
+    CREATE INDEX idx_imported_meetings_created ON imported_meetings(created_at_ms DESC);
+    CREATE TABLE imported_turns (
+        import_id TEXT NOT NULL REFERENCES imported_meetings(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 4294967295),
+        start_frame INTEGER NOT NULL CHECK(start_frame >= 0),
+        end_frame INTEGER NOT NULL CHECK(end_frame > start_frame),
+        text TEXT NOT NULL,
+        PRIMARY KEY(import_id,ordinal)
+    );",
 ];
 
 macro_rules! annotation_columns {

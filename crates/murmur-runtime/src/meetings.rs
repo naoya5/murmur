@@ -59,6 +59,8 @@ use pause_control::{PairJob, PairResult, PauseControl, record_mac_stop};
 mod mic_control;
 pub use mic_control::MicMode;
 use mic_control::{MicControl, MicJob, MicResult, record_mic_stop, track_info, trim_gaps};
+mod imported;
+pub use imported::{ImportError, ImportSelection, ImportStatus, ImportView};
 mod preview;
 pub use preview::{Caption, PreviewSnapshot};
 
@@ -170,6 +172,10 @@ pub struct Snapshot {
     pub notice: Option<Notice>,
     /// Interrupted drafts the enabled startup scan found.
     pub interrupted: u32,
+    /// Imported file work is separate from the microphone state machine.
+    pub import_status: ImportStatus,
+    pub import_epoch: u64,
+    pub import_job_id: Option<crate::adapters::store::ImportId>,
 }
 
 /// One record's final turns, for the details pane.
@@ -303,6 +309,7 @@ struct Inner {
     processing: Option<CancelToken>,
     worker: Option<JoinHandle<()>>,
     notes: Option<notes::Attempt>,
+    imports: imported::State,
 }
 
 /// The Meetings feature's single owner.
@@ -350,6 +357,7 @@ impl Meetings {
                 processing: None,
                 worker: None,
                 notes: None,
+                imports: imported::State::default(),
             }),
             app,
             scratch: Scratch::new(root),
@@ -406,7 +414,10 @@ impl Meetings {
     /// No transcript or recording list to clone on a focus check.
     pub fn can_suggest(&self) -> bool {
         let inner = self.lock();
-        inner.enabled && inner.supported && inner.machine.state().accepts_start()
+        inner.enabled
+            && inner.supported
+            && inner.machine.state().accepts_start()
+            && !inner.imports.busy()
     }
 
     pub fn supported(&self) -> bool {
@@ -423,6 +434,9 @@ impl Meetings {
                 return;
             }
             inner.enabled = enabled;
+            if !enabled {
+                inner.imports.disabled();
+            }
             if !enabled && let Some((_, stop)) = inner.opening_mic.take() {
                 stop.store(true, Ordering::Release);
             }
@@ -513,7 +527,11 @@ impl Meetings {
         };
         {
             let mut inner = self.lock();
-            if !inner.enabled || inner.scanning || !inner.machine.state().accepts_start() {
+            if !inner.enabled
+                || inner.scanning
+                || !inner.machine.state().accepts_start()
+                || inner.imports.busy()
+            {
                 return;
             }
             // Recovery must never mistake a just-created capture for a process exit.
@@ -522,7 +540,11 @@ impl Meetings {
         let store = Arc::clone(&self.store);
         let scratch = self.scratch.clone();
         let _job = task::spawn_blocking(move || {
-            scan_drafts(&store, &scratch, wall_now_ms());
+            let import_changed = scan_drafts(&store, &scratch, wall_now_ms());
+            if import_changed {
+                let mut inner = arc.lock();
+                inner.imports.epoch = inner.imports.epoch.wrapping_add(1);
+            }
             if arc.lock().enabled {
                 arc.reload_records();
             }
@@ -667,6 +689,9 @@ impl Meetings {
             selected: inner.selected.clone(),
             notice: inner.notice,
             interrupted: inner.interrupted,
+            import_status: inner.imports.status.clone(),
+            import_epoch: inner.imports.epoch,
+            import_job_id: inner.imports.job_id(),
         }
     }
 
@@ -911,7 +936,11 @@ impl Meetings {
             self.notify();
             return;
         }
-        if !inner.enabled || inner.scanning || !inner.machine.state().accepts_start() {
+        if !inner.enabled
+            || inner.scanning
+            || !inner.machine.state().accepts_start()
+            || inner.imports.busy()
+        {
             inner.notice = Some(Notice::Busy);
             drop(inner);
             self.notify();
@@ -2106,7 +2135,11 @@ impl Meetings {
         let inference = app.inference().clone();
         let (generation, pipeline) = {
             let mut inner = self.lock();
-            if !inner.enabled || inner.scanning || inner.processing.is_some() {
+            if !inner.enabled
+                || inner.scanning
+                || inner.processing.is_some()
+                || inner.imports.busy()
+            {
                 return;
             }
             let generation = inner.machine.generation();
@@ -2642,6 +2675,48 @@ fn process(
     })
 }
 
+/// One admitted window: live-meeting and imported-file recognition share the
+/// exact local model/VAD request, dictionary, span, and formatting semantics.
+fn recognize_window(
+    window: &[f32],
+    pipeline: &Pipeline,
+    cancel: &CancelToken,
+    recognize: &mut impl FnMut(
+        MeetingWindowRequest,
+    ) -> Result<Option<MeetingWindowText>, InferenceError>,
+) -> Result<Option<(Range<usize>, String)>, ErrorCode> {
+    let request = MeetingWindowRequest {
+        pcm: window.to_vec(),
+        language: pipeline.language,
+        model: pipeline.model.clone(),
+        vad: pipeline.vad.clone(),
+        vocabulary: Arc::clone(&pipeline.vocabulary),
+        cancel: cancel.clone(),
+        deadline: WINDOW_TIMEOUT,
+    };
+    match recognize(request) {
+        Ok(Some(window)) => {
+            let opts = FormatOptions {
+                remove_fillers: pipeline.remove_fillers,
+                add_final_punctuation: pipeline.final_punctuation,
+                apply_dictionary: pipeline.apply_dictionary,
+            };
+            let formatted = murmur_core::text::format(
+                &window.raw.text,
+                pipeline.language,
+                &opts,
+                &pipeline.dictionary,
+            );
+            Ok((!formatted.trim().is_empty()).then_some((window.span, formatted)))
+        }
+        Ok(None) => Ok(None),
+        Err(InferenceError::Cancelled) => Err(ErrorCode::Shutdown),
+        Err(InferenceError::ModelMissing) => Err(ErrorCode::ModelMissing),
+        Err(InferenceError::Audio(_)) | Err(InferenceError::Engine(_)) => Err(ErrorCode::AsrFailed),
+        Err(_) => Err(ErrorCode::AsrTimeout),
+    }
+}
+
 /// One recognizer call never contains audio from two separate capture segments.
 /// The injected recognizer is also used by synthetic tests of the exact PCM requests
 /// and final timestamp/export path without opening a device or downloading models.
@@ -2692,54 +2767,23 @@ fn process_windows(
                 }
                 let take = meetings::split_window(&pcm).clamp(1, pcm.len());
                 let window = &pcm[..take];
-                let request = MeetingWindowRequest {
-                    pcm: window.to_vec(),
-                    language: pipeline.language,
-                    model: pipeline.model.clone(),
-                    vad: pipeline.vad.clone(),
-                    vocabulary: Arc::clone(&pipeline.vocabulary),
-                    cancel: cancel.clone(),
-                    deadline: WINDOW_TIMEOUT,
-                };
-                match recognize(request) {
-                    Ok(Some(window)) => {
-                        let opts = FormatOptions {
-                            remove_fillers: pipeline.remove_fillers,
-                            add_final_punctuation: pipeline.final_punctuation,
-                            apply_dictionary: pipeline.apply_dictionary,
-                        };
-                        let formatted = murmur_core::text::format(
-                            &window.raw.text,
-                            pipeline.language,
-                            &opts,
-                            &pipeline.dictionary,
-                        );
-                        if !formatted.trim().is_empty() {
-                            // Disk offsets include pre-roll; each segment maps onto
-                            // the original shared clock rather than concatenation.
-                            let session_cursor = segment.session_frame(cursor);
-                            let (start, end) = turn_interval(session_cursor, &window.span, take);
-                            turns.push(Turn {
-                                source,
-                                start_frame: start,
-                                end_frame: end,
-                                sequence,
-                                text: formatted,
-                            });
-                            sequence = sequence.saturating_add(1);
-                        }
+                match recognize_window(window, pipeline, cancel, &mut recognize) {
+                    Ok(Some((span, formatted))) => {
+                        // Disk offsets include pre-roll; each segment maps onto
+                        // the original shared clock rather than concatenation.
+                        let session_cursor = segment.session_frame(cursor);
+                        let (start, end) = turn_interval(session_cursor, &span, take);
+                        turns.push(Turn {
+                            source,
+                            start_frame: start,
+                            end_frame: end,
+                            sequence,
+                            text: formatted,
+                        });
+                        sequence = sequence.saturating_add(1);
                     }
                     Ok(None) => {}
-                    Err(InferenceError::Cancelled) => {
-                        return ProcessOutcome::Unusable(ErrorCode::Shutdown);
-                    }
-                    Err(InferenceError::ModelMissing) => {
-                        return ProcessOutcome::Unusable(ErrorCode::ModelMissing);
-                    }
-                    Err(InferenceError::Audio(_)) | Err(InferenceError::Engine(_)) => {
-                        return ProcessOutcome::Unusable(ErrorCode::AsrFailed);
-                    }
-                    Err(_) => return ProcessOutcome::Unusable(ErrorCode::AsrTimeout),
+                    Err(error) => return ProcessOutcome::Unusable(error),
                 }
                 cursor = cursor.saturating_add(u64::try_from(take).unwrap_or(0));
                 done = done.saturating_add(1);
@@ -2802,7 +2846,7 @@ fn manifest_warnings(manifest: &Manifest) -> Vec<Warning> {
 /// The scan's work, on the caller's thread: recover complete frames before checking the
 /// audio's age (the opening manifest predates the end of the recording), then remove
 /// the folders a committed record no longer needs. Idempotent: a second run changes nothing.
-fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) {
+fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) -> bool {
     let audio_cutoff = now - i64::try_from(meetings::AUDIO_RETENTION_MS).unwrap_or(0);
     let retained = store.meeting_ids().unwrap_or_default();
     for mut manifest in scratch.drafts() {
@@ -2839,6 +2883,9 @@ fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) {
     }
     // Transcript retention for meetings only: dictation history is untouched.
     let transcript_cutoff = library::cutoff(now);
+    let import_changed = store
+        .purge_imports_before(transcript_cutoff)
+        .unwrap_or(false);
     if let Ok(ids) = store.purge_meetings_before(transcript_cutoff) {
         for id in ids {
             let _ = scratch.delete(&id);
@@ -2852,6 +2899,7 @@ fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) {
             let _ = scratch.delete(&manifest.id);
         }
     }
+    import_changed
 }
 
 /// The pipeline a retry or a recovered draft uses: the current settings for that record's

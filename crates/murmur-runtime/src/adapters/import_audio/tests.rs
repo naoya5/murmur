@@ -381,3 +381,23 @@ fn io_policy_restored_on_success_and_failure_and_timeout_is_deterministic() {
     assert_eq!(input.check(), Err(DecodeError::Timeout));
     assert_eq!(input.probe::<12>(0), Err(DecodeError::Timeout));
 }
+
+#[test]
+fn selected_inode_is_pinned_across_confirmation_without_reading_contents() {
+    let f = Fixture::new();
+    let path = f.wav(16_000, 1);
+    let chosen = inspect(&path).unwrap();
+    let moved = f.path("old.wav");
+    fs::rename(&path, &moved).unwrap();
+    let replacement = f.wav(16_000, 1);
+    assert_eq!(replacement, path);
+    let mut chunks = 0;
+    assert_eq!(
+        decode_selected(&chosen, Limits::default(), &AtomicBool::new(false), |_| {
+            chunks += 1;
+            Ok(())
+        }),
+        Err(DecodeError::Changed)
+    );
+    assert_eq!(chunks, 0);
+}
