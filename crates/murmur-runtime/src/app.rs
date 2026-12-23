@@ -379,8 +379,9 @@ impl App {
     pub fn prepare_haas_dictation(&self) {
         let settings = self.settings();
         if settings.haas_v15.dictation_enabled
-            && settings.language == Language::Ja
+            // Verify even with English primary, for the Japanese alternate hotkey.
             && self.check_haas_dictation()
+            && settings.language == Language::Ja
             && let Some((model, vad)) = self.dictation_model_specs(Language::Ja, true)
             && self.inference.loaded_model() != Some(model.entry.id)
         {
