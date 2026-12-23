@@ -210,9 +210,13 @@ behavior may vary; real-device acceptance remains pending. Meetings still requir
 legacy recognition model for the chosen language (Haas-ja v1.0 for Japanese), even with v1.5
 dictation enabled.
 
-While a meeting records and its window isn't in focus, a small button on the primary
-display's right edge shows the time. Click it to re-open the live meeting without showing
-previous recordings. It is gone when recording stops.
+When the meeting window is in the background, the right edge of the primary display
+shows the elapsed time and what is being captured: **Mic + Mac**, **Mac audio only**, or
+**Paused**. Click the clock to return to this meeting without revealing earlier ones.
+Click **⋯** to mute just the microphone, pause both sources, or end the recording.
+Resuming or ending from the edge opens the meeting for explicit confirmation.
+Unavailable actions stay disabled. Keyboard users can reach the same controls in Meetings.
+The indicator disappears when recording ends.
 
 While recording, the menu bar shows a dot and the elapsed time. A warning replaces
 the dot if a source drops out. Open the menu to see which source stopped or choose
