@@ -117,6 +117,7 @@ pub enum ConfirmAction {
     ResumeMeeting(String, u64),
     /// Delete one recording and the audio kept for it.
     DeleteMeeting(String),
+    RemoveMeetingTurns(String, u32, Vec<murmur_core::meetings::TurnId>),
     /// Turn the Meetings experiment off after the sheet named the outcome.
     DisableMeetings,
     EnrollHaasVoice,
@@ -142,6 +143,7 @@ pub struct Main {
     pub(crate) quick_history: views::quick_history::Picker,
     main_window_focused: bool,
     pub library: meetings::Library,
+    pub(crate) pending_meeting_removal: bool,
     pub(crate) active_meeting: meetings::Active,
     /// The dictionary screen's draft entry.
     pub dictionary: dictionary::State,
@@ -222,6 +224,7 @@ impl Main {
             quick_history: Default::default(),
             main_window_focused: false,
             library: meetings::Library::default(),
+            pending_meeting_removal: false,
             active_meeting: Default::default(),
             dictionary: dictionary::State::default(),
             models: models::State::default(),
@@ -575,7 +578,23 @@ impl Main {
     }
 
     /// Takes a snapshot the runtime just produced.
-    pub fn apply(&mut self, snapshot: Snapshot) {
+    pub fn apply(&mut self, mut snapshot: Snapshot) {
+        let epoch = self.meetings().map(|m| m.content_epoch());
+        if self.pending_meeting_removal
+            || snapshot
+                .meetings
+                .as_ref()
+                .is_some_and(|view| Some(view.snapshot.content_epoch) != epoch)
+        {
+            // Full refreshes can precede deletion. Only an epoch-current previous view is
+            // eligible; the pending deletion path has already cleared its detail.
+            snapshot.meetings = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.meetings.as_ref())
+                .filter(|view| Some(view.snapshot.content_epoch) == epoch)
+                .cloned();
+        }
         // A page the total no longer covers (rows deleted, a search that matches less) slides back
         // to the last page that exists, and the next read asks for it.
         if let Some(page) = &snapshot.history {
@@ -811,6 +830,25 @@ impl Main {
 
     /// Takes a Meetings view the runtime just produced.
     pub fn apply_meetings(&mut self, view: Option<views::MeetingView>) {
+        if self.pending_meeting_removal {
+            return;
+        }
+        let epoch = self.meetings().map(|m| m.content_epoch());
+        if view
+            .as_ref()
+            .is_some_and(|view| Some(view.snapshot.content_epoch) != epoch)
+        {
+            if let Some(snapshot) = self.snapshot.as_mut()
+                && snapshot
+                    .meetings
+                    .as_ref()
+                    .is_some_and(|old| Some(old.snapshot.content_epoch) != epoch)
+            {
+                snapshot.meetings = None;
+                self.library.invalidate();
+            }
+            return;
+        }
         let notice = view.as_ref().and_then(|view| view.snapshot.notice);
         // A live meter tick never reruns a transcript query. A changed library does.
         let refresh_search = self.library.active()
@@ -1016,8 +1054,8 @@ impl Main {
     pub fn meetings_delete(&mut self, id: String) {
         self.library.clear_private_forms();
         if let Some(meetings) = self.meetings() {
-            meetings.delete(&id);
-            if self.active_meeting.belongs_to(&id) {
+            let deleted = meetings.delete(&id);
+            if deleted && self.active_meeting.belongs_to(&id) {
                 self.active_meeting = Default::default();
             }
             // Results can include a recording older than the recent snapshot.
@@ -1028,18 +1066,90 @@ impl Main {
         }
     }
 
-    /// Copies the selected transcript as Markdown. The read and the clipboard write both run off
-    /// the UI thread; the words are drawn nowhere but the window and the clipboard.
-    pub fn meetings_copy(&mut self, id: String) {
+    /// Confirmed, irreversible text-only removal. Drop old details and private forms before
+    /// dispatch, then fence any older full or partial refresh by the runtime content epoch.
+    pub fn meetings_remove_turns(
+        &mut self,
+        id: String,
+        revision: u32,
+        ordinals: Vec<murmur_core::meetings::TurnId>,
+    ) {
+        if self.pending_meeting_removal
+            || self.tab() != Tab::Meetings
+            || self.meeting_records_hidden
+            || self
+                .snapshot()
+                .and_then(|s| s.meetings.as_ref())
+                .and_then(|v| v.detail.as_ref())
+                .is_none_or(|d| d.summary.id != id || d.summary.content_revision != revision)
+        {
+            return;
+        }
+        let Some(meetings) = self.meetings().cloned() else {
+            return;
+        };
+        self.pending_meeting_removal = true;
+        let was_search = self.library.active();
+        self.library.invalidate();
+        if let Some(view) = self.snapshot.as_mut().and_then(|s| s.meetings.as_mut()) {
+            view.detail = None;
+        }
+        self.run(
+            move || {
+                meetings
+                    .remove_turns(&id, revision, &ordinals)
+                    .unwrap_or(false)
+            },
+            move |main, removed| {
+                main.pending_meeting_removal = false;
+                main.meetings_changed();
+                if was_search && main.tab() == Tab::Meetings && !main.meeting_records_hidden {
+                    main.search_meetings();
+                }
+                let text = if removed {
+                    main.t().meetings.remove_turns_done
+                } else {
+                    main.t().meetings.remove_turns_error
+                };
+                main.toast(text);
+            },
+        );
+    }
+
+    /// Publish a reviewed meeting output only if its transcript revision is still current.
+    pub fn meetings_copy_body(&mut self, id: String, revision: u32, body: String) {
+        if self.pending_meeting_removal {
+            return;
+        }
+        let Some(meetings) = self.meetings().cloned() else {
+            return;
+        };
+        self.run(
+            move || meetings.copy_at_revision(&id, revision, &body),
+            |main, result| match result {
+                Ok(()) => main.toast(main.t().common.copied),
+                Err(_) => main.toast(main.t().meetings.export_missing),
+            },
+        );
+    }
+
+    /// Copies the exact displayed transcript revision as Markdown.
+    pub fn meetings_copy(&mut self, id: String, revision: u32) {
+        if self.pending_meeting_removal {
+            return;
+        }
         let Some(meetings) = self.meetings().cloned() else {
             return;
         };
         let japanese = self.strings.locale.tight();
         self.run(
-            move || meetings.markdown(&id, japanese),
-            |main: &mut Main, result: Result<String, String>| match result {
-                Ok(markdown) => main.copy(&markdown),
-                Err(error) => main.toast(error),
+            move || {
+                let body = meetings.markdown(&id, japanese)?;
+                meetings.copy_at_revision(&id, revision, &body)
+            },
+            |main, result| match result {
+                Ok(()) => main.toast(main.t().common.copied),
+                Err(_) => main.toast(main.t().meetings.export_missing),
             },
         );
     }
@@ -1596,6 +1706,7 @@ fn confirm_action(main: &mut Main, action: ConfirmAction) {
             }
         }
         ConfirmAction::DeleteMeeting(id) => main.meetings_delete(id),
+        ConfirmAction::RemoveMeetingTurns(id, rev, ids) => main.meetings_remove_turns(id, rev, ids),
         ConfirmAction::DisableMeetings => main.save(|settings| settings.meetings_enabled = false),
         ConfirmAction::EnrollHaasVoice => {
             if let Some(clip) = clip {

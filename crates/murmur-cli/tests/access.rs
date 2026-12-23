@@ -205,7 +205,7 @@ fn rejects_bad_options_and_a_view_into_dictation() {
 #[test]
 fn stdio_negotiates_then_rechecks_consent_for_each_tool_call() {
     let f = Fixture::new();
-    let _db = f.seed();
+    let db = f.seed();
     let mut child = f
         .command()
         .arg("mcp")
@@ -288,11 +288,39 @@ fn stdio_negotiates_then_rechecks_consent_for_each_tool_call() {
             .unwrap()
             .contains("![x]")
     );
+    db.execute_batch("ALTER TABLE meetings ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=8; BEGIN; DELETE FROM meeting_turns WHERE meeting_id='b' AND ordinal=1; UPDATE meetings SET content_revision=1 WHERE id='b'; COMMIT;").unwrap();
+    let fresh = page(send(show()));
+    assert!(fresh["items"].as_array().unwrap().is_empty());
     f.enable(false);
     assert_eq!(send(show())["result"]["isError"], true);
     drop(input);
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success() && result.stderr.is_empty());
+}
+
+#[test]
+fn schema_eight_reads_only_remaining_turns_without_new_fields() {
+    let f = Fixture::new();
+    f.enable(true);
+    let mut db = f.seed();
+    db.execute_batch("ALTER TABLE meetings ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=8;").unwrap();
+    let before = f.json(&["show", "b"]);
+    assert_eq!(before["items"].as_array().unwrap().len(), 2);
+    let tx = db.transaction().unwrap();
+    tx.execute(
+        "DELETE FROM meeting_turns WHERE meeting_id='b' AND ordinal=0",
+        [],
+    )
+    .unwrap();
+    tx.execute("UPDATE meetings SET content_revision=1 WHERE id='b'", [])
+        .unwrap();
+    tx.commit().unwrap();
+    let after = f.json(&["show", "b"]);
+    assert_eq!(after["items"].as_array().unwrap().len(), 1);
+    assert_eq!(after["items"][0]["turn"]["ordinal"], 1);
+    assert!(after["items"][0].get("content_revision").is_none());
+    let found = f.json(&["search", "会議", "--meeting", "b"]);
+    assert!(found["items"].as_array().unwrap().is_empty());
 }
 
 #[test]

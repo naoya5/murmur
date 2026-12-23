@@ -29,7 +29,7 @@ enum Phase {
     #[default]
     Draft,
     Reading,
-    Ready(String),
+    Ready(String, u32),
     Error(Failure),
 }
 
@@ -190,7 +190,7 @@ fn exact_clock(frame: u64) -> String {
     format!("{}.{:03}", clock(ms), ms % 1000)
 }
 
-fn current(main: &Main, id: &str) -> Option<u64> {
+fn current(main: &Main, id: &str) -> Option<(u64, u32)> {
     if !main.shows_meetings_tab() || main.tab() != Tab::Meetings || main.meeting_records_hidden {
         return None;
     }
@@ -202,18 +202,22 @@ fn current(main: &Main, id: &str) -> Option<u64> {
         && snapshot.selected.as_deref() == Some(id)
         && detail.summary.id == id
         && detail.summary.state != RecordState::Interrupted)
-        .then_some(detail.summary.duration_ms)
+        .then_some((detail.summary.duration_ms, detail.summary.content_revision))
 }
 
 fn request(main: &mut Main, copy: bool) {
     let form = &main.library.handoff;
     let Some(id) = form.id.clone() else { return };
-    let Some(duration) = current(main, &id) else {
+    let Some((duration, content_revision)) = current(main, &id) else {
         main.library.clear_handoff();
         return;
     };
     let expected = match (&form.phase, copy) {
-        (Phase::Ready(body), true) => Some(body.clone()),
+        (Phase::Ready(body, revision), true) if *revision == content_revision => Some(body.clone()),
+        (Phase::Ready(_, _), true) => {
+            main.library.handoff.phase = Phase::Error(Failure::Changed);
+            return;
+        }
         (Phase::Reading, _) | (_, true) => return,
         (_, false) => None,
     };
@@ -238,6 +242,9 @@ fn request(main: &mut Main, copy: bool) {
                 .map_err(|_| Failure::Unavailable)?
                 .filter(|detail| detail.summary.state != RecordState::Interrupted)
                 .ok_or(Failure::Unavailable)?;
+            if detail.summary.content_revision != content_revision {
+                return Err(Failure::Changed);
+            }
             range.validate(detail.summary.duration_ms)?;
             let body = render(&detail.turns, range, strings)?;
             if !meetings.permits_selected_excerpt(&target) {
@@ -253,16 +260,16 @@ fn request(main: &mut Main, copy: bool) {
             if form.revision != revision || form.id.as_deref() != Some(id.as_str()) {
                 return;
             }
-            if current(main, &id).is_none() {
+            if current(main, &id).is_none_or(|(_, revision)| revision != content_revision) {
                 main.library.clear_handoff();
                 return;
             }
             match result {
                 Ok(body) if copy => {
                     main.library.clear_handoff();
-                    main.copy(&body);
+                    main.meetings_copy_body(id.clone(), content_revision, body);
                 }
-                Ok(body) => main.library.handoff.phase = Phase::Ready(body),
+                Ok(body) => main.library.handoff.phase = Phase::Ready(body, content_revision),
                 Err(failure) => main.library.handoff.phase = Phase::Error(failure),
             }
         },
@@ -284,7 +291,7 @@ pub(super) fn panel(main: &Main, t: Tokens, summary: &Summary, state: State) -> 
             false,
             false,
             move |main: &mut Main| {
-                let Some(duration) = current(main, &id) else {
+                let Some((duration, _)) = current(main, &id) else {
                     return;
                 };
                 let form = &mut main.library.handoff;
@@ -365,7 +372,16 @@ pub(super) fn panel(main: &Main, t: Tokens, summary: &Summary, state: State) -> 
                     .wrap(),
             );
         }
-        Phase::Ready(body) => {
+        Phase::Ready(_, revision) if *revision != summary.content_revision => {
+            card = card.child(
+                text(words.changed)
+                    .font(type_::SMALL)
+                    .role("alert")
+                    .color(t.red)
+                    .wrap(),
+            );
+        }
+        Phase::Ready(body, _) => {
             card = card
                 .child(
                     col()

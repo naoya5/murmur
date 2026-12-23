@@ -350,6 +350,7 @@ pub struct Summary {
     pub language: Language,
     pub model_id: String,
     pub turns: u32,
+    pub content_revision: u32,
     pub warnings: Vec<Warning>,
     /// A safe, typed reason for an interruption.
     pub error: Option<ErrorCode>,

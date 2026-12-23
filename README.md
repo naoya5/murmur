@@ -226,6 +226,15 @@ A nearby utterance is explicitly labelled as such; a moment in distant silence s
 Markers and names stay on this Mac, expire with their meeting and are not included in transcript
 exports, AI summaries or CLI/MCP results.
 
+To remove sensitive speech from a saved meeting, choose **Select utterances**, select whole
+turns and confirm **Delete selected utterances**. The retained transcript, search, future
+exports and read-only agent results use the remaining turns; existing generated notes are
+cleared and can be generated again. The action cannot be undone. A copy or export already
+in progress must finish before you can delete those utterances; try again if it is busy.
+This does not revoke previous exports, copied text, agent responses already in flight or sent,
+handwritten notes, marker names, or backups. It is logical deletion from the app's store,
+not a guarantee of erasing all traces in SQLite/WAL or residual audio.
+
 Choose **Stop and transcribe** within an hour. Successful transcription removes the audio.
 After an interruption, re-open Meetings and retry from the audio that made it to disk. Cleanup
 runs when you enable Meetings or launch with it on: unfinished audio older than 24 hours and

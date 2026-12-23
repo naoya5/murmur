@@ -86,6 +86,7 @@ impl Store {
     pub(crate) fn save_notes(
         &self,
         id: &str,
+        revision: u32,
         turns: &[TurnRow],
         citations: &[Citation],
         cancel: &CancelToken,
@@ -101,7 +102,11 @@ impl Store {
         let hash = fingerprint(turns, true);
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        if Self::meeting_turns_on(&tx, id)? != turns || cancel.is_cancelled() {
+        let current: Option<u32> = tx.query_row("SELECT content_revision FROM meetings WHERE id=?1 AND state IN ('ready','partial')", [id], |row| row.get(0)).optional()?;
+        if current != Some(revision)
+            || Self::meeting_turns_on(&tx, id)? != turns
+            || cancel.is_cancelled()
+        {
             return Err(StoreError::BadValue("meeting_notes.stale"));
         }
         let previous: Option<(Vec<u8>, String)> = tx
@@ -155,6 +160,120 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
+    fn schema_eight_removal_survives_reopen_and_publication_is_serialized() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        let root =
+            std::env::temp_dir().join(format!("murmur-remove-fixture-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("fixture.db");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            super::super::migrate(&mut conn, &MIGRATIONS[..7]).unwrap();
+            conn.execute("INSERT INTO meetings VALUES ('old',1,5,3005,3000,NULL,'ready','ja','test','[]',NULL)", []).unwrap();
+            conn.execute(
+                "INSERT INTO meeting_turns VALUES ('old',4,'microphone',0,16000,'keep')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO meeting_turns VALUES ('old',9,'mac_audio',32000,48000,'remove')",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Arc::new(Store::open(&path).unwrap());
+        assert_eq!(store.meeting("old").unwrap().unwrap().content_revision, 0);
+        assert!(
+            !store
+                .remove_meeting_turns("old", 0, &[TurnId(9)], 6)
+                .unwrap()
+        );
+        let (entered, wait_entered) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel();
+        let publisher = store.clone();
+        let published = std::thread::spawn(move || {
+            publisher
+                .publish_meeting("old", 0, 0, || {
+                    entered.send(()).unwrap();
+                    wait_release.recv_timeout(Duration::from_secs(3)).unwrap();
+                    true
+                })
+                .unwrap()
+        });
+        wait_entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        // A slow sink holds the gate only for its meeting. Same-meeting deletion reports
+        // busy and other DB work proceeds before the sink is released.
+        let (done, wait_done) = mpsc::channel();
+        let remover = store.clone();
+        let other = std::thread::spawn(move || {
+            assert!(
+                !remover
+                    .remove_meeting_turns("old", 0, &[TurnId(9)], 0)
+                    .unwrap()
+            );
+            assert!(remover.delete_meeting("old").is_err());
+            assert_eq!(remover.meeting("old").unwrap().unwrap().content_revision, 0);
+            assert!(!remover.delete_meeting("unrelated").unwrap());
+            done.send(()).unwrap();
+        });
+        wait_done.recv_timeout(Duration::from_secs(1)).unwrap();
+        release.send(()).unwrap();
+        other.join().unwrap();
+        assert_eq!(published.join().unwrap(), Some(true));
+        assert!(
+            store
+                .remove_meeting_turns("old", 0, &[TurnId(9)], 0)
+                .unwrap()
+        );
+        assert!(
+            store
+                .publish_meeting("old", 0, 0, || panic!("old result"))
+                .unwrap()
+                .is_none()
+        );
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened.meeting("old").unwrap().unwrap().content_revision,
+            1
+        );
+        assert_eq!(reopened.meeting_turns("old").unwrap()[0].ordinal, TurnId(4));
+        assert_eq!(reopened.meeting_turns("old").unwrap().len(), 1);
+        reopened
+            .conn()
+            .execute(
+                "UPDATE meetings SET content_revision=4294967295 WHERE id='old'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            !reopened
+                .remove_meeting_turns("old", u32::MAX, &[TurnId(4)], 0)
+                .unwrap()
+        );
+        assert_eq!(reopened.meeting_turns("old").unwrap().len(), 1);
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn schema_eight_bad_migration_does_not_advance_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::super::migrate(&mut conn, &MIGRATIONS[..7]).unwrap();
+        conn.execute(
+            "ALTER TABLE meetings ADD COLUMN content_revision INTEGER",
+            [],
+        )
+        .unwrap();
+        assert!(super::super::migrate(&mut conn, MIGRATIONS).is_err());
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 7);
+    }
+
+    #[test]
     fn committed_turn_ids_survive_retry_and_duplicate_writes_rollback() {
         use crate::adapters::store::MeetingRow;
         use murmur_core::{Language, meetings::RecordState};
@@ -178,6 +297,7 @@ mod tests {
             warnings: vec![],
             error: None,
             turns: 0,
+            content_revision: 0,
         };
         store
             .insert_meeting_with_markers(&row, &[], &[1005])
@@ -215,13 +335,13 @@ mod tests {
         store
             .save_notes(
                 "stable",
+                0,
                 &current,
                 std::slice::from_ref(&citation),
                 &CancelToken::new(),
             )
             .unwrap();
-        // Replacement starts by deleting the parent. The duplicate must roll back that
-        // deletion, including the notes and the named moment, not just the turn inserts.
+        // Finalized records cannot be replayed via retry; notes and name stay intact.
         let marker = store.meeting_markers("stable").unwrap().remove(0);
         assert!(
             store
@@ -251,6 +371,31 @@ mod tests {
         };
         assert!(store.insert_meeting(&other, &duplicate).is_err());
         assert!(store.meeting("other").unwrap().is_none());
+        let interrupted = MeetingRow {
+            id: "interrupted".into(),
+            ..row.clone()
+        };
+        store
+            .insert_meeting_with_markers(&interrupted, &[], &[1005])
+            .unwrap();
+        let retry = MeetingRow {
+            state: RecordState::Ready,
+            ..interrupted.clone()
+        };
+        assert!(
+            store
+                .write_meeting(&retry, &duplicate, &[1005], true)
+                .is_err()
+        );
+        assert_eq!(
+            store.meeting("interrupted").unwrap().unwrap().state,
+            RecordState::Interrupted
+        );
+        assert_eq!(store.meeting_markers("interrupted").unwrap()[0].at_ms, 1005);
+        assert!(store.meeting_turns("interrupted").unwrap().is_empty());
+        store.delete_meeting("interrupted").unwrap();
+        assert!(store.write_meeting(&retry, &turns, &[1005], true).is_err());
+        assert!(store.meeting("interrupted").unwrap().is_none());
         assert!(
             store
                 .insert_meeting_with_markers(&other, &turns, &[0; 33])
@@ -440,6 +585,7 @@ mod tests {
             store
                 .save_notes(
                     "old",
+                    0,
                     &sparse,
                     std::slice::from_ref(&stable),
                     &CancelToken::new(),
