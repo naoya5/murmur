@@ -2968,3 +2968,517 @@ fn recording_settings_model_label_follows_actual_dictation_route_and_readiness()
         assert!(!screen.text().contains("Haas-ja-v1.5 (Core ML)"));
     }
 }
+
+#[cfg(target_os = "macos")]
+fn import_fixture() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/ja.wav")
+        .canonicalize()
+        .unwrap()
+}
+
+#[cfg(target_os = "macos")]
+fn wait_import_admission(screen: &Screen, path: &std::path::Path) {
+    use murmur_runtime::meetings::ImportError;
+    let m = screen.services.meetings().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match m.inspect_import(m.import_epoch(), path.to_path_buf()) {
+            Ok(selection) => {
+                drop(selection);
+                break;
+            }
+            Err(ImportError::Busy) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("synthetic admission failed {error:?}"),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn imported_audio_chooser_consent_rejects_stale_navigation_and_missing_models() {
+    let path = import_fixture();
+    for ja in [true, false] {
+        let mut screen = meetings_screen("import-consent", true, ja, (720.0, 480.0));
+        wait_import_admission(&screen, &path);
+        screen.press("nav-meetings");
+        screen.press("meetings-audio-files");
+        assert!(screen.has("screen-imports"));
+        assert!(!screen.has("meetings-start"));
+        screen.press("import-choose");
+        // Deliver a metadata-only pin after cancel. It must not open a consent
+        // card even though it had already pinned a real synthetic file.
+        let mut delayed = None;
+        screen.update(|main| delayed = main.prepare_delayed_synthetic_pin(path.clone()));
+        let (ticket, epoch, result) = delayed.unwrap();
+        assert!(screen.has("import-cancel-pin"));
+        screen.press("import-cancel-pin");
+        screen.update(|main| main.finish_delayed_synthetic_pin(ticket, epoch, result));
+        screen.settle();
+        assert!(!screen.has("import-consent"));
+        screen.press("import-choose");
+        screen.update(|main| main.complete_synthetic_import_picker(None));
+        assert!(!screen.has("import-consent"));
+        screen.press("import-choose");
+        screen.update(|main| main.complete_synthetic_import_picker(Some(path.clone())));
+        assert!(screen.has("import-consent"));
+        assert!(screen.text().contains(if ja {
+            "許可がある"
+        } else {
+            "permission to transcribe"
+        }));
+        assert!(!screen.services.meetings().unwrap().import_state().1.busy());
+        screen.press("import-discard");
+        assert!(!screen.has("import-consent"));
+        screen.press("import-choose");
+        let (ticket, epoch) = screen.rt.state.synthetic_import_picker_ticket().unwrap();
+        screen.press("import-back");
+        screen.press("meetings-audio-files");
+        screen.update(|main| main.import_picker_result(ticket, epoch, Some(path.clone())));
+        assert!(
+            !screen.has("import-consent"),
+            "a stale picker cannot reveal a file or consent"
+        );
+        screen.press("import-choose");
+        screen.update(|main| main.complete_synthetic_import_picker(Some(path.clone())));
+        assert!(screen.has("import-consent"));
+        screen.press("import-confirm");
+        assert!(screen.text().contains(if ja {
+            "認識モデルとVAD"
+        } else {
+            "recognition model and VAD"
+        }));
+        assert!(
+            screen
+                .services
+                .meetings()
+                .unwrap()
+                .import_view(None)
+                .unwrap()
+                .unwrap()
+                .records
+                .is_empty()
+        );
+        assert!(!screen.services.meetings().unwrap().live());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_public_import_fixture_models(screen: &Screen) {
+    let models = std::path::PathBuf::from(
+        std::env::var_os("MURMUR_TEST_MODELS").expect("existing public fixture models"),
+    );
+    use murmur_core::catalog;
+    for id in [catalog::DEFAULT_JA_MODEL, catalog::VAD_MODEL] {
+        let entry = catalog::find(id).unwrap();
+        let source = models.join(entry.file);
+        let dest = screen.services.paths().models.join(entry.file);
+        // APFS clone into the isolated test data dir. Only public model weights,
+        // never the user's settings, audio or history. Verify cloned bytes.
+        let status = std::process::Command::new("/bin/cp")
+            .arg("-c")
+            .arg(&source)
+            .arg(&dest)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture clone");
+        let out = std::process::Command::new("/usr/bin/shasum")
+            .args(["-a", "256"])
+            .arg(&dest)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let digest = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(digest.split_whitespace().next(), Some(entry.sha256));
+        let meta = std::fs::metadata(&dest).unwrap();
+        assert_eq!(meta.len(), entry.bytes);
+        let mtime_ms = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        std::fs::write(
+            screen
+                .services
+                .paths()
+                .models
+                .join(format!("{}.verified", entry.file)),
+            serde_json::to_vec(
+                &serde_json::json!({"size":entry.bytes,"sha256":entry.sha256,"mtime_ms":mtime_ms}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(screen.services.models().spec(id).is_some());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_import_done(screen: &mut Screen) -> murmur_runtime::meetings::ImportStatus {
+    let m = screen.services.meetings().unwrap().clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let status = m.import_state().1;
+        screen.update(Main::meetings_changed);
+        screen.settle();
+        if !status.busy() {
+            return status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "synthetic import worker did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "real local ASR, existing public models and GPU; no native app or microphone"]
+fn real_import_rune_wav_m4a_consent_error_cancellation_and_delete() {
+    use murmur_runtime::meetings::{ImportError, ImportStatus};
+    use std::io::Write;
+    let source = import_fixture();
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+    let mut preview = std::env::var_os("MURMUR_PREVIEW_DIR").map(|dir| {
+        let dir = std::path::PathBuf::from(dir);
+        let gpu = Gpu::headless();
+        let target = Offscreen::new(&gpu.device, 720, 480);
+        let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        (dir, gpu, target, renderer)
+    });
+    let mut capture = |screen: &mut Screen, label: &str, ja: bool| {
+        if let Some((dir, gpu, target, renderer)) = &mut preview {
+            screen.settle();
+            renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, target, &mut screen.rt);
+            let name = format!(
+                "Murmur-Import-{}-{}.png",
+                if ja { "JA" } else { "EN" },
+                label
+            );
+            write_png(&dir.join(name), 720, 480, &target.read(&gpu.device)).unwrap();
+        }
+    };
+    for ja in [true, false] {
+        let mut screen = meetings_screen("import-real-rune", true, ja, (720.0, 480.0));
+        install_public_import_fixture_models(&screen);
+        wait_import_admission(&screen, &source);
+        screen.press("nav-meetings");
+        screen.press("meetings-audio-files");
+        let m = screen.services.meetings().unwrap().clone();
+        capture(&mut screen, "01-Library", ja);
+        let m4a = screen.services.paths().data.join("synthetic.m4a");
+        assert!(
+            std::process::Command::new("/usr/bin/afconvert")
+                .args(["-f", "m4af", "-d", "aac"])
+                .arg(&source)
+                .arg(&m4a)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut baseline = None;
+        for (i, path) in [&source, &m4a].into_iter().enumerate() {
+            let bytes = std::fs::read(path).unwrap();
+            let before = std::fs::metadata(path).unwrap().modified().unwrap();
+            wait_import_admission(&screen, path);
+            screen.press("import-choose");
+            screen.update(|main| main.complete_synthetic_import_picker(Some(path.clone())));
+            assert!(screen.has("import-consent"));
+            if i == 0 {
+                screen.press("import-title-field");
+                screen.rt.ime(Ime::Commit("合成インポート".into()));
+                screen.settle();
+            }
+            if i == 0 {
+                capture(&mut screen, "02-Consent", ja);
+            }
+            screen.press("import-confirm");
+            let ImportStatus::Completed(id) = wait_import_done(&mut screen) else {
+                panic!("fixture import not completed");
+            };
+            let detail = m.import_view(Some(&id)).unwrap().unwrap().detail.unwrap();
+            let text = detail
+                .turns
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(text.contains("公園"));
+            if i == 0 {
+                assert_eq!(detail.summary.title.as_deref(), Some("合成インポート"));
+                baseline = Some(text);
+            } else {
+                assert_eq!(detail.summary.title, None);
+                assert_eq!(baseline.as_ref(), Some(&text));
+            }
+            assert!(screen.has("import-origin"));
+            assert!(screen.text().contains(if ja {
+                "話者の区別なし"
+            } else {
+                "speakers not identified"
+            }));
+            assert!(screen.has("import-turn-0"));
+            assert!(screen.has("import-copy"));
+            if i == 1 {
+                capture(&mut screen, "03-Transcript", ja);
+            }
+            assert!(!screen.has("meeting-handoff"));
+            assert!(m.snapshot().records.is_empty());
+            assert_eq!(bytes, std::fs::read(path).unwrap());
+            assert_eq!(before, std::fs::metadata(path).unwrap().modified().unwrap());
+        }
+        // Both privacy-sensitive entry points hide past import titles and words.
+        // A pending native picker callback from the old import view cannot
+        // repopulate it, and opening the library programmatically is refused.
+        for from_suggestion in [false, true] {
+            screen.press("import-choose");
+            let (ticket, epoch) = screen.rt.state.synthetic_import_picker_ticket().unwrap();
+            screen.update(|main| {
+                if from_suggestion {
+                    let mut settings = main.settings.clone();
+                    settings.meeting_app_suggestions = true;
+                    main.settings_changed(&settings);
+                    main.open_meeting_suggestion();
+                } else {
+                    main.open_private_meetings();
+                }
+            });
+            screen.settle();
+            assert!(screen.has("meeting-show-recordings"));
+            assert!(!screen.has("meetings-audio-files"));
+            assert!(!screen.has("screen-imports"));
+            assert!(!screen.text().contains("合成インポート"));
+            assert!(!screen.text().contains("公園"));
+            screen.update(|main| {
+                main.open_imports();
+                main.import_picker_result(ticket, epoch, Some(source.clone()));
+                main.meetings_changed();
+            });
+            assert!(!screen.has("import-consent"));
+            assert!(!screen.has("import-origin"));
+            assert!(!screen.text().contains("公園"));
+            screen.press("meeting-show-recordings");
+            screen.press("meetings-audio-files");
+            assert!(screen.has("import-row-0"));
+        }
+        // Quick history overlays replace the visible import surface even
+        // without changing tabs. Old picker callbacks cannot reopen it.
+        screen.press("import-choose");
+        let (picker_ticket, picker_epoch) =
+            screen.rt.state.synthetic_import_picker_ticket().unwrap();
+        let mut settings = (*screen.services.settings()).clone();
+        settings.quick_history_enabled = true;
+        screen.services.replace_settings(settings.clone());
+        screen.update(|main| {
+            main.settings_changed(&settings);
+            main.load_quick_history();
+        });
+        screen.settle();
+        assert!(screen.has("quick-history-picker"));
+        screen.update(|main| {
+            main.import_picker_result(picker_ticket, picker_epoch, Some(source.clone()))
+        });
+        assert!(!screen.has("import-consent"));
+        screen.update(Main::close_quick_history);
+        screen.settle();
+        assert!(!screen.has("screen-imports"));
+        screen.press("meetings-audio-files");
+        // Format validation happens after separate confirmation, not in picker.
+        let bad = screen.services.paths().data.join("bad.wav");
+        std::fs::write(&bad, b"not an audio file").unwrap();
+        wait_import_admission(&screen, &bad);
+        screen.press("import-choose");
+        screen.update(|main| main.complete_synthetic_import_picker(Some(bad.clone())));
+        screen.press("import-confirm");
+        assert_eq!(
+            wait_import_done(&mut screen),
+            ImportStatus::Failed(ImportError::InvalidFile)
+        );
+        capture(&mut screen, "04-Error", ja);
+        // The exact synthetic source is pinned at picker completion; replace
+        // its pathname before consent. The new inode must never be decoded.
+        let swapped = screen.services.paths().data.join("replace-me.wav");
+        std::fs::copy(&source, &swapped).unwrap();
+        wait_import_admission(&screen, &swapped);
+        screen.press("import-choose");
+        let mut delayed = None;
+        screen.update(|main| delayed = main.prepare_delayed_synthetic_pin(swapped.clone()));
+        let old = swapped.with_extension("old");
+        std::fs::rename(&swapped, &old).unwrap();
+        std::fs::copy(&source, &swapped).unwrap();
+        let (ticket, epoch, result) = delayed.unwrap();
+        screen.update(|main| main.finish_delayed_synthetic_pin(ticket, epoch, result));
+        screen.settle();
+        assert!(screen.has("import-consent"));
+        screen.press("import-confirm");
+        assert_eq!(
+            wait_import_done(&mut screen),
+            ImportStatus::Failed(ImportError::Changed)
+        );
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 2);
+        let long_name = screen
+            .services
+            .paths()
+            .data
+            .join(format!("{}.wav", "とても長い会議資料".repeat(8)));
+        std::fs::copy(&source, &long_name).unwrap();
+        wait_import_admission(&screen, &long_name);
+        screen.press("import-choose");
+        screen.update(|main| main.complete_synthetic_import_picker(Some(long_name.clone())));
+        assert!(screen.has("import-consent"));
+        assert!(
+            !screen.has("import-status"),
+            "old error does not fill the consent view"
+        );
+        capture(&mut screen, "02b-LongConsent", ja);
+        screen.press("import-discard");
+        assert!(!screen.has("import-consent"));
+        // 1h of synthetic sparse PCM silence makes cancellation visibly available,
+        // while the actual worker never requests mic/system-audio permission.
+        let long = screen.services.paths().data.join("silent.wav");
+        let mut file = std::fs::File::create(&long).unwrap();
+        let bytes = 115_200_000u32;
+        let mut header = Vec::new();
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&(36 + bytes).to_le_bytes());
+        header.extend_from_slice(b"WAVEfmt ");
+        header.extend_from_slice(&16u32.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&16_000u32.to_le_bytes());
+        header.extend_from_slice(&32_000u32.to_le_bytes());
+        header.extend_from_slice(&2u16.to_le_bytes());
+        header.extend_from_slice(&16u16.to_le_bytes());
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&bytes.to_le_bytes());
+        file.write_all(&header).unwrap();
+        file.set_len(44 + u64::from(bytes)).unwrap();
+        drop(file);
+        wait_import_admission(&screen, &long);
+        screen.press("import-choose");
+        screen.update(|main| main.complete_synthetic_import_picker(Some(long.clone())));
+        screen.press("import-confirm");
+        screen.update(Main::meetings_changed);
+        assert!(
+            screen.has("import-cancel-worker"),
+            "cancel available while real decoder owns its job"
+        );
+        // Capture the active real worker state before requesting cancellation.
+        capture(&mut screen, "05-Active", ja);
+        screen.press("import-cancel-worker");
+        assert_eq!(
+            wait_import_done(&mut screen),
+            ImportStatus::Failed(ImportError::Cancelled)
+        );
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 2);
+        assert!(!m.live());
+        assert!(
+            std::fs::read_dir(screen.services.paths().meetings.clone())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        screen.press("import-row-0");
+        screen.press("import-delete");
+        assert!(screen.has("confirm-import-delete"));
+        capture(&mut screen, "06-Delete", ja);
+        let stale_action = screen.rt.state.confirm().unwrap().action.clone();
+        screen.press("sheet-cancel");
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 2);
+        // Old confirm after cancel (same selection) must not delete.
+        screen.update(|main| confirm_action(main, stale_action.clone()));
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 2);
+        screen.press("import-delete");
+        // Even a second confirmation on the same record has a new nonce.
+        screen.update(|main| confirm_action(main, stale_action.clone()));
+        screen.settle();
+        assert!(screen.has("confirm-import-delete"));
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 2);
+        screen.press("sheet-cancel");
+        // Deliver a prior confirm event after selecting another imported ID.
+        screen.press("import-row-1");
+        screen.update(|main| confirm_action(main, stale_action));
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 2);
+        screen.press("import-delete");
+        screen.press("sheet-confirm");
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 1);
+        screen.press("import-back");
+        assert!(screen.has("screen-meetings"));
+        assert!(!screen.has("import-transcript"));
+        screen
+            .services
+            .inference()
+            .shutdown(std::time::Duration::from_secs(30));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn import_library_pages_allow_older_record_read_and_delete() {
+    use std::fmt::Write as _;
+    let mut screen = meetings_screen("import-paging-rune", true, false, (720.0, 480.0));
+    wait_import_admission(&screen, &import_fixture());
+    // Only the test app's scratch database, no user data or model reads.
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut sql = String::from("PRAGMA foreign_keys=ON; BEGIN; ");
+    for i in 0..51 {
+        let id = format!("00000000-0000-4000-8000-{i:012}");
+        writeln!(&mut sql, "INSERT INTO imported_meetings VALUES('{id}',{},16000,'Fixture import {i}','en'); INSERT INTO imported_turns VALUES('{id}',0,0,16000,'Fixture transcript {i}');",now-i*1_000).unwrap();
+    }
+    let expired = "00000000-0000-4000-8000-000000000099";
+    writeln!(&mut sql,"INSERT INTO imported_meetings VALUES('{expired}',{},16000,'Expired private fixture','en'); INSERT INTO imported_turns VALUES('{expired}',0,0,16000,'Expired fixture'); COMMIT;",
+        now-murmur_core::meetings::TRANSCRIPT_RETENTION_MS as i64-1).unwrap();
+    let status = std::process::Command::new("/usr/bin/sqlite3")
+        .arg(&screen.services.paths().db)
+        .arg(sql)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    screen.press("nav-meetings");
+    screen.press("meetings-audio-files");
+    assert!(screen.has("import-next"));
+    assert!(!screen.text().contains("Expired private fixture"));
+    screen.press("import-next");
+    assert!(screen.has("import-prev"));
+    assert!(screen.text().contains("Fixture import 50"));
+    // Natural retention can expire the only older row while a page is on
+    // screen. Simulate that clock boundary without a timing-dependent sleep.
+    screen.update(Main::simulate_visible_import_page_expiry);
+    screen.settle();
+    assert!(!screen.has("import-row-0"));
+    assert!(
+        screen.has("import-prev"),
+        "expired second page cannot strand navigation"
+    );
+    screen.press("import-prev");
+    screen.press("import-next");
+    screen.press("import-row-0");
+    assert!(screen.text().contains("Fixture transcript 50"));
+    screen.press("import-prev");
+    assert!(!screen.text().contains("Fixture transcript 50"));
+    screen.press("import-next");
+    screen.press("import-row-0");
+    screen.press("import-delete");
+    screen.press("sheet-confirm");
+    assert!(!screen.text().contains("Fixture import 50"));
+    assert!(
+        !screen.has("import-next"),
+        "empty last page returns to the first"
+    );
+    assert_eq!(
+        screen
+            .services
+            .meetings()
+            .unwrap()
+            .import_view(None)
+            .unwrap()
+            .unwrap()
+            .records
+            .len(),
+        50
+    );
+}

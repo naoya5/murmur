@@ -72,9 +72,13 @@ impl ImportStatus {
     }
 }
 
+pub const IMPORT_PAGE_SIZE: u32 = 50;
+
 #[derive(Debug, Clone)]
 pub struct ImportView {
     pub epoch: u64,
+    pub offset: u32,
+    pub has_more: bool,
     pub records: Vec<ImportSummary>,
     pub detail: Option<ImportDetail>,
 }
@@ -139,6 +143,38 @@ impl State {
     }
 }
 
+// A metadata probe can itself stall in VFS (e.g. an unavailable external
+// volume) despite O_NONBLOCK. Limit the whole app to one background pin;
+// unlike an admitted import, this does not reserve the capture lane or PCM.
+#[cfg(target_os = "macos")]
+static PIN_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+const PIN_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(target_os = "macos")]
+struct MetadataPin;
+#[cfg(target_os = "macos")]
+impl MetadataPin {
+    fn try_acquire() -> Result<Self, ImportError> {
+        PIN_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| ImportError::Busy)
+    }
+    fn check_deadline(started: Instant) -> Result<(), ImportError> {
+        if started.elapsed() >= PIN_TIMEOUT {
+            Err(ImportError::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+}
+#[cfg(target_os = "macos")]
+impl Drop for MetadataPin {
+    fn drop(&mut self) {
+        PIN_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
 impl Meetings {
     /// Called only for an explicit picker result. Metadata-only descriptor
     /// admission on a blocking worker, no decode until separate confirmation.
@@ -160,9 +196,18 @@ impl Meetings {
         }
         #[cfg(target_os = "macos")]
         {
-            let selection = crate::adapters::import_audio::inspect(&path).map_err(decode_error)?;
+            let _pin = MetadataPin::try_acquire()?;
+            let started = Instant::now();
+            let result = crate::adapters::import_audio::inspect(&path).map_err(decode_error);
+            MetadataPin::check_deadline(started)?;
+            let selection = result?;
             let inner = self.lock();
-            if !inner.enabled || !inner.imports.accepts(expected_epoch) {
+            if !inner.enabled
+                || !inner.supported
+                || inner.scanning
+                || !inner.machine.state().accepts_start()
+                || !inner.imports.accepts(expected_epoch)
+            {
                 return Err(ImportError::Busy);
             }
             Ok(ImportSelection { selection })
@@ -317,18 +362,35 @@ impl Meetings {
     /// Only the explicit import subview loads these rows. Never query or publish
     /// an import through an ordinary meeting identifier or excerpt API.
     pub fn import_view(&self, id: Option<&ImportId>) -> Result<Option<ImportView>, StoreError> {
+        self.import_page(id, 0)
+    }
+
+    /// Bounded pages allow every retained import to be read/deleted without
+    /// exposing the entire private library in one UI refresh.
+    pub fn import_page(
+        &self,
+        id: Option<&ImportId>,
+        offset: u32,
+    ) -> Result<Option<ImportView>, StoreError> {
         let inner = self.lock();
         if !inner.enabled || !inner.supported {
             return Ok(None);
         }
         let cutoff = library::cutoff(wall_now_ms());
-        let records = self.store.list_imports(cutoff, LIST_LIMIT)?;
+        let mut records = self
+            .store
+            .list_import_page(cutoff, IMPORT_PAGE_SIZE + 1, offset)?;
+        let has_more = records.len() > IMPORT_PAGE_SIZE as usize;
+        records.truncate(IMPORT_PAGE_SIZE as usize);
         let detail = id
+            .filter(|id| records.iter().any(|r| &r.id == *id))
             .map(|id| self.store.import_detail(id, cutoff))
             .transpose()?
             .flatten();
         Ok(Some(ImportView {
             epoch: inner.imports.epoch,
+            offset,
+            has_more,
             records,
             detail,
         }))
@@ -336,6 +398,16 @@ impl Meetings {
 
     pub fn import_epoch(&self) -> u64 {
         self.lock().imports.epoch
+    }
+
+    /// Small, current state for import UI. No capture records or text.
+    pub fn import_state(&self) -> (u64, ImportStatus, Option<ImportId>) {
+        let inner = self.lock();
+        (
+            inner.imports.epoch,
+            inner.imports.status.clone(),
+            inner.imports.job_id(),
+        )
     }
 
     pub fn delete_import(&self, id: &ImportId, epoch: u64) -> Result<bool, StoreError> {

@@ -2171,6 +2171,154 @@ impl Strings {
     }
 }
 
+/// Local file import has its own origin, not microphone/system audio strings.
+pub struct ImportText {
+    pub nav: &'static str,
+    pub back: &'static str,
+    pub title: &'static str,
+    pub local: &'static str,
+    pub choose: &'static str,
+    pub picker_message: &'static str,
+    pub help: &'static str,
+    pub consent: &'static str,
+    pub title_label: &'static str,
+    pub title_hint: &'static str,
+    pub confirm: &'static str,
+    pub selected_file: &'static str,
+    pub inspecting: &'static str,
+    pub converting: &'static str,
+    pub transcribing: &'static str,
+    pub cancelling: &'static str,
+    pub cancelling_help: &'static str,
+    pub complete: &'static str,
+    pub library: &'static str,
+    pub previous: &'static str,
+    pub next: &'static str,
+    pub empty: &'static str,
+    pub empty_detail: &'static str,
+    pub mixed: &'static str,
+    pub copy: &'static str,
+    pub copied: &'static str,
+    pub delete: &'static str,
+    pub delete_title: &'static str,
+    pub delete_body: &'static str,
+    pub deleted: &'static str,
+    pub changed: &'static str,
+    pub read_failed: &'static str,
+}
+
+pub fn import_strings(ja: bool) -> &'static ImportText {
+    if ja { &IMPORT_JA } else { &IMPORT_EN }
+}
+
+const IMPORT_EN: ImportText = ImportText {
+    nav: "Audio files",
+    back: "Recorded meetings",
+    title: "Imported audio",
+    local: "Local only",
+    choose: "Choose audio…",
+    picker_message: "Choose a downloaded WAV or M4A audio file (up to 1 hour)",
+    help: "WAV or M4A (AAC-LC/ALAC), up to 1 hour. Transcribed on this Mac with the selected Meetings model. The original is not changed; temporary audio is discarded. Transcripts are kept for 7 days and are excluded from CLI and MCP.",
+    consent: "I have permission to transcribe this recording. Murmur will read the chosen file locally, without recording audio or identifying speakers.",
+    title_label: "Title (optional)",
+    title_hint: "Import date if left empty",
+    confirm: "Transcribe locally",
+    selected_file: "Selected file",
+    inspecting: "Checking the selected file…",
+    converting: "Converting audio…",
+    transcribing: "Transcribing locally…",
+    cancelling: "Cancelling…",
+    cancelling_help: "Waiting for the current local decoder or recognition call to finish. Nothing partial is saved. If it does not finish, quit and reopen Murmur.",
+    complete: "Transcript saved",
+    library: "Imports",
+    previous: "Prev",
+    next: "Next",
+    empty: "No audio files imported yet",
+    empty_detail: "Choose an imported transcript to read it.",
+    mixed: "Mixed audio · speakers not identified",
+    copy: "Copy transcript",
+    copied: "Imported transcript copied.",
+    delete: "Delete",
+    delete_title: "Delete imported transcript?",
+    delete_body: "The saved transcript will be removed from this Mac. The original audio and any copies you made are unchanged. This cannot be undone.",
+    deleted: "Imported transcript deleted.",
+    changed: "The selected file or view has changed. Choose it again.",
+    read_failed: "Could not read the imported library. Try again.",
+};
+
+const IMPORT_JA: ImportText = ImportText {
+    nav: "音声ファイル",
+    back: "録音した会議",
+    title: "音声ファイルの取り込み",
+    local: "端末内のみ",
+    choose: "音声ファイルを選ぶ…",
+    picker_message: "ダウンロード済みのWAVまたはM4Aを選択（1時間以内）",
+    help: "WAV・M4A（AAC-LC/ALAC）、1時間以内。設定中の会議用ローカルモデルで文字起こしします。元のファイルは変更せず、一時音声は破棄します。文字起こしの保持は7日間、CLI・MCPには公開しません。",
+    consent: "この録音を文字起こしする許可があることを確認してください。選んだファイルを端末内で読み取り、録音や話者の推定は行いません。",
+    title_label: "タイトル（任意）",
+    title_hint: "未入力の場合は取り込み日時",
+    confirm: "端末内で文字起こし",
+    selected_file: "選んだファイル",
+    inspecting: "ファイルを確認中…",
+    converting: "音声を変換中…",
+    transcribing: "端末内で文字起こし中…",
+    cancelling: "停止処理中…",
+    cancelling_help: "現在の変換または認識処理の終了を待っています。途中の結果は保存しません。停止が進まない場合はMurmurを終了し、開き直してください。",
+    complete: "文字起こしを保存しました",
+    library: "取り込み済み",
+    previous: "前へ",
+    next: "次へ",
+    empty: "まだ音声を取り込んでいません",
+    empty_detail: "取り込んだ文字起こしを選んでください。",
+    mixed: "混合音声 · 話者の区別なし",
+    copy: "文字起こしをコピー",
+    copied: "取り込んだ文字起こしをコピーしました。",
+    delete: "削除",
+    delete_title: "文字起こしを削除しますか？",
+    delete_body: "このMac上の文字起こしを削除します。元の音声ファイルや既にコピーした内容は変更されません。元に戻せません。",
+    deleted: "取り込んだ文字起こしを削除しました。",
+    changed: "ファイルまたは画面の状態が変わりました。もう一度選んでください。",
+    read_failed: "取り込み済みの一覧を読み込めませんでした。再試行してください。",
+};
+
+pub fn import_error(ja: bool, error: murmur_runtime::meetings::ImportError) -> &'static str {
+    use murmur_runtime::meetings::ImportError::*;
+    match (ja, error) {
+        (true, Busy) => "処理が実行中か状態が変わりました。終了後にもう一度選んでください。",
+        (false, Busy) => {
+            "Another task is running or the view changed. Choose again when it finishes."
+        }
+        (true, Unsupported) => "Meetingsを有効にした対応Macで取り込んでください。",
+        (false, Unsupported) => "Enable Meetings on a supported Mac.",
+        (true, InvalidTitle) => "タイトルは改行なしの80文字以内にしてください。",
+        (false, InvalidTitle) => "Use a single-line title of up to 80 characters.",
+        (true, ModelMissing) => {
+            "会議用の認識モデルとVADが必要です（音声入力用とは異なる場合があります）。モデル画面から取得してください。"
+        }
+        (false, ModelMissing) => {
+            "The selected Meetings recognition model and VAD are required (these may differ from dictation). Open Models to obtain them."
+        }
+        (true, DiskFull) => "一時変換に必要なディスクの空き容量がありません。",
+        (false, DiskFull) => "Not enough free disk space for temporary conversion.",
+        (true, Limit) => "音声の長さ・サイズ、または一時ファイルの上限を超えています。",
+        (false, Limit) => "Audio length, file size, or temporary storage exceeds the limit.",
+        (true, InvalidFile) => "端末内にある正常なWAVまたはM4A（AAC-LC/ALAC）を選んでください。",
+        (false, InvalidFile) => "Choose a valid local WAV or M4A (AAC-LC/ALAC) file.",
+        (true, Changed) => IMPORT_JA.changed,
+        (false, Changed) => IMPORT_EN.changed,
+        (true, Cancelled) => "取り込みを中止しました。途中の結果は保存していません。",
+        (false, Cancelled) => "Import cancelled. No partial transcript was saved.",
+        (true, Timeout) => "処理時間の上限に達しました。元のファイルは変更していません。",
+        (false, Timeout) => "Processing timed out. The original file is unchanged.",
+        (true, Storage) => "文字起こしを保存できませんでした。もう一度選んでください。",
+        (false, Storage) => "Could not save the transcript. Choose the file again.",
+        (true, Recognition) => "音声認識が完了しませんでした。もう一度選んでください。",
+        (false, Recognition) => "Recognition did not complete. Choose the file again.",
+        (true, NoSpeech) => "音声から発話を認識できませんでした。",
+        (false, NoSpeech) => "No speech was recognized in the audio.",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

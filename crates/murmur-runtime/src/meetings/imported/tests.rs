@@ -259,3 +259,84 @@ fn real_japanese_wav_and_aac_import_through_local_asr() {
     inference.shutdown(Duration::from_secs(30));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn older_imports_remain_readable_and_deletable_beyond_first_page() {
+    let root = temp_root("import-paging");
+    let (arc, store) = coordinator(&root, true);
+    arc.set_enabled(true);
+    for _ in 0..51 {
+        let id = ImportId::new();
+        let detail = fixture_detail(id);
+        store.insert_import(&detail.summary, &detail.turns).unwrap();
+    }
+    let mut expired = fixture_detail(ImportId::new());
+    expired.summary.created_at_ms = library::cutoff(wall_now_ms()) - 1;
+    store
+        .insert_import(&expired.summary, &expired.turns)
+        .unwrap();
+    assert!(
+        arc.import_view(Some(&expired.summary.id))
+            .unwrap()
+            .unwrap()
+            .detail
+            .is_none()
+    );
+    store
+        .purge_imports_before(library::cutoff(wall_now_ms()))
+        .unwrap();
+    assert!(
+        store
+            .list_import_page(0, 100, 0)
+            .unwrap()
+            .iter()
+            .all(|r| r.id != expired.summary.id)
+    );
+    let first = arc.import_page(None, 0).unwrap().unwrap();
+    assert_eq!(first.records.len(), 50);
+    assert!(first.has_more);
+    let second = arc.import_page(None, IMPORT_PAGE_SIZE).unwrap().unwrap();
+    assert_eq!(second.records.len(), 1);
+    assert!(!second.has_more);
+    let older = second.records[0].id.clone();
+    assert!(first.records.iter().all(|r| r.id != older));
+    assert!(
+        arc.import_view(Some(&older))
+            .unwrap()
+            .unwrap()
+            .detail
+            .is_none()
+    );
+    assert!(
+        arc.import_page(Some(&older), IMPORT_PAGE_SIZE)
+            .unwrap()
+            .unwrap()
+            .detail
+            .is_some()
+    );
+    assert!(arc.delete_import(&older, arc.import_epoch()).unwrap());
+    assert!(
+        arc.import_page(None, IMPORT_PAGE_SIZE)
+            .unwrap()
+            .unwrap()
+            .records
+            .is_empty()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metadata_pin_deadline_reports_timeout_after_cooperative_checkpoint() {
+    let elapsed = Instant::now()
+        .checked_sub(PIN_TIMEOUT + Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(
+        MetadataPin::check_deadline(elapsed),
+        Err(ImportError::Timeout)
+    );
+    let first = MetadataPin::try_acquire().unwrap();
+    assert!(matches!(MetadataPin::try_acquire(), Err(ImportError::Busy)));
+    drop(first);
+    assert!(MetadataPin::try_acquire().is_ok());
+}
