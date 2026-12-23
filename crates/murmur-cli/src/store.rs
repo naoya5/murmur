@@ -110,6 +110,8 @@ fn authorize(ctx: AuthContext<'_>) -> Authorization {
     use AuthAction::*;
     let permitted = match ctx.action {
         Select => true,
+        // Imports are a separate local-only origin. Never add imported_meetings
+        // or imported_turns to an already granted captured-meeting scope.
         Read {
             table_name: "meetings" | "meeting_turns",
             ..

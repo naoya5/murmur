@@ -46,6 +46,8 @@ fresh opt-in.
 - Search is literal within one turn (ASCII case-insensitive), up to 256 characters; no regex,
   SQL wildcard or tokenization. Use `search -- '-term'` for a leading dash.
 
+Imported audio files are not exposed by these commands or MCP, even with the captured-meeting grant enabled.
+
 ## Optional MCP client
 
 Configure a trusted local client to launch one process over stdio. The exact configuration
