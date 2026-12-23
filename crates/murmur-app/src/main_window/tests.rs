@@ -2517,8 +2517,13 @@ fn whole_meeting_pause_toolbar_has_localized_status_at_minimum_size() {
                 PauseMode::Paused => labels.paused_all,
                 _ => labels.resuming_all,
             };
+            let scope = match mode {
+                PauseMode::Pausing => labels.pause_closing_scope,
+                PauseMode::Paused => labels.pause_scope,
+                _ => labels.pause_resume_scope,
+            };
             assert!(screen.text().contains(status));
-            assert!(screen.text().contains(labels.pause_scope));
+            assert!(screen.text().contains(scope));
             assert!(!screen.text().contains(labels.mic_scope));
             assert!(screen.has("meetings-pause-toggle"));
             assert!(screen.has("meetings-stop"));
