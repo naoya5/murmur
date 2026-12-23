@@ -156,3 +156,51 @@ a resumed source must not silently replay that signal or pretend silent buffers
 prove permission. Future work needs an explicit user-authorized verification
 flow for Resume, source-symmetric durable reservations/checkpoints, atomic
 both-source admission, and generation-fenced pause status across every surface.
+
+## All-source pause/resume draft
+
+The active Meetings toolbar adds Pause recording and Resume recording. Mic-only
+mute still has separate semantics. Pause is unavailable while the local mic is
+muted or changing state; the localized hint explains to resume the mic first.
+The session retains its mic reservation throughout; an active meeting cannot
+grant ordinary dictation while both sources are paused. There is no auto-resume.
+
+Pause fences both inputs before queuing closure. Only both owner acknowledgements
+and a durable sealed checkpoint publish Paused. A failed close interrupts with
+the admitted prefixes. Resume opens a confirmation naming the audible verification
+tone, bound to the exact recording UUID and pause epoch, so an old confirmation
+cannot restart a later pause. The confirmation authorizes a short known signal
+through existing playback verification; no output volume or mute change is made.
+Neither source is armed until both checked source opens return to the current
+session. The verification signal is not written. A denied/failed reopen or
+unacknowledged close interrupts instead of claiming successful resumption.
+
+The durable v2 reservation records both next source indices before either file is
+opened. Both initial durable resumed counts must be available and valid against
+the original host origin before one atomic manifest replacement admits them.
+Stop during a pending resume excludes unadmitted files. Recovery never infers
+a reserved segment's audio from file length. A crash after atomic pair checkpoint
+recovers the admitted prefixes of both sources; it does not restart recording.
+Normal one-segment v1 captures remain unchanged. As before, old v1-only builds
+must not open a multi-segment recovery draft.
+
+The clock keeps advancing through an intentional pause and counts toward the
+one-hour cap. Each later source retains its absolute offset from meeting start;
+the excluded interval contains no audio and no ASR request. Final transcript
+duration is the last admitted sample, so a trailing pause does not add silence
+to the file. Bookmarks during the acknowledged pause keep absolute offsets and
+can remain unmatched to a turn; transition-time markers are temporarily disabled.
+The toolbar, status-item clock and edge indicator distinguish paused/transitional
+states; Stop stays available. Live preview remains disabled after the first
+capture-control action, with a visible explanation.
+
+No real audio devices, permission prompts, or signal playback are used in the
+synthetic tests. Manual acceptance on isolated test data is required before
+adoption: use headphones and explicit personal test consent; speak and play a
+known phrase before Pause, wait for Paused, make distinct excluded mic and Mac
+sounds, confirm Resume (the short verification tone will play), wait for the
+Recording status, speak/play again, and Stop. Check physical owner closure,
+transcript source labels and absolute gaps, and that the excluded sounds/tone
+are absent. Repeat Stop while paused, cancel confirmation (no restart), late
+or refused audio permission/route, and Stop during verification. Do not record
+a personal meeting for this test.

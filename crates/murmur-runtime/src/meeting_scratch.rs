@@ -169,6 +169,8 @@ pub struct Manifest {
     /// until its first callback clock and a complete frame count are checkpointed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reserved_mic_index: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reserved_mac_index: Option<u16>,
     /// User-placed bookmarks on the same host clock as the two tracks. No text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     marker_host_ns: Vec<u64>,
@@ -191,6 +193,7 @@ impl Manifest {
             initial_counts_final: [false; 2],
             later_segments: Vec::new(),
             reserved_mic_index: None,
+            reserved_mac_index: None,
             marker_host_ns: Vec::new(),
         }
     }
@@ -323,38 +326,85 @@ impl Manifest {
         self.initial_counts_final[usize::from(source.order())]
     }
 
-    pub(crate) fn can_reserve_mic(&self) -> bool {
+    fn reservation(&self, source: Source) -> Option<u16> {
+        match source {
+            Source::Microphone => self.reserved_mic_index,
+            Source::MacAudio => self.reserved_mac_index,
+        }
+    }
+
+    fn set_reservation(&mut self, source: Source, index: Option<u16>) {
+        match source {
+            Source::Microphone => self.reserved_mic_index = index,
+            Source::MacAudio => self.reserved_mac_index = index,
+        }
+    }
+
+    fn can_reserve(&self, source: Source) -> bool {
         self.state == DraftState::Recording
             && self.audio_origin_ns != 0
-            && self.initial_count_final(Source::Microphone)
-            && self.reserved_mic_index.is_none()
+            && self.initial_count_final(source)
+            && self.reservation(source).is_none()
             && self
                 .later_segments
                 .iter()
-                .filter(|segment| segment.track.source == Source::Microphone)
+                .filter(|s| s.track.source == source)
                 .count()
                 < usize::from(MAX_LATER_SEGMENTS_PER_SOURCE)
     }
 
-    pub(crate) fn reserve_mic_segment(&mut self) -> Option<u16> {
-        if !self.can_reserve_mic() {
+    pub(crate) fn can_reserve_mic(&self) -> bool {
+        self.can_reserve(Source::Microphone)
+    }
+
+    fn reserve_segment(&mut self, source: Source) -> Option<u16> {
+        if !self.can_reserve(source) {
             return None;
         }
         let index = self
             .later_segments
             .iter()
-            .filter(|segment| segment.track.source == Source::Microphone)
-            .map(|segment| segment.index)
+            .filter(|s| s.track.source == source)
+            .map(|s| s.index)
             .max()
             .unwrap_or(0)
             + 1;
         self.schema_version = SCRATCH_SEGMENT_SCHEMA_VERSION;
-        self.reserved_mic_index = Some(index);
+        self.set_reservation(source, Some(index));
         Some(index)
+    }
+
+    pub(crate) fn reserve_mic_segment(&mut self) -> Option<u16> {
+        self.reserve_segment(Source::Microphone)
+    }
+
+    pub(crate) fn has_pair_capacity(&self) -> bool {
+        Source::ALL.iter().all(|source| {
+            self.reservation(*source).is_none()
+                && self
+                    .later_segments
+                    .iter()
+                    .filter(|s| s.track.source == *source)
+                    .count()
+                    < usize::from(MAX_LATER_SEGMENTS_PER_SOURCE)
+        })
+    }
+
+    pub(crate) fn can_reserve_pair(&self) -> bool {
+        Source::ALL.iter().all(|source| self.can_reserve(*source))
+    }
+
+    pub(crate) fn reserve_pair(&mut self) -> Option<[u16; 2]> {
+        let mut candidate = self.clone();
+        let mic = candidate.reserve_segment(Source::Microphone)?;
+        let mac = candidate.reserve_segment(Source::MacAudio)?;
+        *self = candidate;
+        Some([mic, mac])
     }
 
     pub(crate) fn clear_mic_reservation(&mut self) {
         self.reserved_mic_index = None;
+        self.reserved_mac_index = None;
         if self.later_segments.is_empty() {
             self.schema_version = SCRATCH_SINGLE_SCHEMA_VERSION;
         }
@@ -363,9 +413,13 @@ impl Manifest {
     /// Add/update only the reserved/current last microphone segment. The offset
     /// remains tied to its first accepted callback, never to appended file bytes.
     /// Validate transactionally before replacing admitted metadata.
-    pub(crate) fn checkpoint_mic_segment(&mut self, index: u16, mut track: TrackInfo) -> bool {
-        if track.source != Source::Microphone
-            || track.first_host_ns < self.audio_origin_ns
+    pub(crate) fn checkpoint_mic_segment(&mut self, index: u16, track: TrackInfo) -> bool {
+        track.source == Source::Microphone && self.checkpoint_segment(index, track)
+    }
+
+    pub(crate) fn checkpoint_segment(&mut self, index: u16, mut track: TrackInfo) -> bool {
+        let source = track.source;
+        if track.first_host_ns < self.audio_origin_ns
             || self.audio_origin_ns == 0
             || track.frames == 0
             || index == 0
@@ -394,14 +448,14 @@ impl Manifest {
             offset_frames,
             track,
         };
-        if candidate.reserved_mic_index == Some(index) {
+        if candidate.reservation(source) == Some(index) {
             candidate.later_segments.push(entry);
-            candidate.reserved_mic_index = None;
+            candidate.set_reservation(source, None);
         } else if let Some(last) = candidate
             .later_segments
             .iter_mut()
             .rev()
-            .find(|segment| segment.track.source == Source::Microphone)
+            .find(|segment| segment.track.source == source)
         {
             if last.index != index
                 || last.track.first_host_ns != entry.track.first_host_ns
@@ -464,21 +518,23 @@ impl Manifest {
         {
             return false;
         }
-        if self.reserved_mic_index.is_some_and(|index| {
-            self.schema_version != SCRATCH_SEGMENT_SCHEMA_VERSION
-                || self.audio_origin_ns == 0
-                || !self.initial_count_final(Source::Microphone)
-                || index
-                    != self
-                        .later_segments
-                        .iter()
-                        .filter(|s| s.track.source == Source::Microphone)
-                        .map(|s| s.index)
-                        .max()
-                        .unwrap_or(0)
-                        .saturating_add(1)
-                || index == 0
-                || index > MAX_LATER_SEGMENTS_PER_SOURCE
+        if Source::ALL.iter().any(|source| {
+            self.reservation(*source).is_some_and(|index| {
+                self.schema_version != SCRATCH_SEGMENT_SCHEMA_VERSION
+                    || self.audio_origin_ns == 0
+                    || !self.initial_count_final(*source)
+                    || index
+                        != self
+                            .later_segments
+                            .iter()
+                            .filter(|s| s.track.source == *source)
+                            .map(|s| s.index)
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_add(1)
+                    || index == 0
+                    || index > MAX_LATER_SEGMENTS_PER_SOURCE
+            })
         }) {
             return false;
         }

@@ -131,6 +131,8 @@ pub enum SystemAudioError {
 /// One open playback capture. Dropping it fences and closes it; the coordinator reads
 /// the separate physical close acknowledgement and PCM seal result.
 pub struct SystemAudio {
+    #[cfg(test)]
+    synthetic_closed: Option<bool>,
     hardware: Option<Hardware>,
     track: Option<Track>,
     rate: u32,
@@ -286,6 +288,15 @@ struct ClientData {
 }
 
 impl SystemAudio {
+    pub(crate) fn enable_checkpoint(&self) {
+        if let Some(track) = &self.track {
+            track.enable_checkpoint();
+        }
+    }
+    pub(crate) fn checkpoint(&self) -> Option<TrackStats> {
+        self.track.as_ref().and_then(Track::checkpoint)
+    }
+
     pub(crate) fn first_host_ns(&self) -> u64 {
         self.track.as_ref().map_or(0, |track| track.first_host_ns())
     }
@@ -411,6 +422,8 @@ impl SystemAudio {
         }
         tracing::info!(rate, channels, "system audio capture started");
         Ok(SystemAudio {
+            #[cfg(test)]
+            synthetic_closed: None,
             hardware: Some(hardware),
             track: Some(track),
             rate,
@@ -471,6 +484,8 @@ impl SystemAudio {
             .hardware
             .take()
             .is_some_and(|hardware| wait_for_close(move || hardware.close(), HAL_CLOSE_TIMEOUT));
+        #[cfg(test)]
+        let closed = self.synthetic_closed.unwrap_or(closed);
         let mut stats = track.stop(STOP_TIMEOUT);
         if !closed {
             tracing::warn!("system audio close was not acknowledged");
@@ -490,6 +505,42 @@ impl Drop for SystemAudio {
     }
 }
 
+#[cfg(test)]
+pub(crate) struct SyntheticSystemInput {
+    producer: Producer,
+    gate: Arc<CaptureGate>,
+}
+#[cfg(test)]
+impl SyntheticSystemInput {
+    pub(crate) fn push(&mut self, data: &[f32], at: u64) {
+        if !self.gate.fenced() && self.gate.recording.load(Ordering::Acquire) {
+            self.producer.push(data, at);
+        }
+    }
+}
+#[cfg(test)]
+pub(crate) fn synthetic_system_audio(
+    path: PathBuf,
+    fence: Arc<AtomicBool>,
+    armed: bool,
+    closed: bool,
+) -> (SystemAudio, SyntheticSystemInput) {
+    let (producer, track) =
+        Track::open(path, 16_000, 1, Box::new(|_| {})).expect("synthetic system track");
+    let gate = Arc::new(CaptureGate::new(fence));
+    gate.recording.store(armed, Ordering::Release);
+    (
+        SystemAudio {
+            synthetic_closed: Some(closed),
+            hardware: None,
+            track: Some(track),
+            rate: 16_000,
+            channels: 1,
+            gate: Arc::clone(&gate),
+        },
+        SyntheticSystemInput { producer, gate },
+    )
+}
 /// Mach ticks to nanoseconds. A failure (which the API does not document) leaves 1:1, and the
 /// timestamps stay monotonic even if they are in the wrong unit.
 #[allow(deprecated)] // `mach_timebase_info` has no safe wrapper in the dependency set.

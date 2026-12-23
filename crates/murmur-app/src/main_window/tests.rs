@@ -2472,3 +2472,87 @@ fn private_meeting_return_supersedes_the_quick_history_picker() {
     assert!(!screen.has("quick-history-picker"));
     assert!(screen.rt.state.meeting_records_hidden);
 }
+
+#[test]
+fn whole_meeting_pause_toolbar_has_localized_status_at_minimum_size() {
+    use murmur_runtime::meetings::{MicMode, PauseMode};
+    for japanese in [true, false] {
+        let mut screen = meetings_screen("meeting-pause-ui", true, japanese, (720.0, 480.0));
+        screen.press("nav-meetings");
+        fake_recording(&mut screen, "pause-ui-fixture", 74_000);
+        for mode in [PauseMode::Pausing, PauseMode::Paused, PauseMode::Resuming] {
+            screen.update(|main| {
+                let s = &mut main
+                    .snapshot
+                    .as_mut()
+                    .unwrap()
+                    .meetings
+                    .as_mut()
+                    .unwrap()
+                    .snapshot;
+                s.pause_mode = mode;
+                s.pause_ready = mode == PauseMode::Paused;
+                s.mic_mode = Some(MicMode::Recording);
+                s.mic_control_ready = false;
+                s.preview_blocked = true;
+                s.levels = [0.0, 0.0];
+            });
+            screen.settle();
+            let labels = &screen.rt.state.t().meetings;
+            let status = match mode {
+                PauseMode::Pausing => labels.pausing_all,
+                PauseMode::Paused => labels.paused_all,
+                _ => labels.resuming_all,
+            };
+            assert!(screen.text().contains(status));
+            assert!(screen.has("meetings-pause-toggle"));
+            assert!(screen.has("meetings-stop"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires GPU; set MURMUR_PREVIEW_DIR to existing scratch directory"]
+fn render_meeting_paused_preview() {
+    use murmur_runtime::meetings::{MicMode, PauseMode};
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+    let out = std::path::PathBuf::from(
+        std::env::var_os("MURMUR_PREVIEW_DIR").expect("preview directory"),
+    );
+    let (w, h) = (720, 480);
+    let gpu = Gpu::headless();
+    let target = Offscreen::new(&gpu.device, w, h);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    for (japanese, name) in [
+        (true, "Murmur-Paused-JA.png"),
+        (false, "Murmur-Paused-EN.png"),
+    ] {
+        let mut screen = meetings_screen(
+            "meeting-paused-render",
+            true,
+            japanese,
+            (w as f32, h as f32),
+        );
+        screen.press("nav-meetings");
+        fake_recording(&mut screen, "paused-render-fixture", 74_000);
+        screen.update(|main| {
+            let s = &mut main
+                .snapshot
+                .as_mut()
+                .unwrap()
+                .meetings
+                .as_mut()
+                .unwrap()
+                .snapshot;
+            s.pause_mode = PauseMode::Paused;
+            s.pause_ready = true;
+            s.mic_mode = Some(MicMode::Recording);
+            s.mic_control_ready = false;
+            s.preview_blocked = true;
+            s.levels = [0.0, 0.0];
+        });
+        screen.settle();
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut screen.rt);
+        write_png(&out.join(name), w, h, &target.read(&gpu.device)).unwrap();
+    }
+}

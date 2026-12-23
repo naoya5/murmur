@@ -19,7 +19,12 @@ pub(super) fn live(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
         "meetings-mark",
         format!("{} {count}/{MAX_MARKERS}", main.t().meetings.marker_add),
         false,
-        count >= MAX_MARKERS,
+        count >= MAX_MARKERS
+            || matches!(
+                snapshot.pause_mode,
+                murmur_runtime::meetings::PauseMode::Pausing
+                    | murmur_runtime::meetings::PauseMode::Resuming
+            ),
         move |main: &mut Main| {
             if main.meetings().is_some_and(|m| m.mark_moment(&id)) {
                 main.meetings_changed();

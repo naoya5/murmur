@@ -228,7 +228,12 @@ pub fn menu(model: &TrayModel) -> Vec<TrayItem> {
         };
         let state = match meeting {
             Activity::Opening => t.meeting_opening,
-            Activity::Recording { .. } => t.meeting_recording,
+            Activity::Recording { pause, .. } => match pause {
+                murmur_runtime::meetings::PauseMode::Live => t.meeting_recording,
+                murmur_runtime::meetings::PauseMode::Pausing => strings.meetings.pausing_all,
+                murmur_runtime::meetings::PauseMode::Paused => strings.meetings.paused_all,
+                murmur_runtime::meetings::PauseMode::Resuming => strings.meetings.resuming_all,
+            },
             Activity::Stopping => strings.meetings.state_stopping,
             Activity::Processing => t.meeting_processing,
         };
@@ -382,9 +387,18 @@ pub fn install(
 fn title(activity: Option<Activity>) -> String {
     match activity {
         Some(Activity::Recording {
-            elapsed_secs, lost, ..
+            elapsed_secs,
+            lost,
+            pause,
+            ..
         }) => {
-            let mark = if lost.is_some() { "⚠︎" } else { "●" };
+            let mark = if lost.is_some() {
+                "⚠︎"
+            } else if pause != murmur_runtime::meetings::PauseMode::Live {
+                "Ⅱ"
+            } else {
+                "●"
+            };
             format!("{mark} {:02}:{:02}", elapsed_secs / 60, elapsed_secs % 60)
         }
         _ => String::new(),
@@ -421,14 +435,16 @@ impl TrayUpdates {
                 Some(Activity::Recording {
                     generation: a,
                     lost: left,
+                    pause: pa,
                     ..
                 }),
                 Some(Activity::Recording {
                     generation: b,
                     lost: right,
+                    pause: pb,
                     ..
                 }),
-            ) if a == b && left == right => Update::Clock,
+            ) if a == b && left == right && pa == pb => Update::Clock,
             _ => Update::Menu,
         }
     }
@@ -622,6 +638,7 @@ mod tests {
             generation: Generation(7),
             elapsed_secs,
             lost: None,
+            pause: murmur_runtime::meetings::PauseMode::Live,
         }
     }
 
@@ -646,6 +663,7 @@ mod tests {
             generation: Generation(7),
             elapsed_secs: 65,
             lost: Some(murmur_core::meetings::Source::MacAudio),
+            pause: murmur_runtime::meetings::PauseMode::Live,
         });
         assert_eq!(updates.change(lost, false), Update::Menu);
         assert_eq!(title(lost), "⚠︎ 01:05");
@@ -687,6 +705,7 @@ mod tests {
                 generation: Generation(9),
                 elapsed_secs: 5,
                 lost: Some(murmur_core::meetings::Source::Microphone),
+                pause: murmur_runtime::meetings::PauseMode::Live,
             });
             let items = menu(&model);
             assert_eq!(enabled(&items, "meeting-warning"), Some(false));

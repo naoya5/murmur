@@ -1,7 +1,7 @@
 //! An unobtrusive return path while a meeting is recording behind another window.
 
 use murmur_core::meetings::{Generation, Source};
-use murmur_runtime::meetings::Activity;
+use murmur_runtime::meetings::{Activity, PauseMode};
 use rune::{
     Align, AppHandle, Cx, DisplayTarget, El, KeyPolicy, OverlayHandle, OverlayInput,
     OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, col, el, row, text,
@@ -18,6 +18,7 @@ struct Live {
     generation: Generation,
     secs: u64,
     lost: Option<Source>,
+    pause: PauseMode,
 }
 
 impl Live {
@@ -27,10 +28,12 @@ impl Live {
                 generation,
                 elapsed_secs,
                 lost,
+                pause,
             } => Some(Self {
                 generation,
                 secs: elapsed_secs,
                 lost,
+                pause,
             }),
             Activity::Opening | Activity::Stopping | Activity::Processing => None,
         }
@@ -154,8 +157,19 @@ fn view(card: &Card, _: &mut Cx<Card>) -> El {
     };
     let t = Tokens::dark();
     let clock = format!("{:02}:{:02}", live.secs / 60, live.secs % 60);
-    let label = s.meeting_return_to_live(&clock, live.lost);
-    let signal = if live.lost.is_some() {
+    let label = if live.pause == PauseMode::Live {
+        s.meeting_return_to_live(&clock, live.lost)
+    } else {
+        format!(
+            "{} {clock}",
+            match live.pause {
+                PauseMode::Pausing => s.meetings.pausing_all,
+                PauseMode::Paused => s.meetings.paused_all,
+                _ => s.meetings.resuming_all,
+            }
+        )
+    };
+    let signal = if live.lost.is_some() || live.pause != PauseMode::Live {
         t.yellow
     } else {
         t.green
@@ -218,11 +232,13 @@ mod tests {
                 generation: Generation(13),
                 elapsed_secs: 65,
                 lost: Some(Source::Microphone),
+                pause: PauseMode::Live,
             })),
             Some(Live {
                 generation: Generation(13),
                 secs: 65,
-                lost: Some(Source::Microphone)
+                lost: Some(Source::Microphone),
+                pause: PauseMode::Live,
             }),
         );
     }
@@ -259,6 +275,7 @@ mod tests {
                             generation: Generation(7),
                             secs: 65,
                             lost: None,
+                            pause: PauseMode::Live,
                         },
                         strings,
                     )),

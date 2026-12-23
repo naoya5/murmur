@@ -63,6 +63,16 @@ pub(super) fn canvas(
         Some(MicMode::Resuming) => (labels.mic_resuming, labels.mic_resuming, false),
         _ => (labels.mute_mic, labels.state_recording, true),
     };
+    use murmur_runtime::meetings::PauseMode;
+    let pause_id = snapshot.capture_id.clone();
+    let pause_epoch = snapshot.pause_epoch;
+    let pause_mode = snapshot.pause_mode;
+    let (pause_label, status) = match pause_mode {
+        PauseMode::Live => (labels.pause_all, mic_status),
+        PauseMode::Pausing => (labels.pause_all, labels.pausing_all),
+        PauseMode::Paused => (labels.resume_all, labels.paused_all),
+        PauseMode::Resuming => (labels.resume_all, labels.resuming_all),
+    };
     let header = row()
         .key("meetings-recording-toolbar")
         .w_full()
@@ -80,11 +90,15 @@ pub(super) fn canvas(
             el().key("meetings-recording-dot")
                 .size(7.0, 7.0)
                 .radius(radius::FULL)
-                .fill(t.red)
+                .fill(if pause_mode == PauseMode::Live {
+                    t.red
+                } else {
+                    t.ink2
+                })
                 .a11y_hidden(),
         )
         .child(
-            text(mic_status)
+            text(status)
                 .key("meetings-state")
                 .role("status")
                 .font(type_::SMALL)
@@ -112,6 +126,22 @@ pub(super) fn canvas(
         ))
         .child(ui::button(
             t,
+            "meetings-pause-toggle",
+            pause_label,
+            false,
+            pause_id.is_none() || !snapshot.pause_ready,
+            move |main: &mut Main| {
+                if let Some(id) = pause_id.as_deref() {
+                    if pause_mode == PauseMode::Paused {
+                        main.confirm_meeting_resume(id, pause_epoch);
+                    } else if let Some(m) = main.meetings() {
+                        m.set_paused(id, pause_epoch, true);
+                    }
+                }
+            },
+        ))
+        .child(ui::button(
+            t,
             "meetings-stop",
             labels.stop,
             true,
@@ -123,6 +153,15 @@ pub(super) fn canvas(
             },
         ));
 
+    let header = if snapshot.mic_mode == Some(MicMode::Muted) {
+        col().gap(space::S1).child(header).child(
+            text(labels.pause_requires_mic)
+                .font(type_::SMALL)
+                .color(t.ink2),
+        )
+    } else {
+        header
+    };
     let tabs = row()
         .key("meetings-live-toolbar")
         .w_full()

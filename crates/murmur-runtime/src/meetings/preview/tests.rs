@@ -159,6 +159,7 @@ fn preview_toggle_is_recording_only_and_failure_leaves_the_capture_alone() {
             id: id.clone(),
             mic: None,
             mic_control: crate::meetings::MicControl::default(),
+            pause: Default::default(),
             mac: None,
             manifest,
             lease: None,
