@@ -196,6 +196,20 @@ saved local-model summaries cite original transcript passages. An optional foreg
 suggestion may offer to open Meetings for selected calling apps; it never starts capture.
 Saved transcripts can be searched by title, date or utterance.
 
+**Recording controls:** Mic-only mute closes Murmur's meeting microphone, while Mac playback
+continues recording. Once mute is confirmed, ordinary dictation is available; its own output
+settings still apply. Complete or cancel dictation before manually resuming the meeting mic.
+Call participants can still hear your call-app microphone, and playback or echo can still be
+recorded on the Mac audio track. Whole-source Pause closes both recording inputs, not the call.
+It is unavailable during mic-only mute; choose Stop to halt both without recording the mic again.
+Whole-source Resume requires explicit confirmation of a short audible verification signal.
+Dictation is unavailable while both sources are paused. Live captions stop after the first
+capture-control transition; the final transcript preserves admitted audio's original timing.
+Elapsed time continues through pauses and counts toward the one-hour cap. Device/route/TCC
+behavior may vary; real-device acceptance remains pending. Meetings still require the separate
+legacy recognition model for the chosen language (Haas-ja v1.0 for Japanese), even with v1.5
+dictation enabled.
+
 While a meeting records and its window isn't in focus, a small button on the primary
 display's right edge shows the time. Click it to re-open the live meeting without showing
 previous recordings. It is gone when recording stops.
