@@ -79,6 +79,59 @@ fn render_meeting_clarity_flow() {
                 snap.marker_count = 1;
             });
             write(&mut screen, "session");
+            // Fixed synthetic dialogue only. This checks presentation, not ASR accuracy.
+            screen.update(move |main| {
+                use murmur_core::{
+                    meetings::{Source, frame_at},
+                    ports::RawTranscript,
+                };
+                use murmur_runtime::meetings::{Caption, PreviewSnapshot};
+                let rows = [
+                    (
+                        Source::Microphone,
+                        69_000,
+                        true,
+                        if ja {
+                            "では、金曜日の午後にもう一度確認しましょう。"
+                        } else {
+                            "Let’s review the draft together on Friday afternoon."
+                        },
+                    ),
+                    (
+                        Source::MacAudio,
+                        58_000,
+                        false,
+                        if ja {
+                            "木曜日までに資料をまとめます。最初に変更点を共有しますね。"
+                        } else {
+                            "I’ll have the notes ready on Thursday. I’ll start with what changed."
+                        },
+                    ),
+                ]
+                .into_iter()
+                .map(|(source, at, updating, msg)| Caption {
+                    source,
+                    start_frame: frame_at(at),
+                    anchor_frame: frame_at(at),
+                    updating,
+                    raw: RawTranscript {
+                        text: msg.into(),
+                        languages: vec![],
+                    }
+                    .into(),
+                })
+                .collect();
+                main.active_meeting.fixture_preview = Some(PreviewSnapshot {
+                    rows,
+                    unavailable: false,
+                });
+            });
+            assert!(
+                screen
+                    .text()
+                    .contains(screen.rt.state.t().meetings.preview_updating)
+            );
+            write(&mut screen, "live");
             if w == 980 {
                 let memo = format!("tab-{}", screen.rt.state.t().meetings.active_memo);
                 screen.press(&memo);
