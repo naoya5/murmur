@@ -118,7 +118,7 @@ pub fn run() {
         let enabled = Arc::clone(&shell.services);
         let notify = Arc::clone(&shell.host);
         updater::schedule(
-            move |info| notify.offer_update(info),
+            move |release| notify.offer_update(release),
             move || enabled.settings().auto_check_updates,
         );
     }

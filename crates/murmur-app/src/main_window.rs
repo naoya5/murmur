@@ -1417,6 +1417,25 @@ impl Main {
     /// Downloads, verifies and installs the release on offer, then quits into the new build. The
     /// workflow is `useUpdates().install` in `src/app/updates.tsx`.
     pub fn install_update(&mut self, rendered: u64) {
+        // A download may take minutes. Refuse to start in the middle of audio work,
+        // and never exit from its completion callback even if that work started meanwhile.
+        if self.updates.revision() != rendered || self.updates.busy() {
+            return;
+        }
+        if self.services.as_ref().is_none_or(|app| {
+            !matches!(
+                app.pill_state().view,
+                murmur_core::session::PillView::Hidden
+                    | murmur_core::session::PillView::Notice { .. }
+            ) || app.mic_lease().current().is_some()
+                || app
+                    .meetings()
+                    .is_some_and(|meetings| meetings.activity().is_some())
+        }) || self.haas_enrollment_busy
+        {
+            self.toast(self.t().settings.update_audio_busy);
+            return;
+        }
         let Some((attempt, release)) = self.updates.begin_install(rendered) else {
             return;
         };
@@ -1433,13 +1452,11 @@ impl Main {
             },
             move |main: &mut Main, result: Result<std::path::PathBuf, updater::UpdateError>| {
                 match result {
-                    // Installation is committed. Exit normally; shutdown releases the exclusive
-                    // instance lock before LaunchServices starts the new bundle.
+                    // The app may now be recording, even if idle when clicked. Only normal
+                    // user-initiated Quit can activate the installed release.
                     Ok(bundle) => {
                         tracing::info!(bundle = %bundle.display(), "the update was installed");
-                        if let Some(handle) = main.handle() {
-                            handle.quit();
-                        }
+                        main.updates.installed(attempt);
                     }
                     Err(error) => main.updates.install_failed(attempt, error),
                 }
@@ -1788,13 +1805,17 @@ fn banner_of(main: &Main) -> Option<ui::Banner> {
         _ => None,
     };
     Some(ui::Banner {
-        title: main
-            .updates
-            .progress()
-            .map(|stage| main.t().update_progress(stage))
-            .unwrap_or_else(|| main.t().update_available(&info.version)),
+        title: if matches!(main.updates.status, updater::Status::Ready(_)) {
+            main.t().settings.update_quit_hint.to_owned()
+        } else {
+            main.updates
+                .progress()
+                .map(|stage| main.t().update_progress(stage))
+                .unwrap_or_else(|| main.t().update_available(&info.version))
+        },
         error,
         installing: main.updates.progress().is_some(),
+        ready: matches!(main.updates.status, updater::Status::Ready(_)),
     })
 }
 

@@ -144,6 +144,8 @@ pub enum Status {
     UpToDate,
     Available(Release),
     Installing(Release, Progress),
+    /// New bytes are installed; never interrupt ongoing work by quitting automatically.
+    Ready(Release),
     /// The last attempt failed; the release it failed on, if it got that far.
     Failed {
         error: UpdateError,
@@ -172,12 +174,17 @@ impl Default for State {
 impl State {
     /// A check or an install runs: both buttons are disabled and the row spins.
     pub fn busy(&self) -> bool {
-        matches!(self.status, Status::Checking | Status::Installing(..))
+        matches!(
+            self.status,
+            Status::Checking | Status::Installing(..) | Status::Ready(_)
+        )
     }
 
     fn release(&self) -> Option<&Release> {
         match &self.status {
-            Status::Available(release) | Status::Installing(release, _) => Some(release),
+            Status::Available(release)
+            | Status::Ready(release)
+            | Status::Installing(release, _) => Some(release),
             Status::Failed { release, .. } => release.as_ref(),
             Status::Idle | Status::Checking | Status::UpToDate => None,
         }
@@ -281,6 +288,15 @@ impl State {
         }
     }
 
+    pub fn installed(&mut self, attempt: u64) {
+        if self.revision == attempt
+            && let Status::Installing(release, _) = &self.status
+        {
+            self.status = Status::Ready(release.clone());
+            self.changed();
+        }
+    }
+
     /// Retain exactly what failed, including its signature, for an explicit retry.
     pub fn install_failed(&mut self, attempt: u64, error: UpdateError) {
         if self.revision == attempt
@@ -376,6 +392,11 @@ fn client() -> Result<reqwest::Client, UpdateError> {
         .user_agent(USER_AGENT)
         .build()
         .map_err(|error| UpdateError::Check(format!("no HTTP client: {error}")))
+}
+
+#[cfg(test)]
+fn local_fixture_client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
 }
 
 /// Checks the endpoint once. `None` means this build is current.

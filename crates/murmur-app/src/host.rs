@@ -53,6 +53,37 @@ pub struct RuneHost {
     /// The pill's UI language, which the tray labels follow. Read from the settings on every push.
     ui_ja: Mutex<bool>,
     suggestions: Suggestions,
+    pub(crate) update_inbox: Arc<UpdateInbox>,
+}
+
+/// Background checks can finish before Rune attaches its window. Both the warm and early
+/// notification paths deliver the same complete release through this inbox.
+#[derive(Default)]
+pub(crate) struct UpdateInbox(Mutex<Option<crate::updater::Release>>);
+
+impl UpdateInbox {
+    fn put(&self, release: crate::updater::Release) {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().is_none_or(|old| {
+            crate::updater::is_newer(&old.info.version, &release.info.version) == Ok(true)
+        }) {
+            *slot = Some(release);
+        }
+    }
+
+    pub(crate) fn deliver(&self, main: &mut Main) {
+        let offer = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(release) = offer {
+            main.offer_update(release);
+        }
+    }
 }
 
 impl RuneHost {
@@ -69,6 +100,7 @@ impl RuneHost {
             tray_updates: Arc::default(),
             ui_ja: Mutex::new(ui_ja),
             suggestions: Suggestions::default(),
+            update_inbox: Arc::default(),
         }
     }
 
@@ -87,6 +119,7 @@ impl RuneHost {
             self.suggestions.sync(&self.services, &main);
             *slot = Some(main);
         }
+        self.deliver_update_offer();
         if self.overlay_wanted.load(Ordering::SeqCst)
             && let Err(error) = self.build_overlay()
         {
@@ -154,12 +187,15 @@ impl RuneHost {
 
     /// A background check found a release: the window's banner offers it the next time it draws.
     pub fn offer_update(&self, release: crate::updater::Release) {
-        let main = self.main.lock().ok().and_then(|slot| slot.clone());
-        let Some(main) = main else {
-            tracing::info!(version = %release.info.version, "an update is available");
-            return;
-        };
-        main.update(move |main: &mut Main, _tx| main.offer_update(release));
+        self.update_inbox.put(release);
+        self.deliver_update_offer();
+    }
+
+    fn deliver_update_offer(&self) {
+        if let Some(handle) = self.main.lock().ok().and_then(|slot| slot.clone()) {
+            let inbox = Arc::clone(&self.update_inbox);
+            handle.update(move |main: &mut Main, _tx| inbox.deliver(main));
+        }
     }
 
     /// The tray's model as it is now.

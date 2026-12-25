@@ -199,6 +199,7 @@ pub struct Banner {
     pub error: Option<String>,
     /// An install runs: the primary button says so and both are disabled.
     pub installing: bool,
+    pub ready: bool,
 }
 
 /// The update banner: the version, what changed, and the button that installs it.
@@ -232,12 +233,14 @@ pub fn update_banner<S: 'static>(
                 .wrap(),
         );
     }
-    let install_label = if banner.installing {
+    let install_label = if banner.ready {
+        s.settings.update_ready
+    } else if banner.installing {
         s.settings.installing
     } else if banner.error.is_some() {
         s.common.retry
     } else {
-        s.settings.install_and_restart
+        s.settings.install_update
     };
     row()
         .key("update-banner")
@@ -272,7 +275,7 @@ pub fn update_banner<S: 'static>(
             "banner-install",
             install_label,
             true,
-            banner.installing,
+            banner.installing || banner.ready,
             on_install,
         ))
         .child(icon_button(
@@ -280,7 +283,7 @@ pub fn update_banner<S: 'static>(
             "banner-dismiss",
             "×",
             s.settings.dismiss,
-            banner.installing,
+            banner.installing || banner.ready,
             on_dismiss,
         ))
 }
