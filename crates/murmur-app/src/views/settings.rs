@@ -1427,10 +1427,10 @@ fn updates_group(main: &Main, t: Tokens) -> El {
     let status = match &updates.status {
         updater::Status::Idle => None,
         updater::Status::Checking => Some(s.settings.checking.to_owned()),
+        updater::Status::Ready(_) => Some(s.settings.update_quit_hint.to_owned()),
         updater::Status::UpToDate => Some(s.settings.up_to_date.to_owned()),
-        updater::Status::Available(info) | updater::Status::Installing(info) => {
-            Some(s.update_available(&info.version))
-        }
+        updater::Status::Available(release) => Some(s.update_available(&release.info.version)),
+        updater::Status::Installing(_, stage) => Some(s.update_progress(*stage)),
         // The error line already says what went wrong.
         updater::Status::Failed { .. } => None,
     };
@@ -1438,7 +1438,7 @@ fn updates_group(main: &Main, t: Tokens) -> El {
         updater::Status::Failed { error, .. } => Some(s.update_failed(error)),
         _ => None,
     };
-    let installing = matches!(updates.status, updater::Status::Installing(_));
+    let installing = matches!(updates.status, updater::Status::Installing(..));
     let mut control = row().gap(space::S2).child(ui::button(
         t,
         "settings-check-updates",
@@ -1448,17 +1448,33 @@ fn updates_group(main: &Main, t: Tokens) -> El {
         |main: &mut Main| main.check_updates(),
     ));
     if updates.info().is_some() {
+        let rendered = updates.revision();
         control = control.child(ui::button(
             t,
             "settings-install-update",
-            if installing {
+            if matches!(updates.status, updater::Status::Ready(_)) {
+                s.settings.update_ready
+            } else if installing {
                 s.settings.installing
+            } else if error.is_some() {
+                s.common.retry
             } else {
-                s.settings.install_and_restart
+                s.settings.install_update
             },
             true,
             updates.busy(),
-            |main: &mut Main| main.install_update(),
+            move |main: &mut Main| main.install_update(rendered),
+        ));
+    }
+    if matches!(updates.status, updater::Status::Ready(_)) {
+        let rendered = updates.revision();
+        control = control.child(ui::button(
+            t,
+            "settings-cancel-prepared-update",
+            s.settings.cancel_prepared,
+            false,
+            false,
+            move |main: &mut Main| main.dismiss_update(rendered),
         ));
     }
     let mut rows = vec![

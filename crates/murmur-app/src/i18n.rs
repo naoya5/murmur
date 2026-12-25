@@ -288,7 +288,11 @@ pub struct SettingsText {
     pub checking: &'static str,
     pub up_to_date: &'static str,
     pub installing: &'static str,
-    pub install_and_restart: &'static str,
+    pub cancel_prepared: &'static str,
+    pub update_ready: &'static str,
+    pub update_quit_hint: &'static str,
+    pub update_audio_busy: &'static str,
+    pub install_update: &'static str,
     pub update_check_failed: &'static str,
     pub update_install_failed: &'static str,
     pub release_notes: &'static str,
@@ -1134,6 +1138,23 @@ impl Strings {
         }
     }
 
+    /// A truthful installation stage, including a percentage only when the server supplies a length.
+    pub fn update_progress(&self, progress: crate::updater::Progress) -> String {
+        use crate::updater::Progress::*;
+        let label = match (self.locale, progress) {
+            (Locale::En, Downloading(_)) => "Downloading update",
+            (Locale::Ja, Downloading(_)) => "アップデートをダウンロード中",
+            (Locale::En, Verifying) => "Verifying signature",
+            (Locale::Ja, Verifying) => "署名を確認中",
+            (Locale::En, Installing) => "Preparing update",
+            (Locale::Ja, Installing) => "アップデートを準備中",
+        };
+        match progress {
+            Downloading(Some(percent)) => format!("{label} ({percent}%)"),
+            _ => label.to_owned(),
+        }
+    }
+
     /// The sentence under an update that failed: what it could not do, and why.
     pub fn update_failed(&self, error: &crate::updater::UpdateError) -> String {
         let head = if error.kind() == "check" {
@@ -1382,8 +1403,12 @@ pub static EN: Strings = Strings {
         check_for_updates: "Check for updates",
         checking: "Checking",
         up_to_date: "Murmur is up to date",
-        installing: "Installing",
-        install_and_restart: "Install and restart",
+        installing: "Preparing",
+        install_update: "Prepare update",
+        cancel_prepared: "Cancel update",
+        update_ready: "Update ready",
+        update_quit_hint: "Update ready. Finish your work, then choose Quit Murmur from the menu bar to install and open the new version.",
+        update_audio_busy: "Finish recording and transcription before installing the update.",
         update_check_failed: "Could not reach GitHub to check for updates",
         update_install_failed: "The update could not be installed",
         release_notes: "What changed",
@@ -1851,8 +1876,12 @@ pub static JA: Strings = Strings {
         check_for_updates: "アップデートを確認",
         checking: "確認中",
         up_to_date: "最新のバージョンです",
-        installing: "インストール中",
-        install_and_restart: "インストールして再起動",
+        installing: "準備中",
+        install_update: "アップデートを準備",
+        cancel_prepared: "更新を取り消す",
+        update_ready: "更新準備完了",
+        update_quit_hint: "更新の準備ができました。作業を終えてメニューバーの「Murmur を終了」を選ぶと、更新して新しい版を開きます。",
+        update_audio_busy: "録音や文字起こしを終えてからアップデートしてください。",
         update_check_failed: "GitHub に接続できず、アップデートを確認できませんでした",
         update_install_failed: "アップデートをインストールできませんでした",
         release_notes: "変更点",

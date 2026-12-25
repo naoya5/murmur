@@ -84,6 +84,10 @@ depends on the chosen model, device, recording and whether the model is already 
    and Silero VAD only after you click Download. Choose the legacy Japanese model instead if
    desired. Existing settings, installed models and selections are not changed on update.
 
+**Updating an existing Mac:** Settings > About can check for updates manually. Prepare the update outside recording or transcription. The banner shows download, signature verification, and preparation. When it says **Update ready**, finish your work and choose **Quit Murmur** from the menu bar to install and open the new version. You can cancel a prepared update in Settings > About. An update never stops a meeting just because its download finished.
+
+If an older build shows an update but its button does nothing, quit after recording ends and drag the new Murmur.app from the [official release DMG](https://github.com/naoya5/murmur/releases/latest) over the old app in Applications. Replace only the app, not its data folder. Confirm the version in Settings > About.
+
 Murmur asks only for the permissions it uses, right before it uses them:
 
 | Permission | Why | When |
