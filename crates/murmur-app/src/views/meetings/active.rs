@@ -23,6 +23,10 @@ pub(crate) struct Active {
     pane: Pane,
     expanded: bool,
     memo: TextEdit,
+    // A headless Rune renderer has no audio session. Synthetic, in-memory captions can
+    // exercise the real layout without starting a microphone or touching a local model.
+    #[cfg(test)]
+    pub(crate) fixture_preview: Option<PreviewSnapshot>,
 }
 
 impl Active {
@@ -54,6 +58,8 @@ pub(super) fn canvas(
         .capture_id
         .as_deref()
         .filter(|id| active.belongs_to(id));
+    #[cfg(test)]
+    let preview = preview.or_else(|| draft_id.and(active.fixture_preview.as_ref()));
     let stop_id = snapshot.capture_id.clone();
     let mic_id = snapshot.capture_id.clone();
     let (mic_action, mic_status, mute) = match snapshot.mic_mode {
