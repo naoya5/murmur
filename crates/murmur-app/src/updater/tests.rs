@@ -232,11 +232,9 @@ fn the_state_offers_a_release_and_the_banner_can_be_dismissed() {
     state.begin_check();
     assert!(state.busy(), "a check disables the buttons");
     assert!(state.info().is_none());
-    let info = UpdateInfo {
-        version: "9.9.9".to_owned(),
-        notes: None,
-        date: None,
-    };
+    let info = parse_manifest(&manifest("9.9.9"), "0.1.0")
+        .unwrap()
+        .unwrap();
     state.checked(Some(info.clone()));
     assert_eq!(state.status, Status::Available(info.clone()));
     assert!(!state.busy());
@@ -254,30 +252,32 @@ fn an_up_to_date_check_and_a_failed_install_read_differently() {
     assert_eq!(state.status, Status::UpToDate);
     assert!(state.banner().is_none());
 
-    let info = UpdateInfo {
-        version: "9.9.9".to_owned(),
-        notes: Some("Notes".to_owned()),
-        date: None,
-    };
+    let info = parse_manifest(&manifest("9.9.9"), "0.2.0")
+        .unwrap()
+        .unwrap();
     state.offer(info.clone());
     assert_eq!(state.status, Status::Available(info.clone()));
-    state.begin_install();
-    assert_eq!(state.status, Status::Installing(info.clone()));
+    let (attempt, job) = state.begin_install(state.revision()).unwrap();
+    assert_eq!(job, info);
     assert!(state.busy());
-    // A background check during an install does not take the row away from it.
-    state.offer(UpdateInfo {
-        version: "10.0.0".to_owned(),
-        notes: None,
-        date: None,
-    });
-    assert_eq!(state.status, Status::Installing(info.clone()));
+    assert!(state.begin_install(state.revision()).is_none());
+    // A manual check in progress or active download takes precedence over a stale notification.
+    state.offer(
+        parse_manifest(&manifest("10.0.0"), "0.2.0")
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(
+        state.status,
+        Status::Installing(info.clone(), Progress::Downloading(None))
+    );
     let error = UpdateError::Install("the disk is full".to_owned());
-    state.install_failed(error.clone());
+    state.install_failed(attempt, error.clone());
     assert_eq!(
         state.status,
         Status::Failed {
             error,
-            info: Some(info)
+            release: Some(info)
         }
     );
     assert!(
@@ -294,4 +294,107 @@ fn a_failed_check_has_no_release_to_show() {
     assert!(state.info().is_none());
     assert!(state.banner().is_none());
     assert!(!state.busy(), "the buttons come back");
+}
+
+#[test]
+fn stale_offers_and_progress_cannot_retarget_a_retry_or_undo_dismissal() {
+    let release = |v| parse_manifest(&manifest(v), "0.2.0").unwrap().unwrap();
+    let mut state = State::default();
+    state.offer(release("2.0.0"));
+    state.dismissed = true;
+    state.offer(release("1.9.9"));
+    state.offer(release("2.0.0"));
+    assert!(state.banner().is_none());
+    assert_eq!(state.release(), Some(&release("2.0.0")));
+    let stale_button = state.revision();
+    state.offer(release("2.0.1"));
+    assert!(state.begin_install(stale_button).is_none());
+    state.dismiss(stale_button);
+    assert!(state.banner().is_some());
+    let (first, signed) = state.begin_install(state.revision()).unwrap();
+    state.install_failed(first, UpdateError::Install("network unavailable".into()));
+    state.offer(release("2.0.1"));
+    assert!(matches!(state.status, Status::Failed { .. }));
+    let (retry, retried) = state.begin_install(state.revision()).unwrap();
+    assert_eq!(signed, retried);
+    state.advance(first, Progress::Installing);
+    state.install_failed(first, UpdateError::Install("stale".into()));
+    assert_eq!(state.progress(), Some(Progress::Downloading(None)));
+    state.advance(retry, Progress::Verifying);
+    state.advance(retry, Progress::Downloading(Some(15)));
+    assert_eq!(state.progress(), Some(Progress::Verifying));
+    let mut checking = State::default();
+    checking.begin_check();
+    checking.offer(release("2.0.1"));
+    assert!(matches!(checking.status, Status::Checking));
+    checking.checked(Some(release("2.0.2")));
+    assert_eq!(
+        checking.begin_install(checking.revision()).unwrap().1,
+        release("2.0.2")
+    );
+}
+
+/// A real, loopback-only HTTP response. No release endpoint, real app or signing key is used.
+fn fetch_fixture(response: &'static [u8]) -> (Result<Vec<u8>, UpdateError>, Vec<Progress>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let started = Instant::now();
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut request = [0; 2048];
+                    let _ = stream.read(&mut request).unwrap();
+                    stream.write_all(response).unwrap();
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(started.elapsed() < Duration::from_secs(4));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("local HTTP fixture: {error}"),
+            }
+        }
+    });
+    let samples = std::cell::RefCell::new(Vec::new());
+    let result = blocking_runtime().unwrap().block_on(async {
+        // Explicitly bypass system proxies for this private test socket.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            download(&client, &format!("http://{address}/test"), &|p| {
+                samples.borrow_mut().push(p)
+            }),
+        )
+        .await
+        .unwrap()
+    });
+    worker.join().unwrap();
+    (result, samples.into_inner())
+}
+
+#[test]
+fn local_download_reports_real_progress_and_keeps_unknown_length_indeterminate() {
+    let (sized, samples) =
+        fetch_fixture(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest");
+    assert_eq!(sized.unwrap(), b"test");
+    assert_eq!(samples.last(), Some(&Progress::Downloading(Some(100))));
+    let (unknown, samples) = fetch_fixture(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ntest");
+    assert_eq!(unknown.unwrap(), b"test");
+    assert!(samples.is_empty());
+    let (truncated, _) =
+        fetch_fixture(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ntest");
+    assert!(matches!(truncated, Err(UpdateError::Install(_))));
+    let (oversize, _) =
+        fetch_fixture(b"HTTP/1.1 200 OK\r\nContent-Length: 536870913\r\nConnection: close\r\n\r\n");
+    assert!(oversize.unwrap_err().message().contains("larger"));
 }

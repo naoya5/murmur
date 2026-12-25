@@ -234,6 +234,8 @@ pub fn update_banner<S: 'static>(
     }
     let install_label = if banner.installing {
         s.settings.installing
+    } else if banner.error.is_some() {
+        s.common.retry
     } else {
         s.settings.install_and_restart
     };

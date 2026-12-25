@@ -1017,11 +1017,15 @@ fn the_privacy_tab_shows_the_retention_and_the_permissions() {
 }
 
 /// A release the tests hand to the window: no network, only the words it draws.
-fn release(version: &str) -> crate::updater::UpdateInfo {
-    crate::updater::UpdateInfo {
-        version: version.to_owned(),
-        notes: Some("Faster paste on long dictations.".to_owned()),
-        date: Some("2025-02-01T09:00:00Z".to_owned()),
+fn release(version: &str) -> crate::updater::Release {
+    crate::updater::Release {
+        info: crate::updater::UpdateInfo {
+            version: version.to_owned(),
+            notes: Some("Faster paste on long dictations.".to_owned()),
+            date: Some("2025-02-01T09:00:00Z".to_owned()),
+        },
+        url: format!("https://example.invalid/{version}/fixture.app.tar.gz"),
+        signature: "test-only-signature".to_owned(),
     }
 }
 
@@ -1034,7 +1038,7 @@ fn the_banner_offers_a_release_and_can_be_put_away() {
     };
     let mut screen = Screen::open("updates-banner", &[]);
     screen.rt.state.settings_changed(&settings);
-    screen.update(|main: &mut Main| main.updates.offer(release("9.9.9")));
+    screen.update(|main: &mut Main| main.offer_update(release("9.9.9")));
     screen.settle();
     assert!(screen.has("update-banner"), "the banner is up");
     assert!(
@@ -1043,8 +1047,21 @@ fn the_banner_offers_a_release_and_can_be_put_away() {
         screen.text()
     );
     screen.press("banner-install");
-    // The window has no bundle and no event loop here, so nothing is installed: the press must
-    // still leave the banner where it was rather than take the window away.
+    // Real button, real install function; unbundled test binary refuses before network.
+    // This used to return silently because background checks dropped the URL and signature.
+    assert!(
+        screen.text().contains("not running from a .app bundle"),
+        "install was attempted"
+    );
+    assert!(screen.text().contains("Retry"));
+    screen.press("banner-install");
+    assert!(matches!(
+        screen.rt.state.updates.status,
+        updater::Status::Failed {
+            release: Some(_),
+            ..
+        }
+    ));
     screen.press("banner-dismiss");
     assert!(!screen.has("update-banner"), "the banner goes away");
     assert!(
@@ -1062,12 +1079,12 @@ fn a_failed_install_says_so_in_the_banner() {
     };
     let mut screen = Screen::new("updates-failed", settings, &[]);
     screen.update(|main: &mut Main| {
-        main.updates.offer(release("9.9.9"));
-        main.updates.begin_install();
-        main.updates
-            .install_failed(crate::updater::UpdateError::Install(
-                "the disk is full".into(),
-            ));
+        main.offer_update(release("9.9.9"));
+        let (attempt, _) = main.updates.begin_install(main.updates.revision()).unwrap();
+        main.updates.install_failed(
+            attempt,
+            crate::updater::UpdateError::Install("the disk is full".into()),
+        );
     });
     screen.settle();
     let text = screen.text();
@@ -1099,7 +1116,7 @@ fn the_about_tab_shows_the_updater_and_its_release() {
     );
     // A release on offer adds the install button and the notes.
     screen.update(|main: &mut Main| {
-        main.updates.offer(release("9.9.9"));
+        main.offer_update(release("9.9.9"));
     });
     screen.settle();
     assert!(screen.has("settings-install-update"));
@@ -1109,6 +1126,50 @@ fn the_about_tab_shows_the_updater_and_its_release() {
         "the notes are shown: {text}"
     );
     assert!(text.contains("Version 9.9.9 is available"), "{text}");
+}
+
+#[test]
+fn background_offer_about_button_installs_and_shows_japanese_progress() {
+    let settings = Settings {
+        onboarding_completed: true,
+        ui_language: UiLanguage::Ja,
+        ..Settings::default()
+    };
+    let mut screen = Screen::sized("update-jp-progress", settings, &[], (1200.0, 1200.0));
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::JA.settings.about));
+    screen.update(|main| main.offer_update(release("9.9.9")));
+    screen.press("settings-install-update");
+    assert!(screen.text().contains("not running from a .app bundle"));
+    assert!(screen.text().contains("再試行"));
+    let (attempt, _) = screen
+        .rt
+        .state
+        .updates
+        .begin_install(screen.rt.state.updates.revision())
+        .unwrap();
+    screen
+        .rt
+        .state
+        .updates
+        .advance(attempt, updater::Progress::Downloading(Some(40)));
+    screen.settle();
+    assert!(screen.text().contains("ダウンロード中 (40%)"));
+    screen
+        .rt
+        .state
+        .updates
+        .advance(attempt, updater::Progress::Verifying);
+    screen.settle();
+    assert!(screen.text().contains("署名を確認中"));
+    assert!(
+        screen
+            .rt
+            .state
+            .updates
+            .begin_install(screen.rt.state.updates.revision())
+            .is_none()
+    );
 }
 
 #[test]
