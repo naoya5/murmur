@@ -425,8 +425,8 @@ pub fn check_now() -> Result<Option<Release>, UpdateError> {
     }
 }
 
-/// Downloads, verifies and installs `release`, then starts the new build. Returns the bundle that
-/// was replaced. Runs from a blocking thread.
+/// Downloads, verifies and installs `release`, then queues a restart after the old instance
+/// has finished shutting down. Runs from a blocking thread.
 pub fn install_now(release: &Release, progress: impl Fn(Progress)) -> Result<PathBuf, UpdateError> {
     let runtime = blocking_runtime().map_err(UpdateError::Install)?;
     match runtime.block_on(async {
@@ -450,6 +450,7 @@ fn blocking_runtime() -> Result<tokio::runtime::Runtime, String> {
 /// Downloads the artifact, verifies it, unpacks it and puts it where the running bundle is.
 async fn install(release: &Release, progress: &impl Fn(Progress)) -> Result<PathBuf, UpdateError> {
     let bundle = current_bundle().ok_or_else(|| UpdateError::Install(NOT_BUNDLED.to_owned()))?;
+    let original = bundle_identity(&bundle)?;
     let client = client().map_err(|error| match error {
         UpdateError::Check(message) => UpdateError::Install(message),
         other => other,
@@ -469,24 +470,46 @@ async fn install(release: &Release, progress: &impl Fn(Progress)) -> Result<Path
     progress(Progress::Verifying);
     verify_signature(PUBLIC_KEY, &release.signature, &artifact)?;
     progress(Progress::Installing);
-    let work = work_dir()?;
-    let archive = work.join("Murmur.app.tar.gz");
+    let work = PrivateDir::create(&std::env::temp_dir(), "murmur-update.XXXXXX")?;
+    let archive = work.path().join("Murmur.app.tar.gz");
     std::fs::write(&archive, &artifact).map_err(|error| {
         UpdateError::Install(format!("the download could not be saved: {error}"))
     })?;
     drop(artifact);
-    let outcome = place(&archive, &work, &bundle);
-    let _ = std::fs::remove_dir_all(&work);
-    outcome?;
-    relaunch(&bundle)?;
+    // The restart slot and swap are one operation. Do not replace a second bundle before the
+    // first restart. Install errors leave the original bundle untouched and the slot empty.
+    let prepared = prepare(&archive, work.path(), &bundle, original)?;
+    let mut pending = PENDING_RESTART
+        .lock()
+        .map_err(|_| UpdateError::Install("the update restart is unavailable".to_owned()))?;
+    if pending.closed {
+        return Err(UpdateError::Install(
+            "Murmur is quitting; the update was not installed".to_owned(),
+        ));
+    }
+    if pending.restart.is_some() {
+        return Err(UpdateError::Install(
+            "an update is already installed; restart Murmur".to_owned(),
+        ));
+    }
+    let backup = prepared.commit()?;
+    pending.restart = Some(Restart {
+        bundle: bundle.clone(),
+        backup,
+    });
     Ok(bundle)
 }
 
-/// Unpacks the archive and swaps the bundle in one step, so the cleanup is the caller's.
-fn place(archive: &Path, work: &Path, bundle: &Path) -> Result<(), UpdateError> {
+/// Unpack and copy the authenticated archive before entering the short restart commit gate.
+fn prepare(
+    archive: &Path,
+    work: &Path,
+    bundle: &Path,
+    original: BundleIdentity,
+) -> Result<PreparedSwap, UpdateError> {
     extract(archive, work)?;
     let staged = find_app(work)?;
-    swap(&staged, bundle)
+    prepare_swap(&staged, bundle, original)
 }
 
 /// Fetches the artifact bytes, refusing anything larger than [`MAX_ARTIFACT_BYTES`].
@@ -540,30 +563,63 @@ async fn download(
     Ok(bytes)
 }
 
-/// A scratch folder for this run's archive and the unpacked bundle.
-fn work_dir() -> Result<PathBuf, UpdateError> {
-    let dir = std::env::temp_dir().join(format!("murmur-update-{}", std::process::id()));
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|error| {
-            UpdateError::Install(format!("the scratch folder is busy: {error}"))
+/// Atomically create private update folders and remove only the folders this process made.
+struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    #[cfg(unix)]
+    fn create(parent: &Path, name: &str) -> Result<Self, UpdateError> {
+        use std::ffi::{CStr, CString, OsStr};
+        use std::os::unix::ffi::OsStrExt;
+        let template = CString::new(parent.join(name).as_os_str().as_bytes()).map_err(|error| {
+            UpdateError::Install(format!("cannot name the update folder: {error}"))
         })?;
+        let mut bytes = template.into_bytes_with_nul();
+        // SAFETY: mkdtemp accepts a writable NUL-terminated template ending in six Xs
+        // and creates its mode-0700 directory atomically.
+        let path = unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) };
+        if path.is_null() {
+            return Err(UpdateError::Install(format!(
+                "no private update folder: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: mkdtemp returned the initialized template in the live bytes buffer.
+        let name = unsafe { CStr::from_ptr(path) }.to_bytes();
+        Ok(Self(PathBuf::from(OsStr::from_bytes(name))))
     }
-    std::fs::create_dir_all(&dir)
-        .map_err(|error| UpdateError::Install(format!("no scratch folder: {error}")))?;
-    Ok(dir)
+
+    #[cfg(not(unix))]
+    fn create(_parent: &Path, _name: &str) -> Result<Self, UpdateError> {
+        Err(UpdateError::Install(
+            "self-update is available on macOS only".to_owned(),
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            tracing::warn!(%error, "could not clean an update staging folder");
+        }
+    }
 }
 
 /// Unpacks the artifact into `work`: a `.app` bundle tarred by `scripts/bundle-macos.sh
 /// --updater-tarball`.
 fn extract(archive: &Path, work: &Path) -> Result<(), UpdateError> {
-    let mut command = std::process::Command::new("tar");
+    let mut command = std::process::Command::new("/usr/bin/tar");
     command
         .arg("-xzf")
         .arg(archive)
         .arg("-C")
         .arg(work)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::null());
     run_with_timeout(&mut command, STEP_TIMEOUT)
         .map_err(|error| UpdateError::Install(format!("the archive did not unpack: {error}")))
 }
@@ -573,57 +629,127 @@ fn find_app(dir: &Path) -> Result<PathBuf, UpdateError> {
     let entries = std::fs::read_dir(dir).map_err(|error| {
         UpdateError::Install(format!("the unpacked folder is unreadable: {error}"))
     })?;
-    for entry in entries.flatten() {
+    let mut found = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            UpdateError::Install(format!("cannot read the staged bundle: {error}"))
+        })?;
         let path = entry.path();
-        let is_app = path.extension().and_then(|extension| extension.to_str()) == Some("app");
-        if is_app && path.is_dir() {
-            return Ok(path);
+        if path.extension().and_then(|extension| extension.to_str()) == Some("app") {
+            let file_type = entry.file_type().map_err(|error| {
+                UpdateError::Install(format!("cannot inspect the staged bundle: {error}"))
+            })?;
+            if !file_type.is_dir() || found.is_some() {
+                return Err(UpdateError::Install(
+                    "the archive must contain one real .app bundle".to_owned(),
+                ));
+            }
+            found = Some(path);
         }
     }
+    found.ok_or_else(|| UpdateError::Install("the archive holds no .app bundle".to_owned()))
+}
+
+/// Identity of the installed bundle when the download started.
+type BundleIdentity = (u64, u64);
+
+#[cfg(unix)]
+fn bundle_identity(path: &Path) -> Result<BundleIdentity, UpdateError> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        UpdateError::Install(format!("the installed bundle is unavailable: {error}"))
+    })?;
+    if !metadata.is_dir() {
+        return Err(UpdateError::Install(
+            "the installed bundle is not a regular directory".to_owned(),
+        ));
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn bundle_identity(_path: &Path) -> Result<BundleIdentity, UpdateError> {
     Err(UpdateError::Install(
-        "the archive holds no .app bundle".to_owned(),
+        "self-update is available on macOS only".to_owned(),
     ))
 }
 
-/// Replaces `target` with `staged`. The new bundle is copied next to the old one first, so the
-/// rename that swaps them stays on one volume; the running process keeps its mapped executable.
-fn swap(staged: &Path, target: &Path) -> Result<(), UpdateError> {
+/// A copied bundle ready for the brief, atomic exchange. Before commit this owns only the new
+/// copy; after a successful exchange the returned guard owns the old copy.
+struct PreparedSwap {
+    backup: PrivateDir,
+    target: PathBuf,
+    original: BundleIdentity,
+}
+
+impl PreparedSwap {
+    fn commit(self) -> Result<PrivateDir, UpdateError> {
+        if bundle_identity(&self.target)? != self.original {
+            return Err(UpdateError::Install(
+                "the installed bundle changed during the update; restart and try again".to_owned(),
+            ));
+        }
+        exchange(&self.backup.path().join("Murmur.app"), &self.target)?;
+        Ok(self.backup)
+    }
+}
+
+/// Copy next to the target before revalidating and atomically exchanging the directories. No
+/// deletion, partial move, or destructive copy fallback on failure.
+fn prepare_swap(
+    staged: &Path,
+    target: &Path,
+    original: BundleIdentity,
+) -> Result<PreparedSwap, UpdateError> {
     let parent = target.parent().ok_or_else(|| {
         UpdateError::Install("the running bundle has no folder to sit in".to_owned())
     })?;
-    let next = parent.join(format!(".Murmur.update.{}", std::process::id()));
-    if next.exists() {
-        std::fs::remove_dir_all(&next)
-            .map_err(|error| UpdateError::Install(format!("the staged bundle is busy: {error}")))?;
+    let backup = PrivateDir::create(parent, ".Murmur.update.XXXXXX")?;
+    copy_tree(staged, &backup.path().join("Murmur.app"))?;
+    Ok(PreparedSwap {
+        backup,
+        target: target.to_path_buf(),
+        original,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn exchange(from: &Path, to: &Path) -> Result<(), UpdateError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let path = |value: &Path| {
+        CString::new(value.as_os_str().as_bytes())
+            .map_err(|error| UpdateError::Install(format!("invalid bundle path: {error}")))
+    };
+    let from = path(from)?;
+    let to = path(to)?;
+    // SAFETY: both arguments are live, immutable NUL-terminated paths. RENAME_SWAP
+    // exchanges both existing directories atomically on supported volumes.
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
+    if result != 0 {
+        return Err(UpdateError::Install(format!(
+            "the bundles could not be exchanged safely: {}; install manually",
+            std::io::Error::last_os_error()
+        )));
     }
-    copy_tree(staged, &next)?;
-    if target.exists() {
-        std::fs::remove_dir_all(target).map_err(|error| {
-            UpdateError::Install(format!("the old bundle could not be removed: {error}"))
-        })?;
-    }
-    match std::fs::rename(&next, target) {
-        Ok(()) => Ok(()),
-        // A rename across volumes is the one failure worth a second way in: copy the staged
-        // bundle to the path instead, so a user whose app folder is another volume still updates.
-        Err(error) => {
-            copy_tree(&next, target).map_err(|_| {
-                UpdateError::Install(format!("the new bundle could not be moved in: {error}"))
-            })?;
-            let _ = std::fs::remove_dir_all(&next);
-            Ok(())
-        }
-    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exchange(_from: &Path, _to: &Path) -> Result<(), UpdateError> {
+    Err(UpdateError::Install(
+        "self-update is available on macOS only".to_owned(),
+    ))
 }
 
 /// Copies a folder, keeping its permissions and extended attributes (`ditto` on macOS).
 fn copy_tree(from: &Path, to: &Path) -> Result<(), UpdateError> {
-    let mut command = std::process::Command::new("ditto");
+    let mut command = std::process::Command::new("/usr/bin/ditto");
     command
         .arg(from)
         .arg(to)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::null());
     run_with_timeout(&mut command, STEP_TIMEOUT).map_err(|error| {
         UpdateError::Install(format!("the new bundle could not be copied: {error}"))
     })
@@ -649,19 +775,68 @@ pub fn current_bundle() -> Option<PathBuf> {
     bundle_of(&std::env::current_exe().ok()?)
 }
 
-/// Starts the bundle that was just installed, as a separate process, then leaves it to the caller
-/// to quit this one. `open -n` asks LaunchServices for a fresh instance.
+/// A completed swap whose new app may start only after the old single-instance lock is released.
+struct Restart {
+    bundle: PathBuf,
+    backup: PrivateDir,
+}
+
+struct RestartGate {
+    closed: bool,
+    restart: Option<Restart>,
+}
+
+static PENDING_RESTART: std::sync::Mutex<RestartGate> = std::sync::Mutex::new(RestartGate {
+    closed: false,
+    restart: None,
+});
+
+/// Called after the Rune loop and runtime shutdown. Release the app's flock before opening
+/// the new bundle. This prevents the new process from exiting as AlreadyRunning.
+pub(crate) fn close_restart_gate() {
+    if let Ok(mut gate) = PENDING_RESTART.lock() {
+        gate.closed = true;
+    }
+}
+
+pub(crate) fn finish_restart(instance: Option<crate::single_instance::Instance>) {
+    let restart = PENDING_RESTART.lock().ok().and_then(|mut pending| {
+        pending.closed = true;
+        pending.restart.take()
+    });
+    finish_restart_with(instance, restart, relaunch);
+}
+
+fn finish_restart_with(
+    instance: Option<crate::single_instance::Instance>,
+    restart: Option<Restart>,
+    open: impl FnOnce(&Path) -> Result<(), UpdateError>,
+) {
+    drop(instance);
+    if let Some(restart) = restart {
+        let result = open(&restart.bundle);
+        if let Err(error) = result {
+            // LaunchServices did not confirm the open request. Keep the known good prior bundle;
+            // do not swap again while a new process might already have started.
+            tracing::error!(%error, backup = %restart.backup.path().display(), "Murmur updated; reopen the app manually");
+            std::mem::forget(restart.backup);
+        }
+        // Success means LaunchServices accepted the open request, not that the new process
+        // completed initialization. The old process is already shut down and its lock is free.
+    }
+}
+
+/// Starts a fresh instance of the installed bundle and checks the open request's exit status.
 fn relaunch(bundle: &Path) -> Result<(), UpdateError> {
-    std::process::Command::new("open")
+    let mut command = std::process::Command::new("/usr/bin/open");
+    command
         .arg("-n")
         .arg(bundle)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_child| ())
-        .map_err(|error| {
-            UpdateError::Install(format!("the new build could not be started: {error}"))
-        })
+        .stderr(std::process::Stdio::null());
+    run_with_timeout(&mut command, Duration::from_secs(20)).map_err(|error| {
+        UpdateError::Install(format!("the new build could not be started: {error}"))
+    })
 }
 
 /// Runs `command` to completion, killing it after `timeout` (G5: no wait without a bound).
