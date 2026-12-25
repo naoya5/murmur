@@ -412,8 +412,8 @@ fn captions(main: &Main, t: Tokens, preview: &murmur_runtime::meetings::PreviewS
     }
     for caption in &preview.rows {
         let source = match caption.source {
-            core_meetings::Source::Microphone => labels.level_mic,
-            core_meetings::Source::MacAudio => labels.level_mac,
+            core_meetings::Source::Microphone => labels.mic_source,
+            core_meetings::Source::MacAudio => labels.mac_source,
         };
         let time = core_meetings::clock(core_meetings::ms_at_frame(caption.start_frame));
         let source_id = caption.source.order();
@@ -913,7 +913,7 @@ mod tests {
         let labels = &rt.state.t().meetings;
         assert!(text.contains(labels.preview_title));
         assert!(text.contains(labels.preview_updating));
-        assert!(text.contains(labels.level_mic) && text.contains(labels.level_mac));
+        assert!(text.contains(labels.mic_source) && text.contains(labels.mac_source));
         assert!(text.contains(&core_meetings::clock(12_000)));
         assert!(rt.find("meetings-copy").is_none());
     }

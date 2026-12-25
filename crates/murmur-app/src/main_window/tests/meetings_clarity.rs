@@ -18,7 +18,7 @@ fn recording_entry_separates_consent_and_library_without_starting_capture() {
             screen.press("meetings-capture-details");
             screen.press("meetings-start");
             assert!(screen.rt.state.confirm().is_some());
-            screen.key(Key::Escape);
+            screen.press("sheet-cancel");
             assert!(screen.rt.state.confirm().is_none());
             assert!(
                 screen
