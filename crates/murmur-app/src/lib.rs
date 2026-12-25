@@ -118,7 +118,7 @@ pub fn run() {
         let enabled = Arc::clone(&shell.services);
         let notify = Arc::clone(&shell.host);
         updater::schedule(
-            move |info| notify.offer_update(info),
+            move |release| notify.offer_update(release),
             move || enabled.settings().auto_check_updates,
         );
     }
@@ -178,7 +178,13 @@ pub fn run() {
         windows
     });
 
+    updater::close_restart_gate();
     shutdown(&services);
+    // The new copy checks this lock before opening any database or registering any hotkey.
+    // Release it only after the old runtime and UI have shut down, then hand off the update.
+    drop(services);
+    drop(shell);
+    updater::finish_restart(_instance);
 }
 
 /// Builds every service, in the order the runtime needs. An error here stops the app: it cannot
@@ -495,8 +501,10 @@ pub(crate) mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("murmur-app-{name}-{}-{unique}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .expect("scratch parent")
+            .join(format!("murmur-app-{name}-{}-{unique}", std::process::id()));
         let paths = Paths {
             models: dir.join("models"),
             spool: dir.join("spool"),

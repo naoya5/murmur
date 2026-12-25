@@ -7,13 +7,15 @@
 //! Where: the file lives at `<app data dir>/murmur.db`; the controller calls `Store` after the paste (G9);
 //!        `crates/murmur-app`'s History view reads it through the shell's snapshot.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use murmur_core::Language;
-use murmur_core::meetings::{ErrorCode, RecordState, Source, Warning};
+use murmur_core::meetings::{
+    ErrorCode, MAX_CAPTURE_MS, MarkerId, RecordState, Source, TurnId, Warning, marker_label,
+};
 use murmur_core::metrics::{Counts, DayTotals};
 use murmur_core::refine::{RefineKind, RefineStatus};
 use rusqlite::types::ValueRef;
@@ -22,7 +24,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::meeting_scratch::MAX_MARKERS;
 
+mod imported_meetings;
 mod meeting_notes;
+pub use imported_meetings::{ImportDetail, ImportId, ImportSummary, ImportTurn};
+pub(crate) use imported_meetings::{MAX_IMPORT_TURNS, import_title};
 
 /// Append-only. Index N holds the SQL that takes `user_version` N to N + 1. Never edit a shipped entry.
 const MIGRATIONS: &[&str] = &[
@@ -119,6 +124,29 @@ const MIGRATIONS: &[&str] = &[
         at_ms INTEGER NOT NULL CHECK (at_ms >= 0),
         PRIMARY KEY (meeting_id, ordinal)
     );",
+    // Migration 7: optional names for saved user bookmarks, never exported or used by AI.
+    "ALTER TABLE meeting_markers ADD COLUMN label TEXT;",
+    // Migration 8: transcript mutations advance a monotonic revision, never renumber turns.
+    "ALTER TABLE meetings ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 0
+        CHECK(content_revision BETWEEN 0 AND 4294967295);",
+    // Migration 9: imported audio is a different origin, never a third capture source.
+    // Do NOT add these tables to the CLI/MCP read allowlist.
+    "CREATE TABLE imported_meetings (
+        id TEXT PRIMARY KEY,
+        created_at_ms INTEGER NOT NULL,
+        duration_frames INTEGER NOT NULL CHECK(duration_frames BETWEEN 1 AND 57600000),
+        title TEXT,
+        language TEXT NOT NULL
+    );
+    CREATE INDEX idx_imported_meetings_created ON imported_meetings(created_at_ms DESC);
+    CREATE TABLE imported_turns (
+        import_id TEXT NOT NULL REFERENCES imported_meetings(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 4294967295),
+        start_frame INTEGER NOT NULL CHECK(start_frame >= 0),
+        end_frame INTEGER NOT NULL CHECK(end_frame > start_frame),
+        text TEXT NOT NULL,
+        PRIMARY KEY(import_id,ordinal)
+    );",
 ];
 
 macro_rules! annotation_columns {
@@ -198,7 +226,7 @@ macro_rules! meeting_select_columns {
     () => {
         "id, schema_version, started_at_ms, ended_at_ms, duration_ms, title, state, \
          language, model_id, warnings, error, \
-         (SELECT COUNT(*) FROM meeting_turns t WHERE t.meeting_id = meetings.id)"
+         (SELECT COUNT(*) FROM meeting_turns t WHERE t.meeting_id = meetings.id), content_revision"
     };
 }
 
@@ -220,6 +248,7 @@ pub struct MeetingRow {
     pub error: Option<ErrorCode>,
     /// How many turns the record has (read from the subselect; 0 after an insert).
     pub turns: u32,
+    pub content_revision: u32,
 }
 
 impl std::fmt::Debug for MeetingRow {
@@ -240,19 +269,48 @@ impl std::fmt::Debug for MeetingRow {
 /// One stored utterance. Its `Debug` redacts the words (G7).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRow {
+    /// Identity within the meeting; the capture assigns it once, after final ordering.
+    pub ordinal: TurnId,
     pub source: Source,
     pub start_frame: u64,
     pub end_frame: u64,
     pub text: String,
 }
 
+impl TurnRow {
+    /// Stored rows are sorted by ordinal, including when a particular id is absent.
+    pub fn by_id(rows: &[Self], id: TurnId) -> Option<&Self> {
+        rows.binary_search_by_key(&id, |row| row.ordinal)
+            .ok()
+            .and_then(|index| rows.get(index))
+    }
+}
+
 impl std::fmt::Debug for TurnRow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TurnRow")
+            .field("ordinal", &self.ordinal)
             .field("source", &self.source)
             .field("start_frame", &self.start_frame)
             .field("end_frame", &self.end_frame)
             .field("chars", &self.text.chars().count())
+            .finish()
+    }
+}
+
+/// A saved moment. The user label is private, including in Debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MarkerRow {
+    pub ordinal: MarkerId,
+    pub at_ms: u64,
+    pub label: Option<String>,
+}
+
+impl std::fmt::Debug for MarkerRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarkerRow")
+            .field("ordinal", &self.ordinal)
+            .field("at_ms", &self.at_ms)
             .finish()
     }
 }
@@ -364,6 +422,9 @@ impl From<rusqlite::Error> for StoreError {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    // Only in-process publication and explicit deletion of the same meeting contend.
+    // Weak entries are swept so retention or long-running use cannot grow this map forever.
+    meeting_gates: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
 
 impl Store {
@@ -387,6 +448,7 @@ impl Store {
         migrate(&mut conn, migrations)?;
         Ok(Store {
             conn: Mutex::new(conn),
+            meeting_gates: Mutex::new(HashMap::new()),
         })
     }
 
@@ -734,7 +796,17 @@ impl Store {
     /// Commits a finished meeting and its turns in one transaction. Fails if the id exists: a
     /// retry uses [`Store::complete_meeting`].
     pub fn insert_meeting(&self, row: &MeetingRow, turns: &[TurnRow]) -> Result<(), StoreError> {
-        self.write_meeting(row, turns, &[], false)
+        self.insert_meeting_with_markers(row, turns, &[])
+    }
+
+    /// Commits a new record from a capture with its exact bookmark offsets.
+    pub fn insert_meeting_with_markers(
+        &self,
+        row: &MeetingRow,
+        turns: &[TurnRow],
+        markers: &[u64],
+    ) -> Result<(), StoreError> {
+        self.write_meeting(row, turns, markers, false)
     }
 
     /// Replaces a draft with its finished form, in one transaction.
@@ -751,17 +823,36 @@ impl Store {
         markers: &[u64],
         replace: bool,
     ) -> Result<(), StoreError> {
+        if markers.len() > MAX_MARKERS || markers.iter().any(|&time| time > MAX_CAPTURE_MS) {
+            return Err(StoreError::BadValue("meeting_markers"));
+        }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         if replace {
-            tx.execute("DELETE FROM meetings WHERE id = ?1", [&row.id])?;
+            // Retry may replace only an interrupted draft, never a final record. A first
+            // interrupted capture can create its draft; a final retry requires that draft
+            // still exist (no resurrection after deletion or retention).
+            let current: Option<(String, u32)> = tx
+                .query_row(
+                    "SELECT state, content_revision FROM meetings WHERE id = ?1",
+                    [&row.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match current {
+                Some((state, 0)) if state == RecordState::Interrupted.code() => {
+                    tx.execute("DELETE FROM meetings WHERE id = ?1", [&row.id])?;
+                }
+                None if row.state == RecordState::Interrupted => {}
+                _ => return Err(StoreError::BadValue("meetings.retry_target")),
+            }
         }
         Self::insert_meeting_on(&tx, row, turns)?;
         {
             let mut insert = tx.prepare_cached(
                 "INSERT INTO meeting_markers (meeting_id, ordinal, at_ms) VALUES (?1,?2,?3)",
             )?;
-            for (ordinal, at_ms) in markers.iter().take(MAX_MARKERS).enumerate() {
+            for (ordinal, at_ms) in markers.iter().enumerate() {
                 insert.execute(params![row.id, ordinal as i64, to_i64(*at_ms)])?;
             }
         }
@@ -769,13 +860,66 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn meeting_markers(&self, id: &str) -> Result<Vec<u64>, StoreError> {
+    pub(crate) fn meeting_markers(&self, id: &str) -> Result<Vec<MarkerRow>, StoreError> {
         let conn = self.conn();
         let mut read = conn.prepare_cached(
-            "SELECT at_ms FROM meeting_markers WHERE meeting_id = ?1 ORDER BY ordinal LIMIT ?2",
+            "SELECT ordinal, at_ms, label FROM meeting_markers WHERE meeting_id = ?1 ORDER BY at_ms, ordinal LIMIT ?2",
         )?;
-        let rows = read.query_map(params![id, MAX_MARKERS as i64], |r| Ok(to_u64(r.get(0)?)))?;
-        rows.collect::<Result<_, _>>().map_err(Into::into)
+        let mut rows = read.query(params![id, (MAX_MARKERS + 1) as i64])?;
+        let mut markers = Vec::new();
+        while let Some(r) = rows.next()? {
+            let ordinal = MarkerId(r.get::<_, u32>(0)?);
+            let at_ms = u64::try_from(r.get::<_, i64>(1)?)
+                .map_err(|_| StoreError::BadValue("meeting_markers.at_ms"))?;
+            let label = r.get::<_, Option<String>>(2)?;
+            if markers.len() >= MAX_MARKERS
+                || ordinal.0 >= MAX_MARKERS as u32
+                || at_ms > MAX_CAPTURE_MS
+                || label
+                    .as_deref()
+                    .is_some_and(|name| marker_label(name) != Some(Some(name)))
+            {
+                return Err(StoreError::BadValue("meeting_markers"));
+            }
+            markers.push(MarkerRow {
+                ordinal,
+                at_ms,
+                label,
+            });
+        }
+        Ok(markers)
+    }
+
+    /// Only a finalized, retained record can be named. Match the expected moment and
+    /// previous value; a stale command cannot edit another row or overwrite a newer name.
+    pub(crate) fn name_meeting_marker(
+        &self,
+        id: &str,
+        marker: &MarkerRow,
+        name: Option<&str>,
+        cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        if marker.ordinal.0 >= MAX_MARKERS as u32
+            || marker.at_ms > MAX_CAPTURE_MS
+            || name.is_some_and(|label| marker_label(label) != Some(Some(label)))
+        {
+            return Err(StoreError::BadValue("meeting_markers.label"));
+        }
+        let changed = self.conn().execute(
+            "UPDATE meeting_markers SET label = ?1
+             WHERE meeting_id = ?2 AND ordinal = ?3 AND at_ms = ?4 AND label IS ?5
+             AND EXISTS (SELECT 1 FROM meetings WHERE id = ?2 AND state IN ('ready','partial')
+                 AND started_at_ms >= ?6)",
+            params![
+                name,
+                id,
+                marker.ordinal.0,
+                to_i64(marker.at_ms),
+                marker.label,
+                cutoff_ms
+            ],
+        )?;
+        Ok(changed == 1)
     }
 
     fn insert_meeting_on(
@@ -807,10 +951,10 @@ impl Store {
             "INSERT INTO meeting_turns (meeting_id, ordinal, source, start_frame, end_frame, text)
              VALUES (?1,?2,?3,?4,?5,?6)",
         )?;
-        for (ordinal, turn) in turns.iter().enumerate() {
+        for turn in turns {
             stmt.execute(params![
                 row.id,
-                i64::try_from(ordinal).unwrap_or(i64::MAX),
+                turn.ordinal.0,
                 turn.source.code(),
                 to_i64(turn.start_frame),
                 to_i64(turn.end_frame),
@@ -896,35 +1040,157 @@ impl Store {
 
     fn meeting_turns_on(conn: &Connection, id: &str) -> Result<Vec<TurnRow>, StoreError> {
         let mut stmt = conn.prepare_cached(
-            "SELECT source, start_frame, end_frame, text FROM meeting_turns
+            "SELECT ordinal, source, start_frame, end_frame, text FROM meeting_turns
              WHERE meeting_id = ?1 ORDER BY ordinal ASC",
         )?;
         let rows = stmt.query_map([id], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
+                TurnId(row.get::<_, u32>(0)?),
+                row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (source, start, end, text) = row?;
-            let Some(source) = Source::from_code(&source) else {
-                continue;
-            };
+            let (ordinal, source, start_frame, end_frame, text) = row?;
+            let source =
+                Source::from_code(&source).ok_or(StoreError::BadValue("meeting_turns.source"))?;
             out.push(TurnRow {
+                ordinal,
                 source,
-                start_frame: to_u64(start),
-                end_frame: to_u64(end),
+                start_frame: u64::try_from(start_frame)
+                    .map_err(|_| StoreError::BadValue("meeting_turns.start_frame"))?,
+                end_frame: u64::try_from(end_frame)
+                    .map_err(|_| StoreError::BadValue("meeting_turns.end_frame"))?,
                 text,
             });
         }
         Ok(out)
     }
 
+    /// A busy output is not allowed to block recording, settings or unrelated DB
+    /// operations. Try the per-meeting gate and report busy instead of waiting.
+    pub(crate) fn try_meeting_gate<T>(
+        &self,
+        id: &str,
+        job: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let gate = {
+            let mut gates = self
+                .meeting_gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            gates.retain(|_, gate| gate.strong_count() != 0);
+            if let Some(existing) = gates.get(id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let gate = Arc::new(Mutex::new(()));
+                gates.insert(id.to_owned(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        let Ok(guard) = gate.try_lock() else {
+            return Ok(None);
+        };
+        let result = job();
+        drop(guard);
+        result.map(Some)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_meeting_turns(
+        &self,
+        id: &str,
+        revision: u32,
+        ordinals: &[TurnId],
+        cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        self.try_meeting_gate(id, || {
+            self.remove_meeting_turns_under_gate(id, revision, ordinals, cutoff_ms)
+        })
+        .map(|value| value.unwrap_or(false))
+    }
+
+    /// One atomic mutation: expected revision, exact stable IDs, retained final record.
+    /// No compaction of ordinals, no shadow transcript, no stale quote set.
+    pub(crate) fn remove_meeting_turns_under_gate(
+        &self,
+        id: &str,
+        revision: u32,
+        ordinals: &[TurnId],
+        cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let Some(next) = revision.checked_add(1) else {
+            return Ok(false);
+        };
+        if ordinals.is_empty() || ordinals.iter().collect::<HashSet<_>>().len() != ordinals.len() {
+            return Ok(false);
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE meetings SET content_revision=?1 WHERE id=?2 AND content_revision=?3
+              AND started_at_ms >= ?4 AND state IN ('ready','partial')",
+            params![next, id, revision, cutoff_ms],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        for ordinal in ordinals {
+            if tx.execute(
+                "DELETE FROM meeting_turns WHERE meeting_id=?1 AND ordinal=?2",
+                params![id, ordinal.0],
+            )? != 1
+            {
+                return Ok(false);
+            }
+        }
+        tx.execute("DELETE FROM meeting_notes WHERE meeting_id=?1", [id])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Final revision/expiry check; keep the meeting gate, not a global DB lock,
+    /// during external IO. The gate is acquired before the runtime lock.
+    pub(crate) fn can_publish_meeting(
+        &self,
+        id: &str,
+        revision: u32,
+        cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM meetings WHERE id=?1 AND content_revision=?2
+              AND started_at_ms>=?3 AND state IN ('ready','partial'))",
+            params![id, revision, cutoff_ms],
+            |row| row.get(0),
+        )?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_meeting<T>(
+        &self,
+        id: &str,
+        revision: u32,
+        cutoff_ms: i64,
+        output: impl FnOnce() -> T,
+    ) -> Result<Option<T>, StoreError> {
+        self.try_meeting_gate(id, || {
+            Ok(self
+                .can_publish_meeting(id, revision, cutoff_ms)?
+                .then(output))
+        })
+        .map(Option::flatten)
+    }
+
     /// Deletes a record and its turns in one transaction. Returns whether a row existed.
     pub fn delete_meeting(&self, id: &str) -> Result<bool, StoreError> {
+        self.try_meeting_gate(id, || self.delete_meeting_under_gate(id))?
+            .ok_or(StoreError::BadValue("meetings.output_busy"))
+    }
+
+    fn delete_meeting_under_gate(&self, id: &str) -> Result<bool, StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM meeting_turns WHERE meeting_id = ?1", [id])?;
@@ -1174,6 +1440,7 @@ fn meeting_row(r: &Row<'_>) -> rusqlite::Result<Result<MeetingRow, StoreError>> 
         warnings,
         error,
         turns: u32::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
+        content_revision: r.get(12)?,
     }))
 }
 

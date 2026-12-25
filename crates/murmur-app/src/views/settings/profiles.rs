@@ -1,4 +1,4 @@
-//! The opt-in app dictation profile editor. Only explicitly entered bundle IDs are persisted.
+//! The opt-in app dictation profile editor. Only explicitly added bundle IDs are persisted.
 
 use murmur_core::settings::{
     AppDictationProfile, DictationStyle, MAX_DICTATION_PROFILES, valid_profile_bundle_id,
@@ -43,8 +43,64 @@ fn add_profile(main: &mut Main) {
         bundle_id: id.to_owned(),
         style: main.settings_ui.profile_style,
     };
+    main.settings_ui.invalidate_profile_pick();
     main.settings_ui.profile_bundle.replace_text("");
     main.save(move |settings| settings.dictation_profiles.push(profile));
+}
+
+#[cfg(target_os = "macos")]
+fn choose_app(main: &mut Main, tx: &mut rune::Tx) {
+    use super::SettingsTab;
+    use crate::main_window::Tab;
+    use murmur_runtime::adapters::profile_bundle::selected_bundle_id;
+
+    main.settings_ui.invalidate_profile_pick();
+    let generation = main.settings_ui.profile_pick_generation;
+    let current = move |main: &Main| {
+        main.settings_ui.profile_pick_generation == generation
+            && main.tab() == Tab::Settings
+            && main.settings_ui.tab() == SettingsTab::Output
+            && main.settings().dictation_profiles_enabled
+    };
+    tx.open_file(
+        rune::FileDialogOptions {
+            title: main.t().profiles().choose.to_owned(),
+            directory: Some("/Applications".into()),
+            ..Default::default()
+        }
+        .filter(".app", &["app"]),
+        move |main: &mut Main, answer, _| {
+            if !current(main) {
+                return;
+            }
+            let path = match answer {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(_) => return main.toast(main.t().profiles().invalid_app),
+            };
+            main.run(
+                move || selected_bundle_id(&path),
+                move |main, id| {
+                    if !current(main) {
+                        return;
+                    }
+                    match id {
+                        None => main.toast(main.t().profiles().invalid_app),
+                        Some(id)
+                            if main
+                                .settings()
+                                .dictation_profiles
+                                .iter()
+                                .any(|p| p.bundle_id == id) =>
+                        {
+                            main.toast(main.t().profiles().already_added)
+                        }
+                        Some(id) => main.settings_ui.profile_bundle.replace_text(id),
+                    }
+                },
+            );
+        },
+    );
 }
 
 pub(super) fn panel(main: &Main, t: Tokens) -> El {
@@ -64,17 +120,37 @@ pub(super) fn panel(main: &Main, t: Tokens) -> El {
             .label(words.bundle)
             .placeholder("com.apple.TextEdit")
             .width(None)
-            .on_edit(|main: &mut Main| &mut main.settings_ui.profile_bundle)
+            .on_edit(|main: &mut Main| {
+                main.settings_ui.invalidate_profile_pick();
+                &mut main.settings_ui.profile_bundle
+            })
             .on_submit(|main: &mut Main, _| add_profile(main))
             .build(&main.kit())
             .key("settings-profile-bundle");
+        let label = text(words.bundle).font(type_::SMALL).color(t.ink2);
+        #[cfg(target_os = "macos")]
+        let label = row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(space::S2)
+            .child(label)
+            .child(ui::button_tx(
+                t,
+                "settings-profile-choose",
+                words.choose,
+                false,
+                false,
+                choose_app,
+            ));
         rows.push(
             col()
                 .key("settings-profile-add-form")
                 .w_full()
                 .padding(space::S3)
                 .gap(space::S2)
-                .child(text(words.bundle).font(type_::SMALL).color(t.ink2))
+                .child(label)
                 .child(draft)
                 .child(
                     row()

@@ -106,6 +106,37 @@ impl Fixture {
     }
 }
 
+/// Same logical ID and a newer import-only ID: even a schema-9 database must
+/// not extend a previously consented captured-meeting grant.
+fn seed_imports(db: &Connection) {
+    db.execute_batch("ALTER TABLE meetings ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=9;
+        CREATE TABLE imported_meetings(id TEXT PRIMARY KEY,created_at_ms INTEGER,duration_frames INTEGER,title TEXT,language TEXT);
+        CREATE TABLE imported_turns(import_id TEXT,ordinal INTEGER,start_frame INTEGER,end_frame INTEGER,text TEXT);
+        INSERT INTO imported_meetings VALUES('b',9999999999999,16000,'private import title','ja');
+        INSERT INTO imported_meetings VALUES('import-only',9999999999999,16000,'private import title','ja');
+        INSERT INTO imported_turns VALUES('b',0,0,16000,'import secret sentinel');
+        INSERT INTO imported_turns VALUES('import-only',0,0,16000,'import secret sentinel');").unwrap();
+}
+
+#[test]
+fn schema_nine_does_not_extend_cli_capture_grant_to_imports() {
+    let f = Fixture::new();
+    let db = f.seed();
+    seed_imports(&db);
+    f.enable(true);
+    let list = f.json(&["list"]);
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+    assert_eq!(list["items"][0]["id"], "b");
+    assert!(!list.to_string().contains("private import title"));
+    let show = f.json(&["show", "b"]);
+    assert!(!show.to_string().contains("import secret sentinel"));
+    assert_eq!(
+        f.json(&["search", "import secret sentinel"])["items"],
+        json!([])
+    );
+    assert_eq!(f.json(&["show", "import-only"])["items"], json!([]));
+}
+
 #[test]
 fn closed_by_default_without_creating_a_store_or_leaking_paths() {
     let f = Fixture::new();
@@ -205,7 +236,8 @@ fn rejects_bad_options_and_a_view_into_dictation() {
 #[test]
 fn stdio_negotiates_then_rechecks_consent_for_each_tool_call() {
     let f = Fixture::new();
-    let _db = f.seed();
+    let db = f.seed();
+    seed_imports(&db);
     let mut child = f
         .command()
         .arg("mcp")
@@ -270,6 +302,20 @@ fn stdio_negotiates_then_rechecks_consent_for_each_tool_call() {
         serde_json::from_str::<Value>(data).unwrap()
     };
     assert_eq!(
+        page(send(call(
+            "search_transcripts",
+            json!({"query":"import secret sentinel"})
+        )))["items"],
+        json!([])
+    );
+    assert_eq!(
+        page(send(call(
+            "get_transcript",
+            json!({"meeting":"import-only"})
+        )))["items"],
+        json!([])
+    );
+    assert_eq!(
         page(send(call("list_meetings", json!({}))))["items"][0]["id"],
         "b"
     );
@@ -288,11 +334,39 @@ fn stdio_negotiates_then_rechecks_consent_for_each_tool_call() {
             .unwrap()
             .contains("![x]")
     );
+    db.execute_batch("BEGIN; DELETE FROM meeting_turns WHERE meeting_id='b' AND ordinal=1; UPDATE meetings SET content_revision=1 WHERE id='b'; COMMIT;").unwrap();
+    let fresh = page(send(show()));
+    assert!(fresh["items"].as_array().unwrap().is_empty());
     f.enable(false);
     assert_eq!(send(show())["result"]["isError"], true);
     drop(input);
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success() && result.stderr.is_empty());
+}
+
+#[test]
+fn schema_eight_reads_only_remaining_turns_without_new_fields() {
+    let f = Fixture::new();
+    f.enable(true);
+    let mut db = f.seed();
+    db.execute_batch("ALTER TABLE meetings ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=8;").unwrap();
+    let before = f.json(&["show", "b"]);
+    assert_eq!(before["items"].as_array().unwrap().len(), 2);
+    let tx = db.transaction().unwrap();
+    tx.execute(
+        "DELETE FROM meeting_turns WHERE meeting_id='b' AND ordinal=0",
+        [],
+    )
+    .unwrap();
+    tx.execute("UPDATE meetings SET content_revision=1 WHERE id='b'", [])
+        .unwrap();
+    tx.commit().unwrap();
+    let after = f.json(&["show", "b"]);
+    assert_eq!(after["items"].as_array().unwrap().len(), 1);
+    assert_eq!(after["items"][0]["turn"]["ordinal"], 1);
+    assert!(after["items"][0].get("content_revision").is_none());
+    let found = f.json(&["search", "会議", "--meeting", "b"]);
+    assert!(found["items"].as_array().unwrap().is_empty());
 }
 
 #[test]

@@ -42,7 +42,7 @@ use murmur_core::text::FormatOptions;
 use crate::adapters::audio::{
     MeetingMic, MeetingMicConfig, open_meeting_microphone, open_meeting_microphone_disarmed,
 };
-use crate::adapters::store::{MeetingRow, Store, StoreError, TurnRow};
+use crate::adapters::store::{MarkerRow, MeetingRow, Store, StoreError, TurnRow};
 use crate::adapters::system_audio::{self, SystemAudio, SystemAudioStop};
 use crate::adapters::track::{TrackStats, host_now_ns};
 use crate::app::App;
@@ -53,12 +53,17 @@ use crate::mic_lease::{Holder, MicLease};
 use crate::platform::macos;
 use crate::task;
 
+mod controls;
+use controls::Target;
+pub use controls::{ControlStamp, RecordingControls};
 mod pause_control;
 pub use pause_control::PauseMode;
 use pause_control::{PairJob, PairResult, PauseControl, record_mac_stop};
 mod mic_control;
 pub use mic_control::MicMode;
 use mic_control::{MicControl, MicJob, MicResult, record_mic_stop, track_info, trim_gaps};
+mod imported;
+pub use imported::{IMPORT_PAGE_SIZE, ImportError, ImportSelection, ImportStatus, ImportView};
 mod preview;
 pub use preview::{Caption, PreviewSnapshot};
 
@@ -138,6 +143,7 @@ pub enum Activity {
 /// Everything the Meetings screen draws, read in one go from memory.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    pub content_epoch: u64,
     pub supported: bool,
     pub enabled: bool,
     pub state: State,
@@ -169,6 +175,10 @@ pub struct Snapshot {
     pub notice: Option<Notice>,
     /// Interrupted drafts the enabled startup scan found.
     pub interrupted: u32,
+    /// Imported file work is separate from the microphone state machine.
+    pub import_status: ImportStatus,
+    pub import_epoch: u64,
+    pub import_job_id: Option<crate::adapters::store::ImportId>,
 }
 
 /// One record's final turns, for the details pane.
@@ -176,7 +186,7 @@ pub struct Snapshot {
 pub struct Detail {
     pub summary: Summary,
     pub turns: Vec<TurnRow>,
-    pub markers: Vec<u64>,
+    pub markers: Vec<MarkerRow>,
     pub notes: notes::Status,
 }
 
@@ -302,10 +312,12 @@ struct Inner {
     processing: Option<CancelToken>,
     worker: Option<JoinHandle<()>>,
     notes: Option<notes::Attempt>,
+    imports: imported::State,
 }
 
 /// The Meetings feature's single owner.
 pub struct Meetings {
+    content_epoch: std::sync::atomic::AtomicU64,
     inner: Mutex<Inner>,
     app: Weak<App>,
     scratch: Scratch,
@@ -328,6 +340,7 @@ impl Meetings {
         supported: bool,
     ) -> Arc<Meetings> {
         Arc::new(Meetings {
+            content_epoch: std::sync::atomic::AtomicU64::new(0),
             inner: Mutex::new(Inner {
                 enabled: false,
                 supported,
@@ -347,6 +360,7 @@ impl Meetings {
                 processing: None,
                 worker: None,
                 notes: None,
+                imports: imported::State::default(),
             }),
             app,
             scratch: Scratch::new(root),
@@ -400,10 +414,24 @@ impl Meetings {
         }
     }
 
+    /// Read both reservations under one lock. Import workers keep their reservation
+    /// while cancelling (even after Meetings is turned off); no transcript is read.
+    pub fn audio_work_active(&self) -> bool {
+        let inner = self.lock();
+        inner.imports.busy()
+            || matches!(
+                inner.machine.state(),
+                State::Starting | State::Recording | State::Stopping | State::Processing
+            )
+    }
+
     /// No transcript or recording list to clone on a focus check.
     pub fn can_suggest(&self) -> bool {
         let inner = self.lock();
-        inner.enabled && inner.supported && inner.machine.state().accepts_start()
+        inner.enabled
+            && inner.supported
+            && inner.machine.state().accepts_start()
+            && !inner.imports.busy()
     }
 
     pub fn supported(&self) -> bool {
@@ -420,6 +448,9 @@ impl Meetings {
                 return;
             }
             inner.enabled = enabled;
+            if !enabled {
+                inner.imports.disabled();
+            }
             if !enabled && let Some((_, stop)) = inner.opening_mic.take() {
                 stop.store(true, Ordering::Release);
             }
@@ -510,7 +541,11 @@ impl Meetings {
         };
         {
             let mut inner = self.lock();
-            if !inner.enabled || inner.scanning || !inner.machine.state().accepts_start() {
+            if !inner.enabled
+                || inner.scanning
+                || !inner.machine.state().accepts_start()
+                || inner.imports.busy()
+            {
                 return;
             }
             // Recovery must never mistake a just-created capture for a process exit.
@@ -519,7 +554,11 @@ impl Meetings {
         let store = Arc::clone(&self.store);
         let scratch = self.scratch.clone();
         let _job = task::spawn_blocking(move || {
-            scan_drafts(&store, &scratch, wall_now_ms());
+            let import_changed = scan_drafts(&store, &scratch, wall_now_ms());
+            if import_changed {
+                let mut inner = arc.lock();
+                inner.imports.epoch = inner.imports.epoch.wrapping_add(1);
+            }
             if arc.lock().enabled {
                 arc.reload_records();
             }
@@ -536,12 +575,12 @@ impl Meetings {
 
     /// Re-reads the list from the database (memory only for the shell after this).
     fn reload_records(&self) {
+        let mut inner = self.lock();
         let rows = self.store.list_meetings(LIST_LIMIT).unwrap_or_default();
         let interrupted = rows
             .iter()
             .filter(|row| row.state == RecordState::Interrupted)
             .count();
-        let mut inner = self.lock();
         inner.records = rows;
         inner.interrupted = u32::try_from(interrupted).unwrap_or(u32::MAX);
         if let Some(selected) = inner.selected.clone()
@@ -610,6 +649,7 @@ impl Meetings {
             .map(summary)
             .collect();
         Snapshot {
+            content_epoch: self.content_epoch(),
             supported: inner.supported,
             enabled: inner.enabled,
             state,
@@ -663,6 +703,9 @@ impl Meetings {
             selected: inner.selected.clone(),
             notice: inner.notice,
             interrupted: inner.interrupted,
+            import_status: inner.imports.status.clone(),
+            import_epoch: inner.imports.epoch,
+            import_job_id: inner.imports.job_id(),
         }
     }
 
@@ -684,12 +727,122 @@ impl Meetings {
             return Ok(None);
         }
         let turns = self.store.meeting_turns(id)?;
-        Ok(Some(Detail {
+        let detail = Detail {
             summary: summary(&row),
             notes: self.notes_status(id, &turns),
             markers: self.store.meeting_markers(id)?,
             turns,
-        }))
+        };
+        if self
+            .store
+            .meeting(id)?
+            .is_none_or(|current| current.content_revision != row.content_revision)
+        {
+            return Ok(None);
+        }
+        Ok(Some(detail))
+    }
+
+    pub fn content_epoch(&self) -> u64 {
+        self.content_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Explicit final-utterance mutation. The same-meeting gate never waits; once
+    /// acquired the coordinator and database are locked only for the short DB mutation.
+    pub fn remove_turns(
+        &self,
+        id: &str,
+        revision: u32,
+        ordinals: &[meetings::TurnId],
+    ) -> Result<bool, StoreError> {
+        let removed = self
+            .store
+            .try_meeting_gate(id, || {
+                let mut inner = self.lock();
+                if !inner.enabled
+                    || !inner.machine.state().accepts_start()
+                    || inner.scanning
+                    || inner.selected.as_deref() != Some(id)
+                {
+                    return Ok(false);
+                }
+                let removed = self.store.remove_meeting_turns_under_gate(
+                    id,
+                    revision,
+                    ordinals,
+                    library::cutoff(wall_now_ms()),
+                )?;
+                if removed {
+                    inner.cancel_notes();
+                    self.content_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    inner.records = self.store.list_meetings(LIST_LIMIT).unwrap_or_default();
+                }
+                Ok(removed)
+            })?
+            .unwrap_or(false);
+        if removed {
+            self.notify();
+        }
+        Ok(removed)
+    }
+
+    /// The final admission check is ordered against same-meeting deletion. External IO
+    /// keeps only that meeting's gate; audio controls, other meetings and SQLite can proceed.
+    pub(super) fn publish<T>(
+        &self,
+        id: &str,
+        revision: u32,
+        require_selected: bool,
+        output: impl FnOnce() -> T,
+    ) -> Result<Option<T>, StoreError> {
+        self.store
+            .try_meeting_gate(id, || {
+                let inner = self.lock();
+                let allowed = inner.enabled
+                    && (!require_selected
+                        || (inner.machine.state().accepts_start()
+                            && inner.selected.as_deref() == Some(id)))
+                    && self.store.can_publish_meeting(
+                        id,
+                        revision,
+                        library::cutoff(wall_now_ms()),
+                    )?;
+                drop(inner);
+                Ok(allowed.then(output))
+            })
+            .map(Option::flatten)
+    }
+
+    pub fn copy_at_revision(&self, id: &str, revision: u32, body: &str) -> Result<(), String> {
+        self.publish(id, revision, true, || {
+            crate::adapters::output::copy_text(body).map_err(|error| error.to_string())
+        })
+        .map_err(|_| "Meeting unavailable".to_owned())?
+        .ok_or_else(|| "Meeting changed; review it again".to_owned())?
+    }
+
+    /// Edits a marker only when it still belongs to the selected saved meeting.
+    pub fn name_marker(
+        &self,
+        id: &str,
+        marker: &MarkerRow,
+        input: &str,
+    ) -> Result<bool, StoreError> {
+        let Some(name) = meetings::marker_label(input) else {
+            return Err(StoreError::BadValue("meeting_markers.label"));
+        };
+        let inner = self.lock();
+        if !inner.enabled
+            || !inner.machine.state().accepts_start()
+            || inner.scanning
+            || inner.selected.as_deref() != Some(id)
+        {
+            return Ok(false);
+        }
+        self.store
+            .name_meeting_marker(id, marker, name, library::cutoff(wall_now_ms()))
     }
 
     /// Bookmark the current moment; a delayed click from another recording is a no-op.
@@ -749,12 +902,11 @@ impl Meetings {
         let rows = self.store.meeting_turns(id)?;
         let mut turns: Vec<Turn> = rows
             .into_iter()
-            .enumerate()
-            .map(|(index, row)| Turn {
+            .map(|row| Turn {
                 source: row.source,
                 start_frame: row.start_frame,
                 end_frame: row.end_frame,
-                sequence: u32::try_from(index).unwrap_or(u32::MAX),
+                sequence: row.ordinal.0,
                 text: row.text,
             })
             .collect();
@@ -798,7 +950,11 @@ impl Meetings {
             self.notify();
             return;
         }
-        if !inner.enabled || inner.scanning || !inner.machine.state().accepts_start() {
+        if !inner.enabled
+            || inner.scanning
+            || !inner.machine.state().accepts_start()
+            || inner.imports.busy()
+        {
             inner.notice = Some(Notice::Busy);
             drop(inner);
             self.notify();
@@ -1171,6 +1327,10 @@ impl Meetings {
 
     /// Only the explicit UI consent path may request a resume (known-signal playback).
     pub fn set_paused(&self, id: &str, epoch: u64, paused: bool) -> bool {
+        self.request_paused(Target::Id(id), epoch, paused)
+    }
+
+    fn request_paused(&self, target: Target<'_>, epoch: u64, paused: bool) -> bool {
         let mut inner = self.lock();
         if !inner.enabled
             || inner.machine.state() != State::Recording
@@ -1180,7 +1340,12 @@ impl Meetings {
         {
             return false;
         }
-        let Some(session) = inner.session.as_mut().filter(|s| s.id == id) else {
+        let generation = inner.machine.generation();
+        let Some(session) = inner
+            .session
+            .as_mut()
+            .filter(|session| target.matches(generation, session))
+        else {
             return false;
         };
         if !session.pause_ready() || session.pause.epoch != epoch {
@@ -1425,6 +1590,10 @@ impl Meetings {
     /// click during an in-flight operation has no effect. The session retains its primary
     /// reservation but may lend the closed microphone to ordinary dictation.
     pub fn set_mic_muted(&self, id: &str, muted: bool) -> bool {
+        self.request_mic_muted(Target::Id(id), muted)
+    }
+
+    fn request_mic_muted(&self, target: Target<'_>, muted: bool) -> bool {
         let mut inner = self.lock();
         if !inner.enabled
             || inner.machine.state() != State::Recording
@@ -1433,7 +1602,12 @@ impl Meetings {
         {
             return false;
         }
-        let Some(session) = inner.session.as_mut().filter(|session| session.id == id) else {
+        let generation = inner.machine.generation();
+        let Some(session) = inner
+            .session
+            .as_mut()
+            .filter(|session| target.matches(generation, session))
+        else {
             return false;
         };
         if !session.mic_control_ready() {
@@ -1969,6 +2143,17 @@ impl Meetings {
         }
     }
 
+    /// Recheck under the coordinator lock at retry admission, not just before reading
+    /// scratch. A user may have deleted the interrupted row during that earlier read.
+    fn retry_target_current(&self, id: &str, now: i64) -> bool {
+        self.store.meeting(id).ok().flatten().is_some_and(|row| {
+            row.state == RecordState::Interrupted
+                && row.content_revision == 0
+                && row.started_at_ms >= library::cutoff(now)
+                && now.saturating_sub(row.ended_at_ms) <= meetings::AUDIO_RETENTION_MS as i64
+        })
+    }
+
     /// The processing run of one sealed (or draft) manifest. Every result is fenced on the
     /// generation and the cancel token.
     fn process_manifest(&self, mut manifest: Manifest, sealed: Option<Generation>) {
@@ -1982,7 +2167,11 @@ impl Meetings {
         let inference = app.inference().clone();
         let (generation, pipeline) = {
             let mut inner = self.lock();
-            if !inner.enabled || inner.scanning || inner.processing.is_some() {
+            if !inner.enabled
+                || inner.scanning
+                || inner.processing.is_some()
+                || inner.imports.busy()
+            {
                 return;
             }
             let generation = inner.machine.generation();
@@ -1990,15 +2179,23 @@ impl Meetings {
                 if sealed != generation || inner.machine.state() != State::Processing {
                     return;
                 }
-            } else if inner
-                .machine
-                .step(generation, meetings::Event::Retry)
-                .is_err()
-            {
-                inner.notice = Some(Notice::Busy);
-                drop(inner);
-                self.notify();
-                return;
+            } else {
+                if !self.retry_target_current(&manifest.id, wall_now_ms()) {
+                    inner.notice = Some(Notice::Interrupted);
+                    drop(inner);
+                    self.notify();
+                    return;
+                }
+                if inner
+                    .machine
+                    .step(generation, meetings::Event::Retry)
+                    .is_err()
+                {
+                    inner.notice = Some(Notice::Busy);
+                    drop(inner);
+                    self.notify();
+                    return;
+                }
             }
             inner.cancel_notes();
             inner.processing = Some(cancel.clone());
@@ -2180,16 +2377,27 @@ impl Meetings {
     }
 
     /// Deletes a record and its audio. A failed cleanup says so; it never claims success.
-    pub fn delete(&self, id: &str) {
+    pub fn delete(&self, id: &str) -> bool {
         // Deleting the active draft during Retry could otherwise resurrect it at commit.
         let mut inner = self.lock();
         if inner.machine.state() == State::Processing || inner.scanning {
             inner.notice = Some(Notice::DeleteFailed);
             drop(inner);
             self.notify();
-            return;
+            return false;
         }
         let deleted = self.store.delete_meeting(id);
+        if let Err(error) = deleted {
+            tracing::warn!(%error, "the meeting record could not be deleted");
+            inner.notice = Some(Notice::DeleteFailed);
+            drop(inner);
+            self.notify();
+            return false;
+        }
+        if matches!(deleted, Ok(true)) {
+            self.content_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         let scratch = self.scratch.delete(id);
         if inner.selected.as_deref() == Some(id) {
             inner.cancel_notes();
@@ -2201,15 +2409,13 @@ impl Meetings {
         } else {
             Notice::DeleteFailed
         });
-        if let Err(error) = deleted {
-            tracing::warn!(%error, "the meeting record could not be deleted");
-        }
         if let Err(error) = scratch {
             tracing::warn!(%error, "the meeting audio could not be deleted");
         }
         drop(inner);
         self.reload_records();
         self.notify();
+        ok
     }
 
     /// Quitting: stop a live capture, keep what is usable, and fence processing.
@@ -2501,6 +2707,48 @@ fn process(
     })
 }
 
+/// One admitted window: live-meeting and imported-file recognition share the
+/// exact local model/VAD request, dictionary, span, and formatting semantics.
+fn recognize_window(
+    window: &[f32],
+    pipeline: &Pipeline,
+    cancel: &CancelToken,
+    recognize: &mut impl FnMut(
+        MeetingWindowRequest,
+    ) -> Result<Option<MeetingWindowText>, InferenceError>,
+) -> Result<Option<(Range<usize>, String)>, ErrorCode> {
+    let request = MeetingWindowRequest {
+        pcm: window.to_vec(),
+        language: pipeline.language,
+        model: pipeline.model.clone(),
+        vad: pipeline.vad.clone(),
+        vocabulary: Arc::clone(&pipeline.vocabulary),
+        cancel: cancel.clone(),
+        deadline: WINDOW_TIMEOUT,
+    };
+    match recognize(request) {
+        Ok(Some(window)) => {
+            let opts = FormatOptions {
+                remove_fillers: pipeline.remove_fillers,
+                add_final_punctuation: pipeline.final_punctuation,
+                apply_dictionary: pipeline.apply_dictionary,
+            };
+            let formatted = murmur_core::text::format(
+                &window.raw.text,
+                pipeline.language,
+                &opts,
+                &pipeline.dictionary,
+            );
+            Ok((!formatted.trim().is_empty()).then_some((window.span, formatted)))
+        }
+        Ok(None) => Ok(None),
+        Err(InferenceError::Cancelled) => Err(ErrorCode::Shutdown),
+        Err(InferenceError::ModelMissing) => Err(ErrorCode::ModelMissing),
+        Err(InferenceError::Audio(_)) | Err(InferenceError::Engine(_)) => Err(ErrorCode::AsrFailed),
+        Err(_) => Err(ErrorCode::AsrTimeout),
+    }
+}
+
 /// One recognizer call never contains audio from two separate capture segments.
 /// The injected recognizer is also used by synthetic tests of the exact PCM requests
 /// and final timestamp/export path without opening a device or downloading models.
@@ -2551,54 +2799,23 @@ fn process_windows(
                 }
                 let take = meetings::split_window(&pcm).clamp(1, pcm.len());
                 let window = &pcm[..take];
-                let request = MeetingWindowRequest {
-                    pcm: window.to_vec(),
-                    language: pipeline.language,
-                    model: pipeline.model.clone(),
-                    vad: pipeline.vad.clone(),
-                    vocabulary: Arc::clone(&pipeline.vocabulary),
-                    cancel: cancel.clone(),
-                    deadline: WINDOW_TIMEOUT,
-                };
-                match recognize(request) {
-                    Ok(Some(window)) => {
-                        let opts = FormatOptions {
-                            remove_fillers: pipeline.remove_fillers,
-                            add_final_punctuation: pipeline.final_punctuation,
-                            apply_dictionary: pipeline.apply_dictionary,
-                        };
-                        let formatted = murmur_core::text::format(
-                            &window.raw.text,
-                            pipeline.language,
-                            &opts,
-                            &pipeline.dictionary,
-                        );
-                        if !formatted.trim().is_empty() {
-                            // Disk offsets include pre-roll; each segment maps onto
-                            // the original shared clock rather than concatenation.
-                            let session_cursor = segment.session_frame(cursor);
-                            let (start, end) = turn_interval(session_cursor, &window.span, take);
-                            turns.push(Turn {
-                                source,
-                                start_frame: start,
-                                end_frame: end,
-                                sequence,
-                                text: formatted,
-                            });
-                            sequence = sequence.saturating_add(1);
-                        }
+                match recognize_window(window, pipeline, cancel, &mut recognize) {
+                    Ok(Some((span, formatted))) => {
+                        // Disk offsets include pre-roll; each segment maps onto
+                        // the original shared clock rather than concatenation.
+                        let session_cursor = segment.session_frame(cursor);
+                        let (start, end) = turn_interval(session_cursor, &span, take);
+                        turns.push(Turn {
+                            source,
+                            start_frame: start,
+                            end_frame: end,
+                            sequence,
+                            text: formatted,
+                        });
+                        sequence = sequence.saturating_add(1);
                     }
                     Ok(None) => {}
-                    Err(InferenceError::Cancelled) => {
-                        return ProcessOutcome::Unusable(ErrorCode::Shutdown);
-                    }
-                    Err(InferenceError::ModelMissing) => {
-                        return ProcessOutcome::Unusable(ErrorCode::ModelMissing);
-                    }
-                    Err(InferenceError::Audio(_)) | Err(InferenceError::Engine(_)) => {
-                        return ProcessOutcome::Unusable(ErrorCode::AsrFailed);
-                    }
-                    Err(_) => return ProcessOutcome::Unusable(ErrorCode::AsrTimeout),
+                    Err(error) => return ProcessOutcome::Unusable(error),
                 }
                 cursor = cursor.saturating_add(u64::try_from(take).unwrap_or(0));
                 done = done.saturating_add(1);
@@ -2617,7 +2834,9 @@ fn process_windows(
     meetings::order_turns(&mut turns);
     let rows = turns
         .into_iter()
-        .map(|turn| TurnRow {
+        .enumerate()
+        .map(|(index, turn)| TurnRow {
+            ordinal: meetings::TurnId(u32::try_from(index).unwrap_or(u32::MAX)),
             source: turn.source,
             start_frame: turn.start_frame,
             end_frame: turn.end_frame,
@@ -2659,7 +2878,7 @@ fn manifest_warnings(manifest: &Manifest) -> Vec<Warning> {
 /// The scan's work, on the caller's thread: recover complete frames before checking the
 /// audio's age (the opening manifest predates the end of the recording), then remove
 /// the folders a committed record no longer needs. Idempotent: a second run changes nothing.
-fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) {
+fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) -> bool {
     let audio_cutoff = now - i64::try_from(meetings::AUDIO_RETENTION_MS).unwrap_or(0);
     let retained = store.meeting_ids().unwrap_or_default();
     for mut manifest in scratch.drafts() {
@@ -2679,7 +2898,7 @@ fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) {
         }
         let row = draft_row(&manifest, Some(ErrorCode::Shutdown));
         if store
-            .write_meeting(&row, &[], &manifest.marker_offsets_ms(), false)
+            .insert_meeting_with_markers(&row, &[], &manifest.marker_offsets_ms())
             .is_ok()
         {
             tracing::info!(meeting = %manifest.id, "a draft was kept as interrupted");
@@ -2696,6 +2915,9 @@ fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) {
     }
     // Transcript retention for meetings only: dictation history is untouched.
     let transcript_cutoff = library::cutoff(now);
+    let import_changed = store
+        .purge_imports_before(transcript_cutoff)
+        .unwrap_or(false);
     if let Ok(ids) = store.purge_meetings_before(transcript_cutoff) {
         for id in ids {
             let _ = scratch.delete(&id);
@@ -2709,6 +2931,7 @@ fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) {
             let _ = scratch.delete(&manifest.id);
         }
     }
+    import_changed
 }
 
 /// The pipeline a retry or a recovered draft uses: the current settings for that record's
@@ -2749,6 +2972,7 @@ fn finished_row(
         error,
         // Read back from the turns subselect; the row the writer passes holds no count.
         turns: 0,
+        content_revision: 0,
     }
 }
 
@@ -2773,6 +2997,7 @@ fn summary(row: &MeetingRow) -> Summary {
         language: row.language,
         model_id: row.model_id.clone(),
         turns: row.turns,
+        content_revision: row.content_revision,
         warnings: row.warnings.clone(),
         error: row.error,
     }

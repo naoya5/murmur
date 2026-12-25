@@ -644,6 +644,28 @@ impl Scratch {
         Ok(())
     }
 
+    /// A private anonymous PCM sink for one explicitly authorized file import.
+    /// It is unlinked before any audio is written; crash, cancel and normal drop
+    /// all release the bytes. The coordinator reserves the scratch budget and
+    /// excludes overlapping capture/import before admission.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn import_file(&self) -> Result<fs::File, ScratchError> {
+        self.ensure_root()?;
+        let path = self
+            .root
+            .join(format!("import-{}.pcm", uuid::Uuid::new_v4()));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(&path)?;
+        // On unlink failure drop the empty file, never write named audio.
+        fs::remove_file(&path)?;
+        Ok(file)
+    }
+
     /// Creates one draft's folder and writes its first manifest.
     pub fn create(&self, manifest: &Manifest) -> Result<(), ScratchError> {
         if !valid_id(&manifest.id) || !manifest.valid_metadata() {

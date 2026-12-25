@@ -159,7 +159,7 @@ both-source admission, and generation-fenced pause status across every surface.
 
 ## All-source pause/resume draft
 
-The active Meetings toolbar adds Pause recording and Resume recording. Mic-only
+The active Meetings toolbar offers Pause both and Resume recording. Mic-only
 mute still has separate semantics. Pause is unavailable while the local mic is
 muted or changing state. While muted, the localized hint offers Stop to halt both sources without reopening the microphone. Explicitly resuming the mic records it again.
 The session retains its primary mic reservation throughout; ordinary dictation can borrow it only after acknowledged mic-only mute. An active meeting cannot grant ordinary dictation while both sources are paused. There is no auto-resume.

@@ -94,7 +94,7 @@ pub enum Recorder {
 /// The settings screen's own state: which tab, which dropdown, which recorder, the microphone list.
 pub struct State {
     /// The tab being shown.
-    pub tab: SettingsTab,
+    tab: SettingsTab,
     /// The key of the dropdown that is open, if one is.
     pub open: Option<&'static str>,
     /// The key recorder that is listening, if one is.
@@ -102,6 +102,7 @@ pub struct State {
     /// The days the retention field shows before the setting is switched to "days".
     pub retention_days: u32,
     profile_bundle: rune::TextEdit,
+    profile_pick_generation: u64,
     pub(crate) search: search::Search,
     profile_style: murmur_core::settings::DictationStyle,
     /// The input devices, read on the first look at the Recording tab.
@@ -116,6 +117,7 @@ impl Default for State {
             listening: None,
             retention_days: 30,
             profile_bundle: rune::TextEdit::default(),
+            profile_pick_generation: 0,
             search: search::Search::default(),
             profile_style: Default::default(),
             devices: OnceLock::new(),
@@ -124,6 +126,22 @@ impl Default for State {
 }
 
 impl State {
+    /// A delayed native choice must never replace a newer draft, or one abandoned on navigation.
+    pub(crate) fn invalidate_profile_pick(&mut self) {
+        self.profile_pick_generation = self.profile_pick_generation.wrapping_add(1);
+    }
+
+    pub(crate) fn tab(&self) -> SettingsTab {
+        self.tab
+    }
+
+    pub(crate) fn select_tab(&mut self, tab: SettingsTab) {
+        if self.tab != tab {
+            self.invalidate_profile_pick();
+            self.tab = tab;
+        }
+    }
+
     /// The input devices, enumerated once.
     pub fn devices(&self) -> &[InputDevice] {
         self.devices.get_or_init(audio::input_devices)
@@ -167,8 +185,10 @@ pub fn view(main: &Main, t: Tokens) -> El {
             "settings-tabs",
             s.settings.title,
             &labels,
-            state.tab.index(),
-            |main: &mut Main, index: usize| main.settings_ui.tab = SettingsTab::from_index(index),
+            state.tab().index(),
+            |main: &mut Main, index: usize| {
+                main.settings_ui.select_tab(SettingsTab::from_index(index))
+            },
         ))
         .child(body)
 }
@@ -1427,10 +1447,10 @@ fn updates_group(main: &Main, t: Tokens) -> El {
     let status = match &updates.status {
         updater::Status::Idle => None,
         updater::Status::Checking => Some(s.settings.checking.to_owned()),
+        updater::Status::Ready(_) => Some(s.settings.update_quit_hint.to_owned()),
         updater::Status::UpToDate => Some(s.settings.up_to_date.to_owned()),
-        updater::Status::Available(info) | updater::Status::Installing(info) => {
-            Some(s.update_available(&info.version))
-        }
+        updater::Status::Available(release) => Some(s.update_available(&release.info.version)),
+        updater::Status::Installing(_, stage) => Some(s.update_progress(*stage)),
         // The error line already says what went wrong.
         updater::Status::Failed { .. } => None,
     };
@@ -1438,7 +1458,7 @@ fn updates_group(main: &Main, t: Tokens) -> El {
         updater::Status::Failed { error, .. } => Some(s.update_failed(error)),
         _ => None,
     };
-    let installing = matches!(updates.status, updater::Status::Installing(_));
+    let installing = matches!(updates.status, updater::Status::Installing(..));
     let mut control = row().gap(space::S2).child(ui::button(
         t,
         "settings-check-updates",
@@ -1448,17 +1468,33 @@ fn updates_group(main: &Main, t: Tokens) -> El {
         |main: &mut Main| main.check_updates(),
     ));
     if updates.info().is_some() {
+        let rendered = updates.revision();
         control = control.child(ui::button(
             t,
             "settings-install-update",
-            if installing {
+            if matches!(updates.status, updater::Status::Ready(_)) {
+                s.settings.update_ready
+            } else if installing {
                 s.settings.installing
+            } else if error.is_some() {
+                s.common.retry
             } else {
-                s.settings.install_and_restart
+                s.settings.install_update
             },
             true,
             updates.busy(),
-            |main: &mut Main| main.install_update(),
+            move |main: &mut Main| main.install_update(rendered),
+        ));
+    }
+    if matches!(updates.status, updater::Status::Ready(_)) {
+        let rendered = updates.revision();
+        control = control.child(ui::button(
+            t,
+            "settings-cancel-prepared-update",
+            s.settings.cancel_prepared,
+            false,
+            false,
+            move |main: &mut Main| main.dismiss_update(rendered),
         ));
     }
     let mut rows = vec![

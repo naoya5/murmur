@@ -222,7 +222,7 @@ fn settings_search_navigation_never_changes_settings() {
         screen.settle();
         assert!(!screen.has("settings-search-input"));
         assert_eq!(
-            screen.rt.state.settings_ui.tab,
+            screen.rt.state.settings_ui.tab(),
             settings::SettingsTab::Recording
         );
         let supported = screen
@@ -270,7 +270,7 @@ fn settings_search_navigation_never_changes_settings() {
             screen.settle();
             screen.key(Key::Enter);
             screen.settle();
-            assert_eq!(screen.rt.state.settings_ui.tab, tab);
+            assert_eq!(screen.rt.state.settings_ui.tab(), tab);
             assert!(screen.has(key));
         }
         open(&mut screen);
