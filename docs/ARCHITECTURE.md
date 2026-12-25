@@ -282,7 +282,8 @@ in the absence of a trailing speech pause the next hop re-recognizes the same bo
 prefix and replaces the provisional text in place. A trailing VAD gap, a sentence ending
 with a shorter gap, or the eight-second cap closes the passage. The shell shows at most
 twelve recent passages tagged by source on the shared clock. No inferred punctuation or
-word-level overlap matching is applied. One preview request may be queued or running
+word-level overlap matching is applied. After an empty result, only the most recent
+unpublished, non-silent hop can be retried with the next contiguous hop. One preview request may be queued or running
 across activations. Slow readers skip older windows; silence, clipped words and incomplete tails
 can leave gaps. Hiding captions cancels the reader, not the recording. Stop, quit and disable
 also discard the preview. No captions go to storage, export or the final pass: the sealed

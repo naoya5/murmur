@@ -194,18 +194,33 @@ fn live_reader_revises_the_same_passage_and_preserves_repeats_both_sources_and_b
     let third = tick(3, [1, 3], [Some(("四時です", PAUSE as usize)), None]);
     assert_eq!(third.len(), 3);
     assert!(third.iter().all(|r| !r.updating)); // empty result keeps the previous Mac passage
-    let _ = tick(4, [1, 1], [Some(("保留", 0)), None]);
+    let _ = tick(4, [1, 2], [Some(("保留", 0)), None]);
     // A slow reader skips stale hops, does not bridge the gap and keeps the prior words.
     let delayed = tick(7, [1, 1], [Some(("別の発言", 0)), None]);
     assert!(delayed.iter().any(|r| r.raw.text == "保留" && !r.updating));
     assert_eq!(delayed[0].anchor_frame, 6 * WINDOW);
     // No endless growth on uninterrupted speech, even if it never emits punctuation.
-    let _ = tick(8, [2, 1], [Some(("long", 0)), None]);
-    let _ = tick(9, [3, 1], [Some(("longer", 0)), None]);
-    let capped = tick(10, [4, 1], [Some(("unpunctuated phrase", 0)), None]);
+    let _ = tick(8, [2, 2], [Some(("long", 0)), None]);
+    let _ = tick(9, [3, 2], [Some(("longer", 0)), None]);
+    let capped = tick(10, [4, 2], [Some(("unpunctuated phrase", 0)), None]);
     assert!(!capped[0].updating);
-    let fresh = tick(11, [1, 1], [Some(("new passage", 0)), None]);
+    let fresh = tick(11, [1, 2], [Some(("new passage", 0)), None]);
     assert_eq!(fresh[0].anchor_frame, 10 * WINDOW);
+    // The first clipped Mac syllable returned None. Its unpublished audio is available
+    // to recover the complete next word; silence does not erase or duplicate earlier text.
+    let recovered = tick(12, [2, 2], [None, Some(("スケジュール", PAUSE as usize))]);
+    assert!(recovered.iter().any(|r| r.source == Source::MacAudio
+        && r.anchor_frame == 10 * WINDOW
+        && r.raw.text == "スケジュール"));
+    assert_eq!(
+        Window {
+            source: Source::Microphone,
+            start: 0,
+            pcm: vec![0.0; hop]
+        }
+        .recovery_anchor(),
+        None
+    );
     assert!(sentence_end("「もういい？」  "));
     assert!(!sentence_end("途中、"));
     std::fs::remove_dir_all(root).unwrap();

@@ -228,17 +228,19 @@ impl Reader {
             };
             let index = usize::from(source.order());
             let anchor = window.start;
+            // If ASR/VAD returns no text (e.g. a clipped syllable at turn onset), the
+            // next contiguous hop can still recover it. Retain at most ONE unpublished
+            // hop, never a previously displayed word or a range before activation.
+            let recover = window.recovery_anchor();
             let row = window.recognize(pipeline, &self.cancel, &mut recognize)?;
             if self.cancel.is_cancelled() {
                 break;
             }
             let mut display = self.display.lock().unwrap_or_else(PoisonError::into_inner);
             display.settle(source);
-            tail.open[index] = None;
+            tail.open[index] = recover;
             if let Some(row) = row {
-                if row.updating {
-                    tail.open[index] = Some(anchor);
-                }
+                tail.open[index] = row.updating.then_some(anchor);
                 display.publish(row);
             }
         }
@@ -302,6 +304,15 @@ impl Tail {
 }
 
 impl Window {
+    fn recovery_anchor(&self) -> Option<u64> {
+        let hop = WINDOW as usize;
+        let offset = self.pcm.len().checked_sub(hop)?;
+        self.pcm[offset..]
+            .iter()
+            .any(|&sample| sample != 0.0)
+            .then_some(self.start + offset as u64)
+    }
+
     fn recognize(
         self,
         pipeline: &Pipeline,
