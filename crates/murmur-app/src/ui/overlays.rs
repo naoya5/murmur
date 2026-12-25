@@ -282,8 +282,12 @@ pub fn update_banner<S: 'static>(
             t,
             "banner-dismiss",
             "×",
-            s.settings.dismiss,
-            banner.installing || banner.ready,
+            if banner.ready {
+                s.settings.cancel_prepared
+            } else {
+                s.settings.dismiss
+            },
+            banner.installing,
             on_dismiss,
         ))
 }

@@ -1411,7 +1411,12 @@ impl Main {
 
     /// Puts the banner away until the next check finds something.
     pub fn dismiss_update(&mut self, rendered: u64) {
-        self.updates.dismiss(rendered);
+        if matches!(self.updates.status, updater::Status::Ready(_)) {
+            self.updates
+                .cancel_preparation(rendered, updater::cancel_prepared);
+        } else {
+            self.updates.dismiss(rendered);
+        }
     }
 
     /// Downloads, verifies and installs the release on offer, then quits into the new build. The
@@ -1452,11 +1457,11 @@ impl Main {
             },
             move |main: &mut Main, result: Result<std::path::PathBuf, updater::UpdateError>| {
                 match result {
-                    // The app may now be recording, even if idle when clicked. Only normal
-                    // user-initiated Quit can activate the installed release.
+                    // The app may now be recording. Only deliberate Quit can commit the
+                    // staged artifact after all old helpers have finished using this bundle.
                     Ok(bundle) => {
-                        tracing::info!(bundle = %bundle.display(), "the update was installed");
-                        main.updates.installed(attempt);
+                        tracing::info!(bundle = %bundle.display(), "the update was prepared");
+                        main.updates.prepared(attempt);
                     }
                     Err(error) => main.updates.install_failed(attempt, error),
                 }

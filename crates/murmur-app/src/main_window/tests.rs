@@ -1204,7 +1204,7 @@ fn recording_blocks_install_and_completion_never_quits_a_later_transcription() {
     let rev = screen.rt.state.updates.revision();
     let (request, _) = screen.rt.state.updates.begin_install(rev).unwrap();
     screen.services.set_pill_state(busy);
-    screen.update(|main| main.updates.installed(request));
+    screen.update(|main| main.updates.prepared(request));
     screen.settle();
     assert!(screen.text().contains("作業を終えて"));
     screen.press("banner-install");
