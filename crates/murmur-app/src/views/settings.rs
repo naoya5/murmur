@@ -1447,6 +1447,7 @@ fn updates_group(main: &Main, t: Tokens) -> El {
     let status = match &updates.status {
         updater::Status::Idle => None,
         updater::Status::Checking => Some(s.settings.checking.to_owned()),
+        updater::Status::Ready(_) => Some(s.settings.update_quit_hint.to_owned()),
         updater::Status::UpToDate => Some(s.settings.up_to_date.to_owned()),
         updater::Status::Available(release) => Some(s.update_available(&release.info.version)),
         updater::Status::Installing(_, stage) => Some(s.update_progress(*stage)),
@@ -1471,12 +1472,14 @@ fn updates_group(main: &Main, t: Tokens) -> El {
         control = control.child(ui::button(
             t,
             "settings-install-update",
-            if installing {
+            if matches!(updates.status, updater::Status::Ready(_)) {
+                s.settings.update_ready
+            } else if installing {
                 s.settings.installing
             } else if error.is_some() {
                 s.common.retry
             } else {
-                s.settings.install_and_restart
+                s.settings.install_update
             },
             true,
             updates.busy(),

@@ -368,7 +368,7 @@ fn fetch_fixture(response: &'static [u8]) -> (Result<Vec<u8>, UpdateError>, Vec<
     let samples = std::cell::RefCell::new(Vec::new());
     let result = blocking_runtime().unwrap().block_on(async {
         // Explicitly bypass system proxies for this private test socket.
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = local_fixture_client();
         tokio::time::timeout(
             Duration::from_secs(4),
             download(&client, &format!("http://{address}/test"), &|p| {

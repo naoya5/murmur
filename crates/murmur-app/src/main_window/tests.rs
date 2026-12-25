@@ -1041,7 +1041,11 @@ fn the_banner_offers_a_release_and_can_be_put_away() {
     };
     let mut screen = Screen::open("updates-banner", &[]);
     screen.rt.state.settings_changed(&settings);
-    screen.update(|main: &mut Main| main.offer_update(release("9.9.9")));
+    // Deliver the scheduler result through the real Rune host (even before a window attaches),
+    // then run the very same inbox dispatch closure that its attached AppHandle schedules.
+    let host = crate::host::RuneHost::new(Arc::clone(&screen.services), false);
+    host.offer_update(release("9.9.9"));
+    screen.update(|main| host.update_inbox.deliver(main));
     screen.settle();
     assert!(screen.has("update-banner"), "the banner is up");
     assert!(
@@ -1173,6 +1177,50 @@ fn background_offer_about_button_installs_and_shows_japanese_progress() {
             .begin_install(screen.rt.state.updates.revision())
             .is_none()
     );
+}
+
+#[test]
+fn recording_blocks_install_and_completion_never_quits_a_later_transcription() {
+    use murmur_core::session::PillView;
+    let mut screen = Screen::sized(
+        "recording-update-guard",
+        Settings {
+            onboarding_completed: true,
+            ui_language: UiLanguage::Ja,
+            ..Settings::default()
+        },
+        &[],
+        (1100.0, 760.0),
+    );
+    screen.update(|main| main.offer_update(release("9.9.9")));
+    let idle = screen.services.pill_state();
+    let mut busy = idle.clone();
+    busy.view = PillView::Transcribing;
+    screen.services.set_pill_state(busy.clone());
+    screen.press("banner-install");
+    assert!(screen.text().contains("文字起こしを終えて"));
+    assert!(matches!(
+        screen.rt.state.updates.status,
+        updater::Status::Available(_)
+    ));
+    screen.services.set_pill_state(idle);
+    let rev = screen.rt.state.updates.revision();
+    let (request, _) = screen.rt.state.updates.begin_install(rev).unwrap();
+    screen.services.set_pill_state(busy);
+    screen.update(|main| main.updates.installed(request));
+    screen.settle();
+    assert!(screen.text().contains("作業を終えて"));
+    screen.press("banner-install");
+    assert!(matches!(
+        screen.rt.state.updates.status,
+        updater::Status::Ready(_)
+    ));
+    assert!(matches!(
+        screen.services.pill_state().view,
+        PillView::Transcribing
+    ));
+    screen.update(|main| main.offer_update(release("10.0.0")));
+    assert_eq!(screen.rt.state.updates.info().unwrap().version, "9.9.9");
 }
 
 #[test]
