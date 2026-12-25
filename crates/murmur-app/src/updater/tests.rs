@@ -652,3 +652,110 @@ fn preparation_can_be_cancelled_only_for_the_visible_uncommitted_offer() {
     state.cancel_preparation(ready, |version| version == release.info.version);
     assert_eq!(state.status, Status::Available(release));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ready_gate_commits_only_on_explicit_quit_and_can_cancel_before_quit() {
+    fn staged() -> PendingUpdate {
+        PendingUpdate {
+            archive: std::fs::File::open("/dev/null").unwrap(),
+            signature: String::new(),
+            version: "9.9.9".to_owned(),
+            bundle: PathBuf::new(),
+            original: (0, 0),
+        }
+    }
+    let gate = || RestartGate {
+        closed: false,
+        explicit_consent: false,
+        restart: None,
+    };
+    let mut normal = gate();
+    normal.stage(staged()).unwrap();
+    let (item, consent) = normal.finish();
+    assert!(item.is_some() && !consent);
+    assert!(normal.stage(staged()).is_err());
+
+    let mut explicit = gate();
+    explicit.stage(staged()).unwrap();
+    assert!(explicit.cancel("wrong-version").is_none());
+    assert!(explicit.cancel("9.9.9").is_some());
+    explicit.stage(staged()).unwrap();
+    explicit.explicit_quit();
+    assert!(explicit.cancel("9.9.9").is_none());
+    assert!(explicit.stage(staged()).is_err());
+    let (item, consent) = explicit.finish();
+    assert!(item.is_some() && consent);
+
+    let mut too_early = gate();
+    too_early.explicit_quit();
+    assert!(too_early.stage(staged()).is_err());
+    assert!(!too_early.finish().1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs publicly downloaded latest.json and artifact.tar.gz (MURMUR_UPDATER_TEST_RELEASE_DIR)"]
+fn ready_archive_remains_anonymous_and_applies_only_after_ready_period() {
+    use crate::single_instance::{Error, Instance};
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::MetadataExt;
+    let fixture = PathBuf::from(std::env::var_os("MURMUR_UPDATER_TEST_RELEASE_DIR").unwrap());
+    let manifest = std::fs::read_to_string(fixture.join("latest.json")).unwrap();
+    let release = parse_manifest(&manifest, "0.2.0").unwrap().unwrap();
+    let bytes = std::fs::read(fixture.join("artifact.tar.gz")).unwrap();
+    let root =
+        PrivateDir::create(&std::env::temp_dir(), "murmur-anonymous-release.XXXXXX").unwrap();
+    let (installed, staged) = fixture_bundles(root.path());
+    let identity = bundle_identity(&installed).unwrap();
+    let lock = root.path().join("instance");
+    let owner = Instance::acquire_at(&lock).unwrap();
+    let mut ready = PendingUpdate::stage(&release, &bytes, installed.clone(), identity).unwrap();
+    assert_eq!(ready.archive.metadata().unwrap().nlink(), 0);
+    assert_eq!(bundle_identity(&installed).unwrap(), identity);
+    assert_eq!(
+        std::fs::read_to_string(installed.join("sentinel")).unwrap(),
+        "old"
+    );
+    // During Ready there is no copied bundle beside the running app. Opening an old helper
+    // by its original pathname still observes the old version.
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 3);
+    assert_eq!(
+        std::fs::read_to_string(installed.join("sentinel")).unwrap(),
+        "old"
+    );
+
+    // Even direct mutation of the anonymous FD in this test must fail at apply; a different
+    // candidate with the same claimed version has no path or persisted stage to substitute.
+    ready.archive.seek(SeekFrom::Start(0)).unwrap();
+    ready.archive.write_all(b"altered!").unwrap();
+    assert!(matches!(ready.apply(), Err(UpdateError::Signature(_))));
+    assert_eq!(bundle_identity(&installed).unwrap(), identity);
+    let ready = PendingUpdate::stage(&release, &bytes, installed.clone(), identity).unwrap();
+    let moved = root.path().join("Replacement.app");
+    std::fs::rename(&installed, &moved).unwrap();
+    std::fs::rename(&staged, &installed).unwrap();
+    assert!(ready.apply().is_err());
+    assert_eq!(
+        std::fs::read_to_string(installed.join("sentinel")).unwrap(),
+        "new"
+    );
+
+    std::fs::rename(&installed, &staged).unwrap();
+    std::fs::rename(&moved, &installed).unwrap();
+    let ready = PendingUpdate::stage(&release, &bytes, installed.clone(), identity).unwrap();
+    assert!(matches!(
+        Instance::acquire_at(&lock),
+        Err(Error::AlreadyRunning)
+    ));
+    let applied = ready.apply().unwrap();
+    // Exchange completed while ownership was still held. Launch only after it releases.
+    assert!(matches!(
+        Instance::acquire_at(&lock),
+        Err(Error::AlreadyRunning)
+    ));
+    assert!(finish_restart_with(Some(owner), Some(applied), |bundle| {
+        let _new = Instance::acquire_at(&lock).unwrap();
+        verify_candidate(bundle, &release.info.version)
+    }));
+}

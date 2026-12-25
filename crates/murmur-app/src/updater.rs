@@ -479,7 +479,7 @@ fn blocking_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|error| format!("no async runtime: {error}"))
 }
 
-/// Downloads the artifact, verifies it, unpacks it and puts it where the running bundle is.
+/// Downloads and authenticates the artifact, queues it for application at orderly shutdown.
 async fn install(release: &Release, progress: &impl Fn(Progress)) -> Result<PathBuf, UpdateError> {
     let bundle = current_bundle().ok_or_else(|| UpdateError::Install(NOT_BUNDLED.to_owned()))?;
     let original = bundle_identity(&bundle)?;
@@ -502,43 +502,17 @@ async fn install(release: &Release, progress: &impl Fn(Progress)) -> Result<Path
     progress(Progress::Verifying);
     verify_signature(PUBLIC_KEY, &release.signature, &artifact)?;
     progress(Progress::Installing);
-    let work = PrivateDir::create(&std::env::temp_dir(), "murmur-update.XXXXXX")?;
-    let archive = work.path().join("Murmur.app.tar.gz");
-    std::fs::write(&archive, &artifact).map_err(|error| {
-        UpdateError::Install(format!("the download could not be saved: {error}"))
-    })?;
+    let staged = PendingUpdate::stage(release, &artifact, bundle.clone(), original)?;
     drop(artifact);
-    // The restart slot and swap are one operation. Do not replace a second bundle before the
-    // first restart. Install errors leave the original bundle untouched and the slot empty.
-    let prepared = prepare(
-        &archive,
-        work.path(),
-        &bundle,
-        original,
-        &release.info.version,
-    )?;
     let mut pending = PENDING_RESTART
         .lock()
         .map_err(|_| UpdateError::Install("the update restart is unavailable".to_owned()))?;
-    if pending.closed {
-        return Err(UpdateError::Install(
-            "Murmur is quitting; the update was not installed".to_owned(),
-        ));
-    }
-    if pending.restart.is_some() {
-        return Err(UpdateError::Install(
-            "an update is already installed; restart Murmur".to_owned(),
-        ));
-    }
-    let backup = prepared.commit()?;
-    pending.restart = Some(Restart {
-        bundle: bundle.clone(),
-        backup,
-    });
+    pending.stage(staged)?;
     Ok(bundle)
 }
 
 /// Unpack and copy the authenticated archive before entering the short restart commit gate.
+#[cfg(test)]
 fn prepare(
     archive: &Path,
     work: &Path,
@@ -547,6 +521,15 @@ fn prepare(
     version: &str,
 ) -> Result<PreparedSwap, UpdateError> {
     extract(archive, work)?;
+    prepare_extracted(work, bundle, original, version)
+}
+
+fn prepare_extracted(
+    work: &Path,
+    bundle: &Path,
+    original: BundleIdentity,
+    version: &str,
+) -> Result<PreparedSwap, UpdateError> {
     let staged = find_app(work)?;
     let prepared = prepare_swap(&staged, bundle, original)?;
     // Validate the exact copied app that will be exchanged, not merely the archive's
@@ -725,6 +708,7 @@ impl Drop for PrivateDir {
 
 /// Unpacks the artifact into `work`: a `.app` bundle tarred by `scripts/bundle-macos.sh
 /// --updater-tarball`.
+#[cfg(test)]
 fn extract(archive: &Path, work: &Path) -> Result<(), UpdateError> {
     let mut command = std::process::Command::new("/usr/bin/tar");
     command
@@ -909,6 +893,99 @@ pub fn current_bundle() -> Option<PathBuf> {
     bundle_of(&std::env::current_exe().ok()?)
 }
 
+/// Ready owns only the authenticated archive as an unlinked file. A prepared .app must never
+/// replace the old app or sit beside it while recording and inference helpers may still run.
+struct PendingUpdate {
+    archive: std::fs::File,
+    signature: String,
+    version: String,
+    bundle: PathBuf,
+    original: BundleIdentity,
+}
+
+impl PendingUpdate {
+    fn stage(
+        release: &Release,
+        bytes: &[u8],
+        bundle: PathBuf,
+        original: BundleIdentity,
+    ) -> Result<Self, UpdateError> {
+        use std::io::Write;
+        let work = PrivateDir::create(&std::env::temp_dir(), "murmur-stage.XXXXXX")?;
+        let name = work.path().join("archive");
+        let mut archive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&name)
+            .map_err(|error| UpdateError::Install(format!("cannot stage update: {error}")))?;
+        // Remove its name BEFORE writing authenticated bytes. Process exit releases the last
+        // descriptor, including forced quit. No long-lived on-disk candidate is trusted.
+        std::fs::remove_file(&name).map_err(|error| {
+            UpdateError::Install(format!("cannot make update staging private: {error}"))
+        })?;
+        archive
+            .write_all(bytes)
+            .map_err(|error| UpdateError::Install(format!("cannot stage update: {error}")))?;
+        let pending = Self {
+            archive,
+            signature: release.signature.clone(),
+            version: release.info.version.clone(),
+            bundle,
+            original,
+        };
+        pending.extract_verified(work.path())?;
+        verify_candidate(&find_app(work.path())?, &pending.version)?;
+        Ok(pending)
+    }
+
+    fn extract_verified(&self, work: &Path) -> Result<(), UpdateError> {
+        use std::io::{Read, Seek, SeekFrom};
+        let error = |error| UpdateError::Install(format!("cannot read staged update: {error}"));
+        let mut archive = self.archive.try_clone().map_err(error)?;
+        archive.seek(SeekFrom::Start(0)).map_err(error)?;
+        let mut bytes = Vec::new();
+        (&mut archive)
+            .take(MAX_ARTIFACT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(error)?;
+        if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
+            return Err(UpdateError::Install(
+                "staged update is too large".to_owned(),
+            ));
+        }
+        verify_signature(PUBLIC_KEY, &self.signature, &bytes)?;
+        // Tar receives only the anonymous descriptor just verified, not a mutable file path.
+        drop(bytes);
+        archive.seek(SeekFrom::Start(0)).map_err(error)?;
+        let mut command = std::process::Command::new("/usr/bin/tar");
+        command
+            .args(["-xzf", "-", "-C"])
+            .arg(work)
+            .stdin(archive)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        run_with_timeout(&mut command, STEP_TIMEOUT)
+            .map_err(|error| UpdateError::Install(format!("the archive did not unpack: {error}")))
+    }
+
+    fn apply(self) -> Result<Restart, UpdateError> {
+        if bundle_identity(&self.bundle)? != self.original {
+            return Err(UpdateError::Install(
+                "the installed bundle changed while the update was ready".to_owned(),
+            ));
+        }
+        let work = PrivateDir::create(&std::env::temp_dir(), "murmur-apply.XXXXXX")?;
+        self.extract_verified(work.path())?;
+        let prepared = prepare_extracted(work.path(), &self.bundle, self.original, &self.version)?;
+        let backup = prepared.commit()?;
+        Ok(Restart {
+            bundle: self.bundle,
+            backup,
+        })
+    }
+}
+
 /// A completed swap whose new app may start only after the old single-instance lock is released.
 struct Restart {
     bundle: PathBuf,
@@ -917,16 +994,76 @@ struct Restart {
 
 struct RestartGate {
     closed: bool,
-    restart: Option<Restart>,
+    explicit_consent: bool,
+    restart: Option<PendingUpdate>,
+}
+
+impl RestartGate {
+    fn stage(&mut self, staged: PendingUpdate) -> Result<(), UpdateError> {
+        if self.closed {
+            return Err(UpdateError::Install(
+                "Murmur is quitting; the update was not installed".to_owned(),
+            ));
+        }
+        if self.restart.is_some() {
+            return Err(UpdateError::Install(
+                "an update is already ready; restart Murmur".to_owned(),
+            ));
+        }
+        self.restart = Some(staged);
+        Ok(())
+    }
+
+    fn explicit_quit(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            self.explicit_consent = self.restart.is_some();
+        }
+    }
+
+    fn cancel(&mut self, version: &str) -> Option<PendingUpdate> {
+        if !self.closed
+            && self
+                .restart
+                .as_ref()
+                .is_some_and(|pending| pending.version == version)
+        {
+            self.restart.take()
+        } else {
+            None
+        }
+    }
+
+    fn finish(&mut self) -> (Option<PendingUpdate>, bool) {
+        self.closed = true;
+        (self.restart.take(), self.explicit_consent)
+    }
 }
 
 static PENDING_RESTART: std::sync::Mutex<RestartGate> = std::sync::Mutex::new(RestartGate {
     closed: false,
+    explicit_consent: false,
     restart: None,
 });
 
-/// Called after the Rune loop and runtime shutdown. Release the app's flock before opening
-/// the new bundle. This prevents the new process from exiting as AlreadyRunning.
+/// Only an explicit tray Quit while the candidate is Ready consents to apply/relaunch.
+pub(crate) fn request_explicit_quit() {
+    if let Ok(mut gate) = PENDING_RESTART.lock() {
+        gate.explicit_quit();
+    }
+}
+
+/// Cancel exactly the Ready release while the UI is still running. Dropping the anonymous
+/// archive closes its descriptor outside the gate.
+pub(crate) fn cancel_prepared(version: &str) -> bool {
+    let cancelled = PENDING_RESTART
+        .lock()
+        .ok()
+        .and_then(|mut gate| gate.cancel(version));
+    cancelled.is_some()
+}
+
+/// Called after any Rune loop exit, including OS shutdown. Non-explicit exits discard Ready.
 pub(crate) fn close_restart_gate() {
     if let Ok(mut gate) = PENDING_RESTART.lock() {
         gate.closed = true;
@@ -935,17 +1072,43 @@ pub(crate) fn close_restart_gate() {
 
 pub(crate) fn finish_restart(instance: Option<crate::single_instance::Instance>) {
     let restart = PENDING_RESTART.lock().ok().and_then(|mut pending| {
-        pending.closed = true;
-        pending.restart.take()
+        let (item, consent) = pending.finish();
+        if consent { item } else { None }
     });
-    if !finish_restart_with(instance, restart, relaunch) {
-        // The UI event loop has ended; make the failure visible with a bounded native dialog.
-        // A static script avoids interpolation of paths or other untrusted values.
-        let mut alert = std::process::Command::new("/usr/bin/osascript");
-        alert.args(["-e", "display alert \"Murmur update installed / 更新をインストールしました\" message \"Murmur could not reopen automatically. Please open Murmur manually.\n自動再起動できませんでした。Murmurを手動で開いてください。\" giving up after 30"])
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        let _ = run_with_timeout(&mut alert, Duration::from_secs(35));
+    let applied = match restart {
+        Some(pending) if instance.is_some() => pending.apply().map(Some),
+        Some(_) => Err(UpdateError::Install(
+            "cannot apply an update without the instance lock".to_owned(),
+        )),
+        None => Ok(None),
+    };
+    match applied {
+        Ok(restart) => {
+            if !finish_restart_with(instance, restart, relaunch) {
+                show_restart_alert(true);
+            }
+        }
+        Err(error) => {
+            tracing::error!(%error, "Murmur update could not be applied; reopen manually");
+            drop(instance);
+            show_restart_alert(false);
+        }
     }
+}
+
+fn show_restart_alert(applied: bool) {
+    // The UI loop has ended; use static scripts without untrusted interpolation.
+    let script = if applied {
+        "display alert \"Murmur update installed / 更新をインストールしました\" message \"Murmur could not reopen automatically. Please open Murmur manually.\n自動再起動できませんでした。Murmurを手動で開いてください。\" giving up after 30"
+    } else {
+        "display alert \"Murmur update not applied / 更新を適用できませんでした\" message \"Please reopen Murmur and retry the update, or install manually.\nMurmurを開き直して再試行するか、手動でインストールしてください。\" giving up after 30"
+    };
+    let mut alert = std::process::Command::new("/usr/bin/osascript");
+    alert
+        .args(["-e", script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = run_with_timeout(&mut alert, Duration::from_secs(35));
 }
 
 fn finish_restart_with(
