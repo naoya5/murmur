@@ -189,10 +189,11 @@ sound checks playback capture before the microphone opens. Use headphones: all M
 including notifications, is recorded separately from the microphone. If the check fails, allow
 system audio recording under **System Settings > Privacy & Security**, then try again.
 
-The live meeting canvas has Summary, Memo and Transcript tabs, optional provisional live
-captions, source meters and a compact/expanded layout. Captions are opt-in per recording and
-the final transcript reconciles them after Stop. Memos are editable for the active meeting;
-saved local-model summaries cite original transcript passages. An optional foreground-app
+The recording opens on **Live transcript**. Showing the pane does not enable captions: choose
+**Show live captions** if you want provisional text. **Memo** is for your own draft; choose
+**Show both** to keep text and notes side by side. **Back to edge** hides the window without
+stopping. After **Stop and transcribe**, use **Past recordings** to read the finished transcript
+and generate a local summary with links to its sources. An optional foreground-app
 suggestion may offer to open Meetings for selected calling apps; it never starts capture.
 Saved transcripts can be searched by title, date or utterance.
 
@@ -223,9 +224,9 @@ the dot if a source drops out. Open the menu to see which source stopped or choo
 **Stop meeting and transcribe** without switching windows. **Open Meetings** hides prior
 recordings until you reveal them or leave the tab.
 
-While recording, use **Mark moment** to bookmark an important point (up to 32 per meeting).
-After transcription, **Marked moments** preserves each bookmark's capture-clock time (including milliseconds).
-Choose **Name** to add or clear a short private label, or jump to the utterance at that time.
+While recording, use **Bookmark time** to bookmark an important point (up to 32 per meeting).
+After transcription, **Bookmarks** preserves each bookmark's capture-clock time (including milliseconds).
+Choose **Rename** to add or clear a short private label, or jump to the utterance at that time.
 A nearby utterance is explicitly labelled as such; a moment in distant silence shows only its time.
 Markers and names stay on this Mac, expire with their meeting and are not included in transcript
 exports, AI summaries or CLI/MCP results.

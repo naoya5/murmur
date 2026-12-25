@@ -20,6 +20,7 @@ pub struct Library {
     generation: u64,
     results: Results,
     pub full: bool,
+    pub(super) show_capture_details: bool,
     pub(super) handoff: super::handoff::Handoff,
     pub(super) marker_editor: super::markers::Editor,
     pub(super) removal: super::removal::Selection,

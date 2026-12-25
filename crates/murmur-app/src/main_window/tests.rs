@@ -24,6 +24,7 @@ use crate::i18n;
 use crate::tests::{Scratch, app_on_scratch};
 
 mod desktop;
+mod meetings_clarity;
 #[cfg(target_os = "macos")]
 mod profile_picker;
 
@@ -2104,12 +2105,25 @@ fn recording_canvas_keeps_stop_and_sources_visible_in_both_layouts() {
             });
             screen.settle();
             assert!(screen.text().contains("1:14"));
-            assert!(screen.has("meetings-memo-editor"));
+            assert!(screen.has("meetings-recording-transcript"));
             assert!(screen.has("meetings-warning-0"));
+            assert!(
+                screen
+                    .text()
+                    .contains(screen.rt.state.t().meetings.source_loss_scope)
+            );
+            assert!(
+                !screen
+                    .text()
+                    .contains(screen.rt.state.t().meetings.both_scope)
+            );
             assert!(!screen.has("meetings-notice"));
             assert!(!screen.has("meetings-export"));
             assert!(!screen.text().contains("the local side"));
-            assert!(!screen.has("meetings-toggle-captions"));
+            assert!(screen.has("meetings-toggle-captions"));
+            assert!(screen.has("meetings-captions-off"));
+            assert!(!screen.has("meetings-summary-panel"));
+            assert!(screen.has("meetings-bookmark-help"));
             let transcript = format!("tab-{}", screen.rt.state.t().meetings.active_transcript);
             screen.press(&transcript);
             assert!(
@@ -2195,7 +2209,18 @@ fn meeting_mic_controls_show_acknowledged_state_and_caption_notice_in_both_langu
                 MicMode::Resuming => labels.mic_resuming,
             };
             assert!(screen.text().contains(status));
-            assert!(screen.text().contains(labels.mic_scope));
+            let expected_scope = match mode {
+                MicMode::Recording => labels.both_scope,
+                MicMode::Muting => labels.closing_mic_scope,
+                MicMode::Resuming => labels.reopening_mic_scope,
+                MicMode::Muted if dictation => labels.borrowed_mic_scope,
+                MicMode::Muted => labels.mic_scope,
+            };
+            assert!(screen.text().contains(expected_scope));
+            if matches!(mode, MicMode::Muting | MicMode::Resuming) {
+                assert!(!screen.text().contains(labels.mic_scope));
+                assert!(!screen.text().contains(labels.borrowed_mic_scope));
+            }
             if mode == MicMode::Muted {
                 assert!(screen.text().contains(labels.resume_mic));
                 assert!(screen.text().contains(labels.pause_requires_mic));
@@ -2302,6 +2327,7 @@ fn meeting_memo_survives_switching_panes_but_only_appears_in_its_own_record() {
     let other = seed_meeting(&screen, 4);
     screen.press("nav-meetings");
     fake_recording(&mut screen, &same, 74_000);
+    screen.press("tab-メモ");
     screen.press("meetings-memo-editor");
     screen
         .rt
@@ -2309,9 +2335,8 @@ fn meeting_memo_survives_switching_panes_but_only_appears_in_its_own_record() {
     screen.rt.ime(Ime::Commit("来週レビュー".into()));
     screen.key(Key::Enter);
     screen.rt.ime(Ime::Commit("議題を共有する".into()));
-    screen.press("tab-要約");
+    screen.press("tab-ライブ文字起こし");
     assert!(!screen.has("meetings-memo-editor"));
-    screen.press("tab-文字起こし");
     screen.press("meetings-layout");
     assert!(screen.has("meetings-memo-editor"));
     assert!(screen.text().contains("来週レビュー\n議題を共有する"));
@@ -2346,6 +2371,7 @@ fn render_meeting_02b_preview() {
     let mut screen = meetings_screen("meetings-02b-render", true, true, (w as f32, h as f32));
     screen.press("nav-meetings");
     fake_recording(&mut screen, "render-fixture", 74_000);
+    screen.press("tab-メモ");
     screen.press("meetings-memo-editor");
     screen.rt.ime(Ime::Commit("来週のデモに向けて".into()));
     screen.key(Key::Enter);

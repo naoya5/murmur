@@ -95,8 +95,13 @@ pub fn view(main: &Main, t: Tokens) -> El {
     if main.imports.active && !main.meeting_records_hidden && snapshot.state.accepts_start() {
         return imports::view(main, t, snapshot);
     }
-    screen = screen.child(notice_card(main, t));
-    screen = screen.child(live_card(main, t, snapshot));
+    if snapshot.state.accepts_start() {
+        screen = screen.child(notice_card(main, t));
+    }
+    // A static "Ready" panel competes with Start and says nothing about a saved recording.
+    if !snapshot.state.accepts_start() || snapshot.error.is_some() {
+        screen = screen.child(live_card(main, t, snapshot));
+    }
     if !snapshot.warnings.is_empty() {
         screen = screen.child(warnings_card(main, t, snapshot));
     }
@@ -120,15 +125,7 @@ fn header(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
             ));
         }
         trailing = match state {
-            State::Off => trailing,
-            State::Idle | State::Interrupted => trailing.child(ui::button(
-                t,
-                "meetings-start",
-                s.meetings.start,
-                true,
-                main.meetings().is_some_and(|m| m.import_state().1.busy()),
-                |main: &mut Main| main.meetings_start(),
-            )),
+            State::Off | State::Idle | State::Interrupted => trailing,
             State::Starting => trailing.child(ui::button(
                 t,
                 "meetings-cancel-open",
@@ -170,33 +167,75 @@ fn header(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
     .child(trailing)
 }
 
-/// The consent notice: what is captured, where it stays, and who to ask. Always above Start, so a
-/// start only happens after it was read.
+/// Keep the scope and consent visible at the point of action. Only the additional device
+/// and retention details are collapsible; Start still opens the explicit confirmation sheet.
 fn notice_card(main: &Main, t: Tokens) -> El {
-    let s = main.t();
-    col()
+    let labels = &main.t().meetings;
+    let expanded = main.library.show_capture_details;
+    let mut card = col()
         .key("meetings-notice")
         .w_full()
         .padding(space::S3)
-        .gap(space::S1)
+        .gap(space::S2)
         .radius(radius::SM)
         .fill(t.well)
         .border(1.0, t.hairline)
         .child(
-            text(s.meetings.consent_title.to_owned())
+            text(labels.new_recording)
                 .key("meetings-notice-title")
-                .font(type_::BODY_STRONG)
+                .font(type_::TITLE)
                 .color(t.ink),
         )
-        .child(body(
-            text(s.meetings.consent_body.to_owned()).key("meetings-notice-body"),
-        ))
-        .child(body(
-            text(s.meetings.consent_consent.to_owned()).key("meetings-notice-consent"),
-        ))
-        .child(body(
-            text(s.meetings.consent_scope.to_owned()).key("meetings-notice-scope"),
-        ))
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(body(text(labels.capture_sources).key("meetings-notice-body")).color(t.ink))
+                .child(
+                    body(text(labels.consent_consent).key("meetings-notice-consent")).color(t.ink2),
+                ),
+        )
+        .child(
+            row()
+                .gap(space::S2)
+                .items_center()
+                .flex_wrap()
+                .child(ui::button(
+                    t,
+                    "meetings-start",
+                    labels.start,
+                    true,
+                    main.meetings().is_some_and(|m| m.import_state().1.busy()),
+                    Main::meetings_start,
+                ))
+                .child(ui::button(
+                    t,
+                    "meetings-capture-details",
+                    if expanded {
+                        labels.close_details
+                    } else {
+                        labels.capture_details
+                    },
+                    false,
+                    false,
+                    |main: &mut Main| {
+                        main.library.show_capture_details = !main.library.show_capture_details
+                    },
+                )),
+        );
+    if expanded {
+        card = card.child(
+            col()
+                .w_full()
+                .max_h(92.0)
+                .scroll(rune::ScrollSpec::default())
+                .gap(space::S1)
+                .child(body(text(labels.active_local)).color(t.ink2))
+                .child(body(text(labels.consent_body)).color(t.ink2))
+                .child(body(text(labels.consent_scope).key("meetings-notice-scope")).color(t.ink2)),
+        );
+    }
+    card
 }
 
 fn body(element: El) -> El {
@@ -446,36 +485,35 @@ fn records(main: &Main, t: Tokens, snapshot: &Snapshot, view: &crate::views::Mee
             .scroll(rune::ScrollSpec::default())
             .child(ui::panel(t).children(rows))
     };
-    let detail = detail_pane(main, t, selected, view);
-    row()
+    let list_pane = col()
+        .key("meetings-list-pane")
+        .h_full()
+        .min_h(0.0)
+        .gap(space::S2)
+        .child(ui::section_header(t, s.meetings.list_title))
+        .child(library::search_bar(main, t))
+        .child(list);
+    let mut body = row()
         .key("meetings-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(space::S3)
-        .child(
-            col()
-                .key("meetings-list-pane")
-                .w(300.0)
-                .min_w(240.0)
-                .h_full()
-                .min_h(0.0)
-                .gap(space::S2)
-                .child(ui::section_header(t, s.meetings.list_title))
-                .child(library::search_bar(main, t))
-                .child(list),
-        )
-        .child(
-            col()
-                .key("meetings-detail-pane")
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .min_h(0.0)
-                .gap(space::S2)
-                .child(ui::section_header(t, s.meetings.detail_title))
-                .child(detail),
-        )
+        .gap(space::S3);
+    if selected.is_none() {
+        return body.child(list_pane.w_full());
+    }
+    body = body.child(list_pane.w(290.0).min_w(220.0));
+    body.child(
+        col()
+            .key("meetings-detail-pane")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .gap(space::S2)
+            .child(ui::section_header(t, s.meetings.detail_title))
+            .child(detail_pane(main, t, selected, view)),
+    )
 }
 
 /// One recording: when, how long, how it ended, and how many turns it holds.
