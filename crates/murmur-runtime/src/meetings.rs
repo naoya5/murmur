@@ -414,6 +414,17 @@ impl Meetings {
         }
     }
 
+    /// Read both reservations under one lock. Import workers keep their reservation
+    /// while cancelling (even after Meetings is turned off); no transcript is read.
+    pub fn audio_work_active(&self) -> bool {
+        let inner = self.lock();
+        inner.imports.busy()
+            || matches!(
+                inner.machine.state(),
+                State::Starting | State::Recording | State::Stopping | State::Processing
+            )
+    }
+
     /// No transcript or recording list to clone on a focus check.
     pub fn can_suggest(&self) -> bool {
         let inner = self.lock();
