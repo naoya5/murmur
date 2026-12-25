@@ -126,6 +126,31 @@ fn render_meeting_clarity_flow() {
                     unavailable: false,
                 });
             });
+            screen.settle();
+            for key in [
+                "meetings-stop",
+                "meetings-mark",
+                "meetings-mic-toggle",
+                "meetings-pause-toggle",
+                "meetings-bookmark-help",
+                "meetings-caption-text",
+            ] {
+                let item = screen
+                    .rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap();
+                assert!(
+                    item.visible[2] > 0.0
+                        && item.visible[3] > 0.0
+                        && item.visible[2] + 0.5 >= item.rect[2]
+                        && item.visible[3] + 0.5 >= item.rect[3],
+                    "{lang}/{w}:{key} {:?} clipped to {:?}",
+                    item.rect,
+                    item.visible
+                );
+            }
             assert!(
                 screen
                     .text()
