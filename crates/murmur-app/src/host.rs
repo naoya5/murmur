@@ -165,6 +165,7 @@ impl RuneHost {
     pub fn quit(&self) {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
+            crate::updater::request_explicit_quit();
             main.quit();
         }
     }

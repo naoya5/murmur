@@ -634,3 +634,21 @@ fn validly_signed_older_artifact_cannot_install_as_newer_manifest() {
     assert_eq!(bundle_identity(&bundle).unwrap(), identity);
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
 }
+
+#[test]
+fn preparation_can_be_cancelled_only_for_the_visible_uncommitted_offer() {
+    let mut state = State::default();
+    let release = parse_manifest(&manifest("2.0.0"), "1.0.0")
+        .unwrap()
+        .unwrap();
+    state.offer(release.clone());
+    let seen = state.revision();
+    let (attempt, _) = state.begin_install(seen).unwrap();
+    state.prepared(attempt);
+    let ready = state.revision();
+    state.cancel_preparation(seen, |_| panic!("stale click must not reach discard"));
+    state.cancel_preparation(ready, |_| false);
+    assert!(matches!(state.status, Status::Ready(_)));
+    state.cancel_preparation(ready, |version| version == release.info.version);
+    assert_eq!(state.status, Status::Available(release));
+}

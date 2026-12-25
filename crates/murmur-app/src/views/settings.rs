@@ -1486,6 +1486,17 @@ fn updates_group(main: &Main, t: Tokens) -> El {
             move |main: &mut Main| main.install_update(rendered),
         ));
     }
+    if matches!(updates.status, updater::Status::Ready(_)) {
+        let rendered = updates.revision();
+        control = control.child(ui::button(
+            t,
+            "settings-cancel-prepared-update",
+            s.settings.cancel_prepared,
+            false,
+            false,
+            move |main: &mut Main| main.dismiss_update(rendered),
+        ));
+    }
     let mut rows = vec![
         ui::setting_row_with_icon(
             t,

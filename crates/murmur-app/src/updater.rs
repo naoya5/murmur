@@ -144,7 +144,7 @@ pub enum Status {
     UpToDate,
     Available(Release),
     Installing(Release, Progress),
-    /// New bytes are installed; never interrupt ongoing work by quitting automatically.
+    /// The authenticated update is staged; the running bundle still contains the old version.
     Ready(Release),
     /// The last attempt failed; the release it failed on, if it got that far.
     Failed {
@@ -288,11 +288,22 @@ impl State {
         }
     }
 
-    pub fn installed(&mut self, attempt: u64) {
+    pub fn prepared(&mut self, attempt: u64) {
         if self.revision == attempt
             && let Status::Installing(release, _) = &self.status
         {
             self.status = Status::Ready(release.clone());
+            self.changed();
+        }
+    }
+
+    /// A ready artifact may be explicitly discarded until the user commits to Quit.
+    pub fn cancel_preparation(&mut self, rendered: u64, discard: impl FnOnce(&str) -> bool) {
+        if self.revision == rendered
+            && let Status::Ready(release) = &self.status
+            && discard(&release.info.version)
+        {
+            self.status = Status::Available(release.clone());
             self.changed();
         }
     }
