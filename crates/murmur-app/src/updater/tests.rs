@@ -398,3 +398,186 @@ fn local_download_reports_real_progress_and_keeps_unknown_length_indeterminate()
         fetch_fixture(b"HTTP/1.1 200 OK\r\nContent-Length: 536870913\r\nConnection: close\r\n\r\n");
     assert!(oversize.unwrap_err().message().contains("larger"));
 }
+
+#[cfg(target_os = "macos")]
+fn fixture_bundles(root: &Path) -> (PathBuf, PathBuf) {
+    let installed = root.join("Installed.app");
+    let staged = root.join("Staged.app");
+    std::fs::create_dir(&installed).unwrap();
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::write(installed.join("sentinel"), "old").unwrap();
+    std::fs::write(staged.join("sentinel"), "new").unwrap();
+    (installed, staged)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn atomic_swap_keeps_the_old_bundle_until_restart() {
+    let root = PrivateDir::create(&std::env::temp_dir(), "murmur-swap-test.XXXXXX").unwrap();
+    let (installed, staged) = fixture_bundles(root.path());
+    let identity = bundle_identity(&installed).unwrap();
+    let backup = prepare_swap(&staged, &installed, identity)
+        .unwrap()
+        .commit()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(installed.join("sentinel")).unwrap(),
+        "new"
+    );
+    let previous = backup.path().join("Murmur.app");
+    assert_eq!(bundle_identity(&previous).unwrap(), identity);
+    assert_eq!(
+        std::fs::read_to_string(previous.join("sentinel")).unwrap(),
+        "old"
+    );
+    let path = backup.path().to_path_buf();
+    drop(backup);
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(installed.join("sentinel")).unwrap(),
+        "new"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn failed_copy_or_changed_destination_leaves_previous_bundle_in_place() {
+    let root = PrivateDir::create(&std::env::temp_dir(), "murmur-swap-failure.XXXXXX").unwrap();
+    let (installed, staged) = fixture_bundles(root.path());
+    let identity = bundle_identity(&installed).unwrap();
+    // A failed ditto must not remove the installed bundle.
+    assert!(prepare_swap(&root.path().join("missing.app"), &installed, identity).is_err());
+    assert_eq!(bundle_identity(&installed).unwrap(), identity);
+    let moved = root.path().join("Retained.app");
+    std::fs::rename(&installed, &moved).unwrap();
+    std::fs::create_dir(&installed).unwrap();
+    std::fs::write(installed.join("sentinel"), "changed").unwrap();
+    assert!(
+        prepare_swap(&staged, &installed, identity)
+            .unwrap()
+            .commit()
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(installed.join("sentinel")).unwrap(),
+        "changed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(moved.join("sentinel")).unwrap(),
+        "old"
+    );
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 3);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn restart_dispatches_after_releasing_the_flock_and_retains_backup_on_failure() {
+    use crate::single_instance::{Error, Instance};
+    let root = PrivateDir::create(&std::env::temp_dir(), "murmur-restart-test.XXXXXX").unwrap();
+    let (installed, staged) = fixture_bundles(root.path());
+    let backup = prepare_swap(&staged, &installed, bundle_identity(&installed).unwrap())
+        .unwrap()
+        .commit()
+        .unwrap();
+    let previous = backup.path().join("Murmur.app");
+    let lock = root.path().join("lock");
+    let instance = Instance::acquire_at(&lock).unwrap();
+    assert!(matches!(
+        Instance::acquire_at(&lock),
+        Err(Error::AlreadyRunning)
+    ));
+    finish_restart_with(
+        Some(instance),
+        Some(Restart {
+            bundle: installed.clone(),
+            backup,
+        }),
+        |bundle| {
+            assert_eq!(bundle, installed);
+            let new = Instance::acquire_at(&lock).expect("new app can acquire an exclusive lock");
+            assert_eq!(
+                std::fs::read_to_string(bundle.join("sentinel")).unwrap(),
+                "new"
+            );
+            drop(new);
+            Err(UpdateError::Install(
+                "synthetic LaunchServices failure".into(),
+            ))
+        },
+    );
+    assert_eq!(
+        std::fs::read_to_string(previous.join("sentinel")).unwrap(),
+        "old"
+    );
+
+    let backup = prepare_swap(&staged, &installed, bundle_identity(&installed).unwrap())
+        .unwrap()
+        .commit()
+        .unwrap();
+    let previous = backup.path().to_path_buf();
+    let instance = Instance::acquire_at(&lock).unwrap();
+    finish_restart_with(
+        Some(instance),
+        Some(Restart {
+            bundle: installed.clone(),
+            backup,
+        }),
+        |_| {
+            let _new = Instance::acquire_at(&lock).unwrap();
+            Ok(())
+        },
+    );
+    assert!(!previous.exists());
+}
+
+/// Explicit local test against the public release, downloaded and verified again here using
+/// the production pinned key. Never installs into an Applications folder or launches Murmur.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs publicly downloaded latest.json and artifact.tar.gz (MURMUR_UPDATER_TEST_RELEASE_DIR)"]
+fn public_signed_release_installs_only_in_disposable_bundle() {
+    let fixture = PathBuf::from(std::env::var_os("MURMUR_UPDATER_TEST_RELEASE_DIR").unwrap());
+    let manifest = std::fs::read_to_string(fixture.join("latest.json")).unwrap();
+    let release = parse_manifest(&manifest, "0.2.0").unwrap().unwrap();
+    let bytes = std::fs::read(fixture.join("artifact.tar.gz")).unwrap();
+    verify_signature(PUBLIC_KEY, &release.signature, &bytes).unwrap();
+
+    let root = PrivateDir::create(&std::env::temp_dir(), "murmur-release-fixture.XXXXXX").unwrap();
+    let scratch = PrivateDir::create(root.path(), "work.XXXXXX").unwrap();
+    let bundle = root.path().join("Disposable.app");
+    std::fs::create_dir(&bundle).unwrap();
+    std::fs::write(bundle.join("old-version"), "disposable").unwrap();
+    let archive = scratch.path().join("Murmur.app.tar.gz");
+    std::fs::write(&archive, &bytes).unwrap();
+    let backup = prepare(
+        &archive,
+        scratch.path(),
+        &bundle,
+        bundle_identity(&bundle).unwrap(),
+    )
+    .unwrap()
+    .commit()
+    .unwrap();
+    let version = std::process::Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print CFBundleShortVersionString"])
+        .arg(bundle.join("Contents/Info.plist"))
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap().trim(),
+        release.info.version
+    );
+    assert!(
+        std::process::Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&bundle)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        std::fs::read_to_string(backup.path().join("Murmur.app/old-version")).unwrap(),
+        "disposable"
+    );
+}

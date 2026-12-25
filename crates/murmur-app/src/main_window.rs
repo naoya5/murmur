@@ -1634,8 +1634,8 @@ impl Main {
             },
             move |main: &mut Main, result: Result<std::path::PathBuf, updater::UpdateError>| {
                 match result {
-                    // The new build is starting; this one leaves so the swap is not half alive. The
-                    // shell quits through the window's own handle, as Quit does.
+                    // Installation is committed. Exit normally; shutdown releases the exclusive
+                    // instance lock before LaunchServices starts the new bundle.
                     Ok(bundle) => {
                         tracing::info!(bundle = %bundle.display(), "the update was installed");
                         if let Some(handle) = main.handle() {

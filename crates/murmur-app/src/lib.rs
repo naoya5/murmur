@@ -178,7 +178,13 @@ pub fn run() {
         windows
     });
 
+    updater::close_restart_gate();
     shutdown(&services);
+    // The new copy checks this lock before opening any database or registering any hotkey.
+    // Release it only after the old runtime and UI have shut down, then hand off the update.
+    drop(services);
+    drop(shell);
+    updater::finish_restart(_instance);
 }
 
 /// Builds every service, in the order the runtime needs. An error here stops the app: it cannot
