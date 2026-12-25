@@ -499,7 +499,13 @@ async fn install(release: &Release, progress: &impl Fn(Progress)) -> Result<Path
     drop(artifact);
     // The restart slot and swap are one operation. Do not replace a second bundle before the
     // first restart. Install errors leave the original bundle untouched and the slot empty.
-    let prepared = prepare(&archive, work.path(), &bundle, original)?;
+    let prepared = prepare(
+        &archive,
+        work.path(),
+        &bundle,
+        original,
+        &release.info.version,
+    )?;
     let mut pending = PENDING_RESTART
         .lock()
         .map_err(|_| UpdateError::Install("the update restart is unavailable".to_owned()))?;
@@ -527,10 +533,86 @@ fn prepare(
     work: &Path,
     bundle: &Path,
     original: BundleIdentity,
+    version: &str,
 ) -> Result<PreparedSwap, UpdateError> {
     extract(archive, work)?;
     let staged = find_app(work)?;
-    prepare_swap(&staged, bundle, original)
+    let prepared = prepare_swap(&staged, bundle, original)?;
+    // Validate the exact copied app that will be exchanged, not merely the archive's
+    // signature: a legitimate signature alone does not bind metadata in latest.json.
+    verify_candidate(&prepared.backup.path().join("Murmur.app"), version)?;
+    Ok(prepared)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_candidate(bundle: &Path, version: &str) -> Result<(), UpdateError> {
+    use std::os::unix::fs::PermissionsExt;
+    let contents = bundle.join("Contents");
+    let macos = contents.join("MacOS");
+    for dir in [bundle, contents.as_path(), macos.as_path()] {
+        if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+            return Err(UpdateError::Install(
+                "the signed bundle has an invalid directory".to_owned(),
+            ));
+        }
+    }
+    let plist = contents.join("Info.plist");
+    let executable = macos.join("murmur-app");
+    if !std::fs::symlink_metadata(&plist).is_ok_and(|meta| meta.is_file())
+        || !std::fs::symlink_metadata(&executable)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    {
+        return Err(UpdateError::Install(
+            "the signed bundle is missing its expected executable or Info.plist".to_owned(),
+        ));
+    }
+    let work = PrivateDir::create(&std::env::temp_dir(), "murmur-info.XXXXXX")?;
+    for (key, expected) in [
+        ("CFBundleIdentifier", murmur_runtime::app::BUNDLE_ID),
+        ("CFBundleShortVersionString", version),
+        ("CFBundleExecutable", "murmur-app"),
+        ("CFBundlePackageType", "APPL"),
+    ] {
+        let output = work.path().join(key);
+        let file = std::fs::File::create(&output).map_err(|error| {
+            UpdateError::Install(format!("cannot read bundle metadata: {error}"))
+        })?;
+        let mut command = std::process::Command::new("/usr/bin/plutil");
+        command
+            .args(["-extract", key, "raw", "-expect", "string", "-n", "-o", "-"])
+            .arg(&plist)
+            .stdout(file)
+            .stderr(std::process::Stdio::null());
+        run_with_timeout(&mut command, Duration::from_secs(10)).map_err(|error| {
+            UpdateError::Install(format!("the signed bundle lacks valid {key}: {error}"))
+        })?;
+        if std::fs::read(&output)
+            .map_err(|error| UpdateError::Install(format!("cannot read {key}: {error}")))?
+            != expected.as_bytes()
+        {
+            return Err(UpdateError::Install(format!(
+                "the signed bundle's {key} does not match the release"
+            )));
+        }
+    }
+    let mut command = std::process::Command::new("/usr/bin/codesign");
+    command
+        .args(["--verify", "--deep", "--strict"])
+        .arg(bundle)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    run_with_timeout(&mut command, STEP_TIMEOUT).map_err(|error| {
+        UpdateError::Install(format!(
+            "the copied bundle failed macOS code signature verification: {error}"
+        ))
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_candidate(_bundle: &Path, _version: &str) -> Result<(), UpdateError> {
+    Err(UpdateError::Install(
+        "self-update is available on macOS only".to_owned(),
+    ))
 }
 
 /// Fetches the artifact bytes, refusing anything larger than [`MAX_ARTIFACT_BYTES`].
@@ -705,12 +787,32 @@ struct PreparedSwap {
 
 impl PreparedSwap {
     fn commit(self) -> Result<PrivateDir, UpdateError> {
+        self.commit_with(exchange)
+    }
+
+    fn commit_with(
+        self,
+        exchange: impl FnOnce(&Path, &Path) -> Result<(), UpdateError>,
+    ) -> Result<PrivateDir, UpdateError> {
         if bundle_identity(&self.target)? != self.original {
             return Err(UpdateError::Install(
                 "the installed bundle changed during the update; restart and try again".to_owned(),
             ));
         }
-        exchange(&self.backup.path().join("Murmur.app"), &self.target)?;
+        let next = self.backup.path().join("Murmur.app");
+        let prepared_identity = bundle_identity(&next)?;
+        exchange(&next, &self.target)?;
+        // An independent installer could replace the destination between our identity check
+        // and rename. Never delete the exchanged directory until its identity is confirmed.
+        if bundle_identity(&next).ok() != Some(self.original)
+            || bundle_identity(&self.target).ok() != Some(prepared_identity)
+        {
+            let recovery = self.backup.path().display().to_string();
+            std::mem::forget(self.backup);
+            return Err(UpdateError::Install(format!(
+                "the installed bundle changed during the exchange; both directories were left in place. Check the installed app and retained folder {recovery} manually"
+            )));
+        }
         Ok(self.backup)
     }
 }
@@ -825,14 +927,21 @@ pub(crate) fn finish_restart(instance: Option<crate::single_instance::Instance>)
         pending.closed = true;
         pending.restart.take()
     });
-    finish_restart_with(instance, restart, relaunch);
+    if !finish_restart_with(instance, restart, relaunch) {
+        // The UI event loop has ended; make the failure visible with a bounded native dialog.
+        // A static script avoids interpolation of paths or other untrusted values.
+        let mut alert = std::process::Command::new("/usr/bin/osascript");
+        alert.args(["-e", "display alert \"Murmur update installed / 更新をインストールしました\" message \"Murmur could not reopen automatically. Please open Murmur manually.\n自動再起動できませんでした。Murmurを手動で開いてください。\" giving up after 30"])
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let _ = run_with_timeout(&mut alert, Duration::from_secs(35));
+    }
 }
 
 fn finish_restart_with(
     instance: Option<crate::single_instance::Instance>,
     restart: Option<Restart>,
     open: impl FnOnce(&Path) -> Result<(), UpdateError>,
-) {
+) -> bool {
     drop(instance);
     if let Some(restart) = restart {
         let result = open(&restart.bundle);
@@ -841,10 +950,12 @@ fn finish_restart_with(
             // do not swap again while a new process might already have started.
             tracing::error!(%error, backup = %restart.backup.path().display(), "Murmur updated; reopen the app manually");
             std::mem::forget(restart.backup);
+            return false;
         }
         // Success means LaunchServices accepted the open request, not that the new process
         // completed initialization. The old process is already shut down and its lock is free.
     }
+    true
 }
 
 /// Starts a fresh instance of the installed bundle and checks the open request's exit status.
