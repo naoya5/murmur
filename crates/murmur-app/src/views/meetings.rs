@@ -410,19 +410,26 @@ fn captions(main: &Main, t: Tokens, preview: &murmur_runtime::meetings::PreviewS
             .wrap(),
         );
     }
-    for (index, caption) in preview.rows.iter().enumerate() {
+    for caption in &preview.rows {
         let source = match caption.source {
             core_meetings::Source::Microphone => labels.level_mic,
             core_meetings::Source::MacAudio => labels.level_mac,
         };
         let time = core_meetings::clock(core_meetings::ms_at_frame(caption.start_frame));
+        let source_id = caption.source.order();
+        let anchor = caption.anchor_frame;
+        let meta = if caption.updating {
+            format!("{time}   {source} · {}", labels.preview_updating)
+        } else {
+            format!("{time}   {source}")
+        };
         feed = feed.child(
             col()
-                .key(format!("meetings-caption-{index}"))
+                .key(format!("meetings-caption-{source_id}-{anchor}"))
                 .w_full()
                 .gap(2.0)
                 .child(
-                    text(format!("{time}   {source}"))
+                    text(meta)
                         .key("meetings-caption-time")
                         .font(type_::CAPTION)
                         .color(t.ink2),
@@ -872,6 +879,8 @@ mod tests {
                     .into_iter()
                     .map(|source| Caption {
                         source,
+                        anchor_frame: core_meetings::frame_at(12_000),
+                        updating: source == core_meetings::Source::Microphone,
                         start_frame: core_meetings::frame_at(12_000),
                         raw: RawTranscript {
                             text: "sample".into(),
@@ -903,6 +912,7 @@ mod tests {
             .join("\n");
         let labels = &rt.state.t().meetings;
         assert!(text.contains(labels.preview_title));
+        assert!(text.contains(labels.preview_updating));
         assert!(text.contains(labels.level_mic) && text.contains(labels.level_mac));
         assert!(text.contains(&core_meetings::clock(12_000)));
         assert!(rt.find("meetings-copy").is_none());

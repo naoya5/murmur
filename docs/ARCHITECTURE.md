@@ -276,9 +276,13 @@ Quit or disable -> seal what was captured, keep it as an interrupted recording
 ```
 
 During recording, **Show live captions** starts a per-capture preview
-(`murmur-runtime/src/meetings/preview.rs`). It reads only complete two-second windows
-flushed to the existing tracks, from activation onward, and displays at most twelve recent
-utterances tagged by source on the shared clock. One preview request may be queued or running
+(`murmur-runtime/src/meetings/preview.rs`). It checks complete two-second hops
+flushed to the existing tracks, from activation onward. Each source has its own open passage:
+in the absence of a trailing speech pause the next hop re-recognizes the same bounded audio
+prefix and replaces the provisional text in place. A trailing VAD gap, a sentence ending
+with a shorter gap, or the eight-second cap closes the passage. The shell shows at most
+twelve recent passages tagged by source on the shared clock. No inferred punctuation or
+word-level overlap matching is applied. One preview request may be queued or running
 across activations. Slow readers skip older windows; silence, clipped words and incomplete tails
 can leave gaps. Hiding captions cancels the reader, not the recording. Stop, quit and disable
 also discard the preview. No captions go to storage, export or the final pass: the sealed
