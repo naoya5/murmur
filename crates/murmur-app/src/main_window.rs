@@ -1631,7 +1631,7 @@ impl Main {
             ) || app.mic_lease().current().is_some()
                 || app
                     .meetings()
-                    .is_some_and(|meetings| meetings.activity().is_some())
+                    .is_some_and(|meetings| meetings.audio_work_active())
         }) || self.haas_enrollment_busy
         {
             self.toast(self.t().settings.update_audio_busy);

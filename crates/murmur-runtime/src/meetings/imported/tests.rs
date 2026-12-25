@@ -47,6 +47,31 @@ fn fixture_detail(id: ImportId) -> ImportDetail {
 }
 
 #[test]
+fn import_blocks_an_update_until_even_a_disabled_worker_exits() {
+    let root = temp_root("import-update-admission");
+    let (arc, _) = coordinator(&root, true);
+    arc.set_enabled(true);
+    assert!(!arc.audio_work_active());
+    let job = Job::new();
+    {
+        let mut inner = arc.lock();
+        inner.imports.job = Some(job.clone());
+        inner.imports.status = ImportStatus::Converting;
+    }
+    assert_eq!(arc.activity(), None, "no live recording or menu activity");
+    assert!(arc.audio_work_active());
+    arc.set_enabled(false);
+    assert!(job.cancelled());
+    assert!(
+        arc.audio_work_active(),
+        "the actual worker still owns its slot"
+    );
+    arc.finish_import(&job, Err(ImportError::Cancelled));
+    assert!(!arc.audio_work_active());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn only_current_enabled_uncancelled_job_can_publish_and_no_capture_is_created() {
     let root = temp_root("import-admission");
     let (arc, store) = coordinator(&root, true);

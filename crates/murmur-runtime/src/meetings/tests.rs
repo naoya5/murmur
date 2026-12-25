@@ -456,6 +456,7 @@ fn live_status_is_private_and_a_stale_menu_cannot_stop_a_new_recording() {
         .unwrap();
     let current = owner.lock().machine.generation();
     assert_eq!(owner.activity(), Some(Activity::Opening));
+    assert!(owner.audio_work_active());
     owner.stop_recording(current);
     assert_eq!(owner.activity(), Some(Activity::Opening));
     {
