@@ -486,7 +486,7 @@ fn restart_dispatches_after_releasing_the_flock_and_retains_backup_on_failure() 
         Instance::acquire_at(&lock),
         Err(Error::AlreadyRunning)
     ));
-    finish_restart_with(
+    assert!(!finish_restart_with(
         Some(instance),
         Some(Restart {
             bundle: installed.clone(),
@@ -504,7 +504,7 @@ fn restart_dispatches_after_releasing_the_flock_and_retains_backup_on_failure() 
                 "synthetic LaunchServices failure".into(),
             ))
         },
-    );
+    ));
     assert_eq!(
         std::fs::read_to_string(previous.join("sentinel")).unwrap(),
         "old"
@@ -516,7 +516,7 @@ fn restart_dispatches_after_releasing_the_flock_and_retains_backup_on_failure() 
         .unwrap();
     let previous = backup.path().to_path_buf();
     let instance = Instance::acquire_at(&lock).unwrap();
-    finish_restart_with(
+    assert!(finish_restart_with(
         Some(instance),
         Some(Restart {
             bundle: installed.clone(),
@@ -526,7 +526,7 @@ fn restart_dispatches_after_releasing_the_flock_and_retains_backup_on_failure() 
             let _new = Instance::acquire_at(&lock).unwrap();
             Ok(())
         },
-    );
+    ));
     assert!(!previous.exists());
 }
 
@@ -554,6 +554,7 @@ fn public_signed_release_installs_only_in_disposable_bundle() {
         scratch.path(),
         &bundle,
         bundle_identity(&bundle).unwrap(),
+        &release.info.version,
     )
     .unwrap()
     .commit()
@@ -580,4 +581,56 @@ fn public_signed_release_installs_only_in_disposable_bundle() {
         std::fs::read_to_string(backup.path().join("Murmur.app/old-version")).unwrap(),
         "disposable"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn exchange_race_preserves_an_unexpected_destination() {
+    let root = PrivateDir::create(&std::env::temp_dir(), "murmur-exchange-race.XXXXXX").unwrap();
+    let (installed, staged) = fixture_bundles(root.path());
+    let prepared = prepare_swap(&staged, &installed, bundle_identity(&installed).unwrap()).unwrap();
+    let retained = prepared.backup.path().join("Murmur.app");
+    let previous = root.path().join("Moved.app");
+    let result = prepared.commit_with(|from, to| {
+        std::fs::rename(to, &previous).unwrap();
+        std::fs::create_dir(to).unwrap();
+        std::fs::write(to.join("sentinel"), "other installer").unwrap();
+        exchange(from, to)
+    });
+    assert!(matches!(result, Err(error) if error.message().contains("both directories were left")));
+    assert_eq!(
+        std::fs::read_to_string(retained.join("sentinel")).unwrap(),
+        "other installer"
+    );
+    assert_eq!(
+        std::fs::read_to_string(previous.join("sentinel")).unwrap(),
+        "old"
+    );
+    assert_eq!(
+        std::fs::read_to_string(installed.join("sentinel")).unwrap(),
+        "new"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs publicly downloaded latest.json and artifact.tar.gz (MURMUR_UPDATER_TEST_RELEASE_DIR)"]
+fn validly_signed_older_artifact_cannot_install_as_newer_manifest() {
+    let fixture = PathBuf::from(std::env::var_os("MURMUR_UPDATER_TEST_RELEASE_DIR").unwrap());
+    let manifest = std::fs::read_to_string(fixture.join("latest.json")).unwrap();
+    let release = parse_manifest(&manifest, "0.2.0").unwrap().unwrap();
+    let bytes = std::fs::read(fixture.join("artifact.tar.gz")).unwrap();
+    verify_signature(PUBLIC_KEY, &release.signature, &bytes).unwrap();
+    let root = PrivateDir::create(&std::env::temp_dir(), "murmur-stale-release.XXXXXX").unwrap();
+    let scratch = PrivateDir::create(root.path(), "work.XXXXXX").unwrap();
+    let bundle = root.path().join("Disposable.app");
+    std::fs::create_dir(&bundle).unwrap();
+    let identity = bundle_identity(&bundle).unwrap();
+    let archive = scratch.path().join("Murmur.app.tar.gz");
+    std::fs::write(&archive, &bytes).unwrap();
+    // An authentic older archive with its valid signature, listed under a newer version.
+    let error = prepare(&archive, scratch.path(), &bundle, identity, "999.0.0");
+    assert!(matches!(error, Err(error) if error.message().contains("CFBundleShortVersionString")));
+    assert_eq!(bundle_identity(&bundle).unwrap(), identity);
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
 }
