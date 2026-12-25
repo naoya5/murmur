@@ -15,10 +15,11 @@ pub(super) fn live(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
         return el();
     };
     let count = snapshot.marker_count;
-    ui::button(
+    let labels = &main.t().meetings;
+    let button = ui::button(
         t,
         "meetings-mark",
-        format!("{} {count}/{MAX_MARKERS}", main.t().meetings.marker_add),
+        labels.marker_add,
         false,
         count >= MAX_MARKERS
             || matches!(
@@ -28,10 +29,32 @@ pub(super) fn live(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
             ),
         move |main: &mut Main| {
             if main.meetings().is_some_and(|m| m.mark_moment(&id)) {
+                main.toast(main.t().meetings.marker_added);
                 main.meetings_changed();
             }
         },
-    )
+    );
+    row()
+        .key("meetings-bookmark-bar")
+        .w_full()
+        .gap(space::S2)
+        .items_center()
+        .child(button)
+        .child(
+            text(format!("{count}/{MAX_MARKERS}"))
+                .key("meetings-bookmark-count")
+                .font(type_::NUMERIC_SMALL)
+                .color(t.ink2),
+        )
+        .child(
+            text(labels.marker_help)
+                .key("meetings-bookmark-help")
+                .w(0.0)
+                .grow(1.0)
+                .font(type_::CAPTION)
+                .color(t.ink2)
+                .wrap(),
+        )
 }
 
 #[derive(Default)]

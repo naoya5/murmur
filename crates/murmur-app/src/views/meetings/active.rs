@@ -12,10 +12,9 @@ use crate::ui;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Pane {
-    Summary,
     #[default]
-    Memo,
     Transcript,
+    Memo,
 }
 
 #[derive(Default)]
@@ -76,57 +75,78 @@ pub(super) fn canvas(
         PauseMode::Paused => (labels.resume_all, labels.paused_all),
         PauseMode::Resuming => (labels.resume_all, labels.resuming_all),
     };
+    let source_loss = snapshot.warnings.iter().any(|warning| {
+        matches!(
+            warning,
+            murmur_core::meetings::Warning::SourceLost { .. }
+                | murmur_core::meetings::Warning::SourceMissing { .. }
+        )
+    });
     let header = row()
         .key("meetings-recording-toolbar")
         .w_full()
+        .items_center()
         .gap(space::S2)
         .flex_wrap()
-        .items_center()
         .child(
-            text(labels.active_title)
-                .key("meetings-recording-title")
-                .font(type_::HEADING)
-                .color(t.ink)
-                .grow(1.0),
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(labels.active_title)
+                        .key("meetings-recording-title")
+                        .font(type_::TITLE)
+                        .color(t.ink),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(space::S2)
+                        .child(
+                            el().key("meetings-recording-dot")
+                                .size(7.0, 7.0)
+                                .radius(radius::FULL)
+                                .fill(if pause_mode == PauseMode::Live {
+                                    t.red
+                                } else {
+                                    t.ink2
+                                })
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(status)
+                                .key("meetings-state")
+                                .role("status")
+                                .font(type_::SMALL)
+                                .color(t.ink2),
+                        )
+                        .child(
+                            text(elapsed.clone())
+                                .key("meetings-elapsed")
+                                .label(s.meeting_elapsed(&elapsed))
+                                .font(type_::NUMERIC)
+                                .color(t.ink),
+                        ),
+                ),
         )
-        .child(
-            el().key("meetings-recording-dot")
-                .size(7.0, 7.0)
-                .radius(radius::FULL)
-                .fill(if pause_mode == PauseMode::Live {
-                    t.red
-                } else {
-                    t.ink2
-                })
-                .a11y_hidden(),
-        )
-        .child(
-            text(status)
-                .key("meetings-state")
-                .role("status")
-                .font(type_::SMALL)
-                .color(t.ink2),
-        )
-        .child(
-            text(elapsed.clone())
-                .key("meetings-elapsed")
-                .label(s.meeting_elapsed(&elapsed))
-                .font(type_::NUMERIC)
-                .color(t.ink),
-        )
-        .child(super::markers::live(main, t, snapshot))
         .child(ui::button(
             t,
-            "meetings-mic-toggle",
-            mic_action,
-            false,
-            mic_id.is_none() || !snapshot.mic_control_ready,
+            "meetings-stop",
+            labels.stop,
+            true,
+            stop_id.is_none(),
             move |main: &mut Main| {
-                if let Some((meetings, id)) = main.meetings().zip(mic_id.as_deref()) {
-                    meetings.set_mic_muted(id, mute);
+                if let Some(id) = &stop_id {
+                    main.confirm_meeting_stop(id);
                 }
             },
-        ))
+        ));
+    let controls = row()
+        .key("meetings-capture-controls")
+        .w_full()
+        .items_center()
+        .gap(space::S2)
+        .flex_wrap()
         .child(ui::button(
             t,
             "meetings-pause-toggle",
@@ -145,21 +165,30 @@ pub(super) fn canvas(
         ))
         .child(ui::button(
             t,
-            "meetings-stop",
-            labels.stop,
-            true,
-            stop_id.is_none(),
+            "meetings-mic-toggle",
+            mic_action,
+            false,
+            mic_id.is_none() || !snapshot.mic_control_ready,
             move |main: &mut Main| {
-                if let Some(id) = &stop_id {
-                    main.confirm_meeting_stop(id);
+                if let Some((meetings, id)) = main.meetings().zip(mic_id.as_deref()) {
+                    meetings.set_mic_muted(id, mute);
                 }
             },
+        ))
+        .child(el().grow(1.0))
+        .child(ui::button(
+            t,
+            "meetings-hide",
+            labels.active_hide,
+            false,
+            false,
+            Main::hide_meeting_window,
         ));
-
+    let header = col().w_full().gap(space::S2).child(header).child(controls);
     let header = if snapshot.mic_mode == Some(MicMode::Muted) {
-        col().gap(space::S1).child(header).child(
+        header.child(
             text(labels.pause_requires_mic)
-                .font(type_::SMALL)
+                .font(type_::CAPTION)
                 .color(t.ink2)
                 .wrap(),
         )
@@ -177,20 +206,17 @@ pub(super) fn canvas(
                 t,
                 "meetings-live-tabs",
                 labels.active_title,
-                &[
-                    labels.active_summary,
-                    labels.active_memo,
-                    labels.active_transcript,
-                ],
+                &[labels.active_transcript, labels.active_memo],
                 active.pane as usize,
                 |main: &mut Main, selected| {
-                    if let Some(pane) = [Pane::Summary, Pane::Memo, Pane::Transcript].get(selected)
-                    {
+                    if let Some(pane) = [Pane::Transcript, Pane::Memo].get(selected) {
                         main.active_meeting.pane = *pane;
+                        // Picking a tab is a request to focus that pane, even from split view.
+                        main.active_meeting.expanded = false;
                     }
                 },
             )
-            .w(290.0)
+            .w(220.0)
             .grow(1.0),
         )
         .child(ui::button(
@@ -204,14 +230,6 @@ pub(super) fn canvas(
             false,
             false,
             |main: &mut Main| main.active_meeting.expanded = !main.active_meeting.expanded,
-        ))
-        .child(ui::button(
-            t,
-            "meetings-hide",
-            labels.active_hide,
-            false,
-            false,
-            Main::hide_meeting_window,
         ));
 
     let memo = || match draft_id {
@@ -227,7 +245,7 @@ pub(super) fn canvas(
             snapshot.preview_blocked,
         )
     };
-    let panels = if active.expanded && active.pane != Pane::Summary {
+    let panels = if active.expanded {
         row()
             .key("meetings-live-split")
             .w_full()
@@ -240,25 +258,12 @@ pub(super) fn canvas(
         match active.pane {
             Pane::Memo => memo(),
             Pane::Transcript => transcript(),
-            Pane::Summary => pane(t, "meetings-summary-panel")
-                .justify_center()
-                .child(
-                    text(labels.active_summary)
-                        .font(type_::BODY_STRONG)
-                        .color(t.ink),
-                )
-                .child(
-                    text(labels.active_summary_help)
-                        .font(type_::SMALL)
-                        .color(t.ink2)
-                        .wrap(),
-                ),
         }
     };
     let mut frame = col()
         .key("meetings-recording-canvas")
         .w_full()
-        .max_w(if active.expanded { 980.0 } else { 680.0 })
+        .max_w(if active.expanded { 980.0 } else { 760.0 })
         .grow(1.0)
         .min_h(0.0)
         .padding(space::S3)
@@ -267,8 +272,7 @@ pub(super) fn canvas(
         .fill(t.well)
         .border(1.0, t.hairline)
         .child(header)
-        .child(tabs)
-        .child(el().w_full().h(1.0).fill(t.hairline).a11y_hidden());
+        .child(tabs);
     if let Some(error) = snapshot.error {
         frame = frame.child(
             text(s.meeting_notice(Notice::from_code(error)))
@@ -307,6 +311,7 @@ pub(super) fn canvas(
         .child(
             frame
                 .child(panels)
+                .child(super::markers::live(main, t, snapshot))
                 .child(
                     row()
                         .key("meetings-recording-levels")
@@ -315,19 +320,28 @@ pub(super) fn canvas(
                         .child(meter(
                             t,
                             "meetings-level-mic",
-                            labels.level_mic,
+                            labels.mic_source,
                             snapshot.levels[0],
                         ))
                         .child(meter(
                             t,
                             "meetings-level-mac",
-                            labels.level_mac,
+                            labels.mac_source,
                             snapshot.levels[1],
                         )),
                 )
                 .child(
                     text(match pause_mode {
-                        PauseMode::Live => labels.mic_scope,
+                        PauseMode::Live => match snapshot.mic_mode {
+                            Some(MicMode::Muting) => labels.closing_mic_scope,
+                            Some(MicMode::Resuming) => labels.reopening_mic_scope,
+                            Some(MicMode::Muted) if snapshot.mic_dictation_active => {
+                                labels.borrowed_mic_scope
+                            }
+                            _ if source_loss => labels.source_loss_scope,
+                            Some(MicMode::Muted) => labels.mic_scope,
+                            _ => labels.both_scope,
+                        },
                         PauseMode::Pausing => labels.pause_closing_scope,
                         PauseMode::Paused => labels.pause_scope,
                         PauseMode::Resuming => labels.pause_resume_scope,
@@ -336,13 +350,6 @@ pub(super) fn canvas(
                     .font(type_::CAPTION)
                     .color(t.ink3)
                     .wrap(),
-                )
-                .child(
-                    text(labels.active_local)
-                        .key("meetings-recording-privacy")
-                        .font(type_::CAPTION)
-                        .color(t.ink3)
-                        .wrap(),
                 ),
         )
 }
