@@ -1225,6 +1225,23 @@ impl Strings {
         }
     }
 
+    /// A truthful installation stage, including a percentage only when the server supplies a length.
+    pub fn update_progress(&self, progress: crate::updater::Progress) -> String {
+        use crate::updater::Progress::*;
+        let label = match (self.locale, progress) {
+            (Locale::En, Downloading(_)) => "Downloading update",
+            (Locale::Ja, Downloading(_)) => "アップデートをダウンロード中",
+            (Locale::En, Verifying) => "Verifying signature",
+            (Locale::Ja, Verifying) => "署名を確認中",
+            (Locale::En, Installing) => "Installing update",
+            (Locale::Ja, Installing) => "アップデートをインストール中",
+        };
+        match progress {
+            Downloading(Some(percent)) => format!("{label} ({percent}%)"),
+            _ => label.to_owned(),
+        }
+    }
+
     /// The sentence under an update that failed: what it could not do, and why.
     pub fn update_failed(&self, error: &crate::updater::UpdateError) -> String {
         let head = if error.kind() == "check" {

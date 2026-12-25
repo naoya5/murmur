@@ -172,8 +172,6 @@ pub struct Main {
     pub home_hover: Option<usize>,
     /// The updater's status and the release on offer (the banner and the About tab read it).
     pub updates: updater::State,
-    /// The release the last check found, with the artifact `install_update` needs.
-    release: Option<updater::Release>,
     /// The toast stack, newest last.
     toasts: Vec<Toast>,
     /// The sheet that is up, if any.
@@ -248,7 +246,6 @@ impl Main {
             onboarding: onboarding::State::default(),
             home_hover: None,
             updates: updater::State::default(),
-            release: None,
             toasts: Vec::new(),
             confirm: None,
             pending_haas_clip: None,
@@ -1601,15 +1598,8 @@ impl Main {
             updater::check_now,
             |main: &mut Main, result: Result<Option<updater::Release>, updater::UpdateError>| {
                 match result {
-                    Ok(found) => {
-                        main.release = found;
-                        let info = main.release.as_ref().map(|release| release.info.clone());
-                        main.updates.checked(info);
-                    }
-                    Err(error) => {
-                        main.release = None;
-                        main.updates.check_failed(error);
-                    }
+                    Ok(found) => main.updates.checked(found),
+                    Err(error) => main.updates.check_failed(error),
                 }
             },
         );
@@ -1617,38 +1607,43 @@ impl Main {
 
     /// A background check found a release: the banner offers it without a round trip.
     pub fn offer_update(&mut self, release: updater::Release) {
-        self.updates.offer(release.info.clone());
-        self.release = Some(release);
+        self.updates.offer(release);
     }
 
     /// Puts the banner away until the next check finds something.
-    pub fn dismiss_update(&mut self) {
-        self.updates.dismissed = true;
+    pub fn dismiss_update(&mut self, rendered: u64) {
+        self.updates.dismiss(rendered);
     }
 
     /// Downloads, verifies and installs the release on offer, then quits into the new build. The
     /// workflow is `useUpdates().install` in `src/app/updates.tsx`.
-    pub fn install_update(&mut self) {
-        let Some(release) = self.release.clone() else {
+    pub fn install_update(&mut self, rendered: u64) {
+        let Some((attempt, release)) = self.updates.begin_install(rendered) else {
             return;
         };
-        if self.updates.busy() {
-            return;
-        }
-        self.updates.begin_install();
+        let handle = self.handle();
         self.run(
-            move || updater::install_now(&release),
-            |main: &mut Main, result: Result<std::path::PathBuf, updater::UpdateError>| match result
-            {
-                // The new build is starting; this one leaves so the swap is not half alive. The
-                // shell quits through the window's own handle, as Quit does.
-                Ok(bundle) => {
-                    tracing::info!(bundle = %bundle.display(), "the update was installed");
-                    if let Some(handle) = main.handle() {
-                        handle.quit();
+            move || {
+                updater::install_now(&release, move |stage| {
+                    if let Some(handle) = &handle {
+                        handle.update(move |main: &mut Main, _tx| {
+                            main.updates.advance(attempt, stage)
+                        });
                     }
+                })
+            },
+            move |main: &mut Main, result: Result<std::path::PathBuf, updater::UpdateError>| {
+                match result {
+                    // The new build is starting; this one leaves so the swap is not half alive. The
+                    // shell quits through the window's own handle, as Quit does.
+                    Ok(bundle) => {
+                        tracing::info!(bundle = %bundle.display(), "the update was installed");
+                        if let Some(handle) = main.handle() {
+                            handle.quit();
+                        }
+                    }
+                    Err(error) => main.updates.install_failed(attempt, error),
                 }
-                Err(error) => main.updates.install_failed(error),
             },
         );
     }
@@ -1989,6 +1984,7 @@ fn content(main: &Main, t: Tokens) -> El {
         .clip_rounded(radius::SM)
         .border(1.0, t.glass_edge);
     if let Some(banner) = banner_of(main) {
+        let rendered = main.updates.revision();
         panel = panel.child(ui::update_banner(
             t,
             main.t(),
@@ -1998,8 +1994,8 @@ fn content(main: &Main, t: Tokens) -> El {
                 main.settings_ui.select_tab(settings::SettingsTab::About);
                 main.set_tab(Tab::Settings);
             },
-            |main: &mut Main| main.install_update(),
-            |main: &mut Main| main.dismiss_update(),
+            move |main: &mut Main| main.install_update(rendered),
+            move |main: &mut Main| main.dismiss_update(rendered),
         ));
     }
     col()
@@ -2022,9 +2018,13 @@ fn banner_of(main: &Main) -> Option<ui::Banner> {
         _ => None,
     };
     Some(ui::Banner {
-        title: main.t().update_available(&info.version),
+        title: main
+            .updates
+            .progress()
+            .map(|stage| main.t().update_progress(stage))
+            .unwrap_or_else(|| main.t().update_available(&info.version)),
         error,
-        installing: matches!(main.updates.status, updater::Status::Installing(_)),
+        installing: main.updates.progress().is_some(),
     })
 }
 

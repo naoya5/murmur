@@ -127,6 +127,14 @@ pub struct PlatformRelease {
     pub signature: String,
 }
 
+/// Coarse, monotone milestones. Percentages are emitted at most once per five percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Progress {
+    Downloading(Option<u8>),
+    Verifying,
+    Installing,
+}
+
 /// What the About row and the update banner show, as `UpdateState` in `src/app/updates.tsx`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
@@ -134,12 +142,12 @@ pub enum Status {
     Idle,
     Checking,
     UpToDate,
-    Available(UpdateInfo),
-    Installing(UpdateInfo),
+    Available(Release),
+    Installing(Release, Progress),
     /// The last attempt failed; the release it failed on, if it got that far.
     Failed {
         error: UpdateError,
-        info: Option<UpdateInfo>,
+        release: Option<Release>,
     },
 }
 
@@ -148,6 +156,7 @@ pub enum Status {
 pub struct State {
     pub status: Status,
     pub dismissed: bool,
+    revision: u64,
 }
 
 impl Default for State {
@@ -155,6 +164,7 @@ impl Default for State {
         State {
             status: Status::Idle,
             dismissed: false,
+            revision: 0,
         }
     }
 }
@@ -162,15 +172,41 @@ impl Default for State {
 impl State {
     /// A check or an install runs: both buttons are disabled and the row spins.
     pub fn busy(&self) -> bool {
-        matches!(self.status, Status::Checking | Status::Installing(_))
+        matches!(self.status, Status::Checking | Status::Installing(..))
     }
 
-    /// The release on offer, while there is one.
-    pub fn info(&self) -> Option<&UpdateInfo> {
+    fn release(&self) -> Option<&Release> {
         match &self.status {
-            Status::Available(info) | Status::Installing(info) => Some(info),
-            Status::Failed { info, .. } => info.as_ref(),
+            Status::Available(release) | Status::Installing(release, _) => Some(release),
+            Status::Failed { release, .. } => release.as_ref(),
             Status::Idle | Status::Checking | Status::UpToDate => None,
+        }
+    }
+
+    pub fn info(&self) -> Option<&UpdateInfo> {
+        self.release().map(|release| &release.info)
+    }
+
+    /// A button is valid only for the precise offer/attempt the user saw.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn dismiss(&mut self, rendered: u64) {
+        if rendered == self.revision && !self.busy() {
+            self.dismissed = true;
+            self.changed();
+        }
+    }
+
+    pub fn progress(&self) -> Option<Progress> {
+        match self.status {
+            Status::Installing(_, progress) => Some(progress),
+            _ => None,
         }
     }
 
@@ -183,22 +219,30 @@ impl State {
         self.info()
     }
 
-    /// A background check found a release: the state moves unless an install is already running.
-    pub fn offer(&mut self, info: UpdateInfo) {
-        if matches!(self.status, Status::Installing(_)) {
+    /// Background results must never change the signed artifact under an in-flight operation,
+    /// resurrect a dismissed offer, replace a newer version, or hide a retryable failure.
+    pub fn offer(&mut self, release: Release) {
+        if self.busy()
+            || self.info().is_some_and(|old| {
+                !matches!(is_newer(&old.version, &release.info.version), Ok(true))
+            })
+        {
             return;
         }
-        self.status = Status::Available(info);
+        self.changed();
+        self.status = Status::Available(release);
         self.dismissed = false;
     }
 
     /// A check was asked for: the previous answer is dropped.
     pub fn begin_check(&mut self) {
+        self.changed();
         self.status = Status::Checking;
     }
 
     /// A check finished: the release found, or that there is none.
-    pub fn checked(&mut self, found: Option<UpdateInfo>) {
+    pub fn checked(&mut self, found: Option<Release>) {
+        self.changed();
         self.status = match found {
             Some(info) => {
                 self.dismissed = false;
@@ -210,20 +254,44 @@ impl State {
 
     /// A check failed. Nothing was found, so the banner has nothing to show.
     pub fn check_failed(&mut self, error: UpdateError) {
-        self.status = Status::Failed { error, info: None };
+        self.changed();
+        self.status = Status::Failed {
+            error,
+            release: None,
+        };
     }
 
-    /// An install was asked for.
-    pub fn begin_install(&mut self) {
-        if let Some(info) = self.info().cloned() {
-            self.status = Status::Installing(info);
+    /// An actionable offer has one complete signed release, shared by the banner and About.
+    /// No second install/retry can start while this token is live.
+    pub fn begin_install(&mut self, rendered: u64) -> Option<(u64, Release)> {
+        if self.busy() || rendered != self.revision {
+            return None;
+        }
+        let release = self.release()?.clone();
+        self.changed();
+        self.status = Status::Installing(release.clone(), Progress::Downloading(None));
+        Some((self.revision, release))
+    }
+
+    pub fn advance(&mut self, attempt: u64, next: Progress) {
+        if self.revision == attempt
+            && let Status::Installing(_, ref mut current) = self.status
+        {
+            *current = (*current).max(next);
         }
     }
 
-    /// An install failed, on the release it was installing.
-    pub fn install_failed(&mut self, error: UpdateError) {
-        let info = self.info().cloned();
-        self.status = Status::Failed { error, info };
+    /// Retain exactly what failed, including its signature, for an explicit retry.
+    pub fn install_failed(&mut self, attempt: u64, error: UpdateError) {
+        if self.revision == attempt
+            && let Status::Installing(release, _) = &self.status
+        {
+            self.status = Status::Failed {
+                error,
+                release: Some(release.clone()),
+            };
+            self.changed();
+        }
     }
 }
 
@@ -359,10 +427,11 @@ pub fn check_now() -> Result<Option<Release>, UpdateError> {
 
 /// Downloads, verifies and installs `release`, then starts the new build. Returns the bundle that
 /// was replaced. Runs from a blocking thread.
-pub fn install_now(release: &Release) -> Result<PathBuf, UpdateError> {
+pub fn install_now(release: &Release, progress: impl Fn(Progress)) -> Result<PathBuf, UpdateError> {
     let runtime = blocking_runtime().map_err(UpdateError::Install)?;
-    match runtime.block_on(async { tokio::time::timeout(DOWNLOAD_TIMEOUT, install(release)).await })
-    {
+    match runtime.block_on(async {
+        tokio::time::timeout(DOWNLOAD_TIMEOUT, install(release, &progress)).await
+    }) {
         Ok(result) => result,
         Err(_) => Err(UpdateError::Install(
             "the download did not finish in time".to_owned(),
@@ -379,25 +448,28 @@ fn blocking_runtime() -> Result<tokio::runtime::Runtime, String> {
 }
 
 /// Downloads the artifact, verifies it, unpacks it and puts it where the running bundle is.
-pub async fn install(release: &Release) -> Result<PathBuf, UpdateError> {
+async fn install(release: &Release, progress: &impl Fn(Progress)) -> Result<PathBuf, UpdateError> {
     let bundle = current_bundle().ok_or_else(|| UpdateError::Install(NOT_BUNDLED.to_owned()))?;
-    let work = work_dir()?;
     let client = client().map_err(|error| match error {
         UpdateError::Check(message) => UpdateError::Install(message),
         other => other,
     })?;
     let artifact =
-        match tokio::time::timeout(DOWNLOAD_TIMEOUT, download(&client, &release.url)).await {
+        match tokio::time::timeout(DOWNLOAD_TIMEOUT, download(&client, &release.url, progress))
+            .await
+        {
             Ok(result) => result?,
             Err(_) => {
-                let _ = std::fs::remove_dir_all(&work);
                 return Err(UpdateError::Install(
                     "the download did not finish in time".to_owned(),
                 ));
             }
         };
     // Nothing is written anywhere until the signature over exactly these bytes is good.
+    progress(Progress::Verifying);
     verify_signature(PUBLIC_KEY, &release.signature, &artifact)?;
+    progress(Progress::Installing);
+    let work = work_dir()?;
     let archive = work.join("Murmur.app.tar.gz");
     std::fs::write(&archive, &artifact).map_err(|error| {
         UpdateError::Install(format!("the download could not be saved: {error}"))
@@ -418,8 +490,12 @@ fn place(archive: &Path, work: &Path, bundle: &Path) -> Result<(), UpdateError> 
 }
 
 /// Fetches the artifact bytes, refusing anything larger than [`MAX_ARTIFACT_BYTES`].
-async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, UpdateError> {
-    let response = client
+async fn download(
+    client: &reqwest::Client,
+    url: &str,
+    progress: &impl Fn(Progress),
+) -> Result<Vec<u8>, UpdateError> {
+    let mut response = client
         .get(url)
         .send()
         .await
@@ -438,16 +514,30 @@ async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, Update
             "the artifact is larger than an update should be".to_owned(),
         ));
     }
-    let bytes = response
-        .bytes()
+    let length = response.content_length().filter(|&length| length > 0);
+    let mut bytes = Vec::new();
+    let mut last_bucket = 0;
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| UpdateError::Install(error.to_string()))?;
-    if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
-        return Err(UpdateError::Install(
-            "the artifact is larger than an update should be".to_owned(),
-        ));
+        .map_err(|error| UpdateError::Install(error.to_string()))?
+    {
+        let received = (bytes.len() as u64).saturating_add(chunk.len() as u64);
+        if received > MAX_ARTIFACT_BYTES {
+            return Err(UpdateError::Install(
+                "the artifact is larger than an update should be".to_owned(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+        if let Some(total) = length {
+            let bucket = ((received * 20 / total).min(20)) as u8;
+            if bucket > last_bucket {
+                progress(Progress::Downloading(Some(bucket * 5)));
+                last_bucket = bucket;
+            }
+        }
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 /// A scratch folder for this run's archive and the unpacked bundle.
@@ -597,7 +687,7 @@ fn run_with_timeout(command: &mut std::process::Command, timeout: Duration) -> R
 /// Checks at start and every six hours, but only while `enabled` says so. Never blocks the caller;
 /// a failure is logged and retried on the next round.
 pub fn schedule(
-    on_available: impl Fn(UpdateInfo) + Send + Sync + 'static,
+    on_available: impl Fn(Release) + Send + Sync + 'static,
     enabled: impl Fn() -> bool + Send + Sync + 'static,
 ) {
     murmur_runtime::task::spawn(async move {
@@ -605,7 +695,7 @@ pub fn schedule(
         loop {
             if enabled() {
                 match check(ENDPOINT, current_version()).await {
-                    Ok(Some(release)) => on_available(release.info),
+                    Ok(Some(release)) => on_available(release),
                     Ok(None) => {}
                     Err(error) => tracing::info!(%error, "update check failed; retrying later"),
                 }

@@ -154,13 +154,13 @@ impl RuneHost {
     }
 
     /// A background check found a release: the window's banner offers it the next time it draws.
-    pub fn offer_update(&self, info: crate::updater::UpdateInfo) {
+    pub fn offer_update(&self, release: crate::updater::Release) {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         let Some(main) = main else {
-            tracing::info!(version = %info.version, "an update is available");
+            tracing::info!(version = %release.info.version, "an update is available");
             return;
         };
-        main.update(move |main: &mut Main, _tx| main.updates.offer(info));
+        main.update(move |main: &mut Main, _tx| main.offer_update(release));
     }
 
     /// The tray's model as it is now.
