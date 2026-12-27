@@ -8,6 +8,8 @@
 //! G7: the transcript is drawn into the view and nowhere else. Nothing here logs it, and the rows
 //! it holds are `murmur_runtime`'s redacting type.
 
+pub(crate) mod reformat;
+
 use std::collections::HashSet;
 
 use murmur_core::refine::{RefineKind, RefineStatus};
@@ -33,6 +35,8 @@ pub struct State {
     pub expanded: HashSet<String>,
     /// The rows whose text before cleanup or translation is open.
     pub show_before: HashSet<String>,
+    /// One explicitly opened, read-only reformat preview. Never persisted.
+    pub(crate) reformat: reformat::Draft,
     /// The row a retry is running for.
     pub retrying: Option<String>,
     /// Why the last retry failed.
@@ -52,6 +56,7 @@ impl State {
     pub fn apply_search(&mut self) {
         self.applied = self.query.text.clone();
         self.offset = 0;
+        self.reformat.close();
     }
 
     /// Records why a retry failed.
@@ -218,6 +223,7 @@ pub fn view(main: &Main, t: Tokens) -> El {
                         false,
                         !crate::views::has_newer(state.offset),
                         |main: &mut Main| {
+                            main.history.reformat.close();
                             main.history.offset =
                                 main.history.offset.saturating_sub(crate::views::PAGE_SIZE);
                             main.refresh();
@@ -230,6 +236,7 @@ pub fn view(main: &Main, t: Tokens) -> El {
                         false,
                         !crate::views::has_older(state.offset, page.total),
                         |main: &mut Main| {
+                            main.history.reformat.close();
                             main.history.offset =
                                 main.history.offset.saturating_add(crate::views::PAGE_SIZE);
                             main.refresh();
@@ -362,7 +369,8 @@ fn row_view(t: Tokens, main: &Main, entry: &TranscriptRow, index: usize) -> El {
     let correction_language = entry.language.filter(|_| {
         !failed && !text_body.trim().is_empty() && refine != Some(RefineKind::Translate)
     });
-    if !failed && (long || before.is_some() || correction_language.is_some()) {
+    let can_reformat = reformat::eligible(entry, main.settings());
+    if !failed && (long || before.is_some() || correction_language.is_some() || can_reformat) {
         let id = entry.id.clone();
         let mut links = row().key("hist-links").gap(space::S3).flex_wrap();
         if long {
@@ -441,7 +449,29 @@ fn row_view(t: Tokens, main: &Main, entry: &TranscriptRow, index: usize) -> El {
                 },
             ));
         }
+        if can_reformat {
+            let id = entry.id.clone();
+            let words = s.history_reformat();
+            let open = state.reformat.is_open(&id);
+            links = links.child(ui::button(
+                t,
+                "hist-reformat",
+                if open { s.common.close } else { words.open },
+                false,
+                false,
+                move |main: &mut Main| {
+                    if main.history.reformat.is_open(&id) {
+                        main.history.reformat.close();
+                    } else {
+                        main.start_reformat(&id, reformat::Choice::default());
+                    }
+                },
+            ));
+        }
         middle = middle.child(links);
+        if can_reformat && state.reformat.is_open(&entry.id) {
+            middle = middle.child(reformat::view(main, t, entry));
+        }
     }
     if let (Some(kind), Some(original)) = (refine, before.clone())
         && state.shows_before(entry)
