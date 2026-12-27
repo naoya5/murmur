@@ -24,6 +24,7 @@ use crate::i18n;
 use crate::tests::{Scratch, app_on_scratch};
 
 mod desktop;
+mod dictionary_packs;
 
 /// The runtime port, with no shell behind it: every notification and window operation is a no-op.
 struct SilentHost;
@@ -2745,5 +2746,3 @@ fn recording_settings_model_label_follows_actual_dictation_route_and_readiness()
         assert!(!screen.text().contains("Haas-ja-v1.5 (Core ML)"));
     }
 }
-
-mod dictionary_packs;
