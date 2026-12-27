@@ -245,23 +245,47 @@ struct SessionCtx {
     screen_done: Option<(watch::Sender<ScreenDone>, watch::Receiver<ScreenDone>)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileSource {
+    App,
+    Manual,
+}
+
 #[derive(Clone, Copy)]
 struct ActiveProfile {
     style: DictationStyle,
-    pid: i32,
+    source: ProfileSource,
+    /// Missing identity on an explicitly chosen mode means copy-only, never unguarded paste.
+    pid: Option<i32>,
 }
 
 fn start_profile(
     settings: &Settings,
     idle: bool,
-    target: impl FnOnce() -> Option<(i32, String)>,
+    app_target: impl FnOnce() -> Option<(i32, String)>,
+    manual_pid: impl FnOnce() -> Option<i32>,
 ) -> Option<ActiveProfile> {
-    if !idle || !settings.dictation_profiles_enabled || settings.dictation_profiles.is_empty() {
+    if !idle {
         return None;
     }
-    let (pid, bundle_id) = target()?;
+    if let Some(mode) = settings.dictation_modes.active() {
+        // A user-selected mode needs only the PID for the delivery fence, never an app ID.
+        return Some(ActiveProfile {
+            style: mode.style,
+            source: ProfileSource::Manual,
+            pid: manual_pid(),
+        });
+    }
+    if !settings.dictation_profiles_enabled || settings.dictation_profiles.is_empty() {
+        return None;
+    }
+    let (pid, bundle_id) = app_target()?;
     let style = settings.dictation_style(&bundle_id)?;
-    Some(ActiveProfile { style, pid })
+    Some(ActiveProfile {
+        style,
+        source: ProfileSource::App,
+        pid: Some(pid),
+    })
 }
 
 fn profile_refine(
@@ -269,10 +293,48 @@ fn profile_refine(
     language: Language,
     profile: Option<ActiveProfile>,
 ) -> Option<RefinePlan> {
-    if profile.is_some_and(|p| p.style != DictationStyle::Polished) {
+    if profile
+        .is_some_and(|p| p.source == ProfileSource::Manual || p.style != DictationStyle::Polished)
+    {
         return None;
     }
     settings.dictation_refine(language)
+}
+
+fn dictation_format_options(
+    settings: &Settings,
+    profile: Option<ActiveProfile>,
+    model_id: &str,
+    has_vocabulary: bool,
+) -> FormatOptions {
+    let (remove_fillers, add_final_punctuation) = profile.map_or(
+        (settings.remove_fillers, settings.add_final_punctuation),
+        |p| p.style.formatting(),
+    );
+    // Haas v1.5 owns its filler policy in Automatic. A manually selected mode explicitly
+    // formats the returned transcript; it cannot restore words already omitted by the ASR.
+    FormatOptions {
+        remove_fillers: remove_fillers
+            && (model_id != murmur_core::settings::HAAS_V15_COREML_ID
+                || profile.is_some_and(|p| p.source == ProfileSource::Manual)),
+        add_final_punctuation,
+        apply_dictionary: !has_vocabulary,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DictationTarget {
+    Current,
+    Only(i32),
+    CopyOnly,
+}
+
+fn delivery_target(profile: Option<ActiveProfile>) -> DictationTarget {
+    match profile {
+        None => DictationTarget::Current,
+        Some(ActiveProfile { pid: Some(pid), .. }) => DictationTarget::Only(pid),
+        Some(_) => DictationTarget::CopyOnly,
+    }
 }
 
 /// The model step of a dictation (experimental).
@@ -362,6 +424,7 @@ impl Controller {
                         &settings,
                         self.machine.active_session().is_none(),
                         frontmost::dictation_identity,
+                        frontmost::external_active_pid,
                     );
                     *refine = profile_refine(&settings, settings.language, self.profile_override);
                 }
@@ -384,6 +447,7 @@ impl Controller {
                     &settings,
                     self.machine.active_session().is_none(),
                     frontmost::dictation_identity,
+                    frontmost::external_active_pid,
                 );
                 Some(Event::HotkeyDown {
                     mode: settings.record_mode,
@@ -555,19 +619,12 @@ impl Controller {
                         TranscribeOutcome::Failed(FailureKind::EmptyResult)
                     }
                     Some(raw) => {
-                        let model_has_vocabulary = output.custom_vocabulary;
-                        let (remove_fillers, add_final_punctuation) = ctx.profile.map_or(
-                            (settings.remove_fillers, settings.add_final_punctuation),
-                            |p| p.style.formatting(),
+                        let opts = dictation_format_options(
+                            &settings,
+                            ctx.profile,
+                            output.model_id,
+                            output.custom_vocabulary,
                         );
-                        let opts = FormatOptions {
-                            // v1.5 already applied the selected filler policy. Main's app
-                            // profile still controls punctuation and all legacy formatting.
-                            remove_fillers: remove_fillers
-                                && output.model_id != murmur_core::settings::HAAS_V15_COREML_ID,
-                            add_final_punctuation,
-                            apply_dictionary: !model_has_vocabulary,
-                        };
                         let formatted =
                             text::format(&raw.text, ctx.language, &opts, &settings.dictionary);
                         ctx.raw = Some(raw);
@@ -1173,17 +1230,17 @@ impl Controller {
                 refine.refine_ms = refine.started.map(|t| t.elapsed().as_millis() as u64);
             }
         }
-        let target_pid = self
-            .sessions
-            .get(&session)
-            .and_then(|ctx| ctx.profile.map(|p| p.pid));
+        let target = delivery_target(self.sessions.get(&session).and_then(|ctx| ctx.profile));
         let tx = self.tx.clone();
         task::spawn(async move {
             let job = task::spawn_blocking(move || match copy_only {
                 Some(reason) => output::copy_only(&text.0, reason),
-                None => match target_pid {
-                    Some(pid) => output::deliver_profiled(&text.0, opts, pid),
-                    None => output::deliver(&text.0, opts),
+                None => match target {
+                    DictationTarget::Only(pid) => output::deliver_profiled(&text.0, opts, pid),
+                    DictationTarget::CopyOnly => {
+                        output::copy_only(&text.0, CopyReason::TargetNotInFront)
+                    }
+                    DictationTarget::Current => output::deliver(&text.0, opts),
                 },
             });
             let outcome = match tokio::time::timeout(DELIVER_TIMEOUT, job).await {
@@ -2267,21 +2324,32 @@ mod profile_tests {
     fn profile_skips_foreground_query_until_opted_in_and_idle() {
         let mut settings = Settings::default();
         let unused = || panic!("no frontmost lookup");
-        assert!(start_profile(&settings, true, unused).is_none());
+        assert!(start_profile(&settings, true, unused, || panic!("no manual target")).is_none());
         settings.dictation_profiles_enabled = true;
-        assert!(start_profile(&settings, true, unused).is_none());
+        assert!(start_profile(&settings, true, unused, || panic!("no manual target")).is_none());
         settings.dictation_profiles.push(AppDictationProfile {
             bundle_id: "com.example.Editor".into(),
             style: DictationStyle::Plain,
         });
-        assert!(start_profile(&settings, false, unused).is_none());
-        assert!(start_profile(&settings, true, || None).is_none());
+        assert!(start_profile(&settings, false, unused, || panic!("no manual target")).is_none());
+        assert!(start_profile(&settings, true, || None, || panic!("no manual target")).is_none());
         assert!(
-            start_profile(&settings, true, || Some((42, "com.example.editor".into()))).is_none()
+            start_profile(
+                &settings,
+                true,
+                || Some((42, "com.example.editor".into())),
+                || panic!("no manual target")
+            )
+            .is_none()
         );
-        let selected =
-            start_profile(&settings, true, || Some((42, "com.example.Editor".into()))).unwrap();
-        assert_eq!(selected.pid, 42);
+        let selected = start_profile(
+            &settings,
+            true,
+            || Some((42, "com.example.Editor".into())),
+            || panic!("no manual target"),
+        )
+        .unwrap();
+        assert_eq!(selected.pid, Some(42));
         assert_eq!(selected.style, DictationStyle::Plain);
         settings.dictation_profiles[0].style = DictationStyle::Polished;
         assert_eq!(
@@ -2292,11 +2360,70 @@ mod profile_tests {
     }
 
     #[test]
+    fn manual_mode_wins_only_on_start_and_never_uses_cleanup_or_unscoped_paste() {
+        let mut settings = Settings {
+            refine_enabled: true,
+            dictation_profiles_enabled: true,
+            dictation_profiles: vec![AppDictationProfile {
+                bundle_id: "com.example.Editor".into(),
+                style: DictationStyle::Plain,
+            }],
+            ..Settings::default()
+        };
+        let id = settings
+            .dictation_modes
+            .save_mode(None, "Work", DictationStyle::Polished)
+            .unwrap();
+        settings.dictation_modes.select(Some(id));
+        let no_app = || panic!("manual mode must not inspect the app identifier");
+        assert!(start_profile(&settings, false, no_app, || panic!("not starting")).is_none());
+        let captured = start_profile(&settings, true, no_app, || Some(40)).unwrap();
+        assert_eq!(captured.style, DictationStyle::Polished);
+        assert!(profile_refine(&settings, Language::Ja, Some(captured)).is_none());
+        assert_eq!(delivery_target(Some(captured)), DictationTarget::Only(40));
+        let opts = dictation_format_options(
+            &settings,
+            Some(captured),
+            murmur_core::settings::HAAS_V15_COREML_ID,
+            true,
+        );
+        assert!(opts.remove_fillers && !opts.apply_dictionary);
+        assert_eq!(
+            text::format("um, send this", Language::En, &opts, &[]),
+            "Send this."
+        );
+        assert!(
+            !dictation_format_options(
+                &settings,
+                None,
+                murmur_core::settings::HAAS_V15_COREML_ID,
+                true
+            )
+            .remove_fillers
+        );
+        let unknown = start_profile(&settings, true, no_app, || None);
+        assert_eq!(delivery_target(unknown), DictationTarget::CopyOnly);
+        settings.dictation_modes.remove(id);
+        assert_eq!(captured.style.formatting(), (true, true));
+        let automatic = start_profile(
+            &settings,
+            true,
+            || Some((21, "com.example.Editor".into())),
+            || panic!("automatic needs no manual target"),
+        )
+        .unwrap();
+        assert_eq!(automatic.style, DictationStyle::Plain);
+        assert_eq!(delivery_target(Some(automatic)), DictationTarget::Only(21));
+        assert_eq!(delivery_target(None), DictationTarget::Current);
+    }
+
+    #[test]
     fn presets_do_not_enable_cleanup_without_global_opt_in_or_for_english() {
         let mut settings = Settings::default();
         let polish = Some(ActiveProfile {
             style: DictationStyle::Polished,
-            pid: 42,
+            source: ProfileSource::App,
+            pid: Some(42),
         });
         assert!(profile_refine(&settings, Language::Ja, polish).is_none());
         settings.refine_enabled = true;
@@ -2304,7 +2431,11 @@ mod profile_tests {
         assert!(profile_refine(&settings, Language::Ja, None).is_some());
         assert!(profile_refine(&settings, Language::En, polish).is_none());
         for style in [DictationStyle::Plain, DictationStyle::Casual] {
-            let preset = Some(ActiveProfile { style, pid: 42 });
+            let preset = Some(ActiveProfile {
+                style,
+                source: ProfileSource::App,
+                pid: Some(42),
+            });
             assert!(profile_refine(&settings, Language::Ja, preset).is_none());
         }
     }

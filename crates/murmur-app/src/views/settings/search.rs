@@ -242,6 +242,12 @@ const ENTRIES: &[Entry] = &[
         label: |s| s.profiles().title,
         aliases: "app profile per app application アプリ別 プロファイル",
     },
+    Entry {
+        tab: Output,
+        key: "settings-modes",
+        label: |s| s.modes().title,
+        aliases: "custom named mode preset dictation カスタム モード 音声入力",
+    },
     entry!(
         Privacy,
         "settings-retention",

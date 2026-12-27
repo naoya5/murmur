@@ -478,6 +478,62 @@ pub struct NotesText {
     pub storage: &'static str,
 }
 
+pub struct ModeText {
+    pub title: &'static str,
+    pub active: &'static str,
+    pub automatic: &'static str,
+    pub hint: &'static str,
+    pub new: &'static str,
+    pub name: &'static str,
+    pub example: &'static str,
+    pub preview: &'static str,
+    pub sample: &'static str,
+    pub invalid_name: &'static str,
+    pub duplicate: &'static str,
+    pub limit: &'static str,
+    pub missing: &'static str,
+    pub confirm_remove: &'static str,
+}
+
+impl Strings {
+    pub fn modes(&self) -> ModeText {
+        match self.locale {
+            Locale::En => ModeText {
+                title: "Custom dictation modes",
+                active: "Active mode",
+                automatic: "Automatic",
+                hint: "Choose a mode for your next dictation, in any app. Automatic uses your app profiles and general settings. Named modes use local text rules, not AI cleanup.",
+                new: "New mode",
+                name: "Mode name",
+                example: "e.g. Development",
+                preview: "Example",
+                sample: "um, check the build",
+                invalid_name: "Use 1 to 48 characters on a single line.",
+                duplicate: "A mode with that name already exists.",
+                limit: "Remove a mode before adding another.",
+                missing: "This mode is no longer available.",
+                confirm_remove: "Delete this mode?",
+            },
+            Locale::Ja => ModeText {
+                title: "カスタム音声入力モード",
+                active: "使用するモード",
+                automatic: "自動",
+                hint: "次の音声入力から、どのアプリでも選んだモードを使います。「自動」はアプリ別・全体の設定に従います。登録したモードはローカルの整形ルールだけを使い、AI整形は行いません。",
+                new: "モードを作成",
+                name: "モード名",
+                example: "例：開発用",
+                preview: "整形例",
+                sample: "えっと、ビルドを確認します",
+                invalid_name: "改行のない1〜48文字の名前を入力してください。",
+                duplicate: "同じ名前のモードがあります。",
+                limit: "新しく追加するには、既存のモードを削除してください。",
+                missing: "このモードはすでに削除されています。",
+                confirm_remove: "このモードを削除しますか？",
+            },
+        }
+    }
+}
+
 pub struct ProfileText {
     pub title: &'static str,
     pub enabled: &'static str,

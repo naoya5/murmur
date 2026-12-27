@@ -97,6 +97,11 @@ pub fn active_pid() -> Option<i32> {
     Some(app.processIdentifier())
 }
 
+/// For explicitly selected dictation modes, read only the PID, not the application identifier.
+pub fn external_active_pid() -> Option<i32> {
+    active_pid().filter(|pid| *pid > 0 && *pid != std::process::id() as i32)
+}
+
 /// The active process and exact bundle identifier, from a single OS snapshot.
 pub fn dictation_identity() -> Option<(i32, String)> {
     let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
