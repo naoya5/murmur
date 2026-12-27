@@ -1185,6 +1185,16 @@ fn privacy(main: &Main, t: Tokens) -> El {
         settings.quick_history_enabled,
         |settings, enabled| settings.quick_history_enabled = enabled,
     ));
+    let reformat = s.history_reformat();
+    retention.push(switch_row(
+        t,
+        Some(ui::Icon::Clock),
+        "settings-history-reformat",
+        reformat.enabled,
+        Some(reformat.hint),
+        settings.history_reformat_enabled,
+        |settings, enabled| settings.history_reformat_enabled = enabled,
+    ));
     let microphone = main
         .snapshot()
         .map(|snapshot| snapshot.permissions.microphone)

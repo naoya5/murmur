@@ -1,7 +1,10 @@
 //! Explicit, session-local history previews. Only a button press formats text. The draft
 //! neither persists a result nor retains text after its page, source or mode goes away.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 use murmur_core::Language;
 use murmur_core::refine::{RefineKind, RefineStatus, TRANSLATE_TO};
@@ -83,7 +86,8 @@ fn source(row: &TranscriptRow) -> Option<(Origin, Language, &str)> {
 }
 
 pub(crate) fn eligible(row: &TranscriptRow, settings: &Settings) -> bool {
-    row.created_at_ms >= views::quick_history::cutoff(settings.history_retention)
+    settings.history_reformat_enabled
+        && row.created_at_ms >= views::quick_history::cutoff(settings.history_retention)
         && source(row).is_some()
 }
 
@@ -163,9 +167,38 @@ fn page<'a>(text: &'a str, offsets: &[usize], n: usize) -> &'a str {
         .unwrap_or("")
 }
 
+// UI actions issue/invalidate without ever waiting for pasteboard I/O. Workers serialize
+// the final check + write so an older press cannot land after a newer successful write.
+#[derive(Default)]
+struct CopyGate {
+    generation: AtomicU64,
+    write: Mutex<()>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CopyPermit {
+    gate: Arc<CopyGate>,
+    generation: u64,
+}
+
+impl CopyPermit {
+    pub(crate) fn current(&self) -> bool {
+        self.gate.generation.load(Ordering::SeqCst) == self.generation
+    }
+
+    pub(crate) fn serialized(&self, action: impl FnOnce() -> Result<(), ()>) -> Result<(), ()> {
+        let _writer = self.gate.write.lock().map_err(|_| ())?;
+        if !self.current() {
+            return Err(());
+        }
+        action()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Draft {
     generation: u64,
+    copy_gate: Arc<CopyGate>,
     picker_open: bool,
     page: usize,
     selected: Option<(String, Choice)>,
@@ -176,7 +209,18 @@ impl Draft {
     pub(crate) fn is_open(&self, id: &str) -> bool {
         self.selected.as_ref().is_some_and(|s| s.0 == id)
     }
+    pub(crate) fn copy_permit(&self) -> CopyPermit {
+        CopyPermit {
+            generation: self
+                .copy_gate
+                .generation
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1),
+            gate: Arc::clone(&self.copy_gate),
+        }
+    }
     pub(crate) fn close(&mut self) {
+        self.copy_gate.generation.fetch_add(1, Ordering::SeqCst);
         self.generation = self.generation.wrapping_add(1);
         self.picker_open = false;
         self.page = 0;
@@ -272,13 +316,7 @@ pub(super) fn view(main: &Main, t: Tokens, entry: &TranscriptRow) -> El {
             .key(key.to_owned())
             .gap(space::S1)
             .child(text(label.to_owned()).font(ty::CAPTION).color(t.ink2))
-            .child(
-                text(body.to_owned())
-                    .font(ty::BODY)
-                    .color(t.ink)
-                    .wrap()
-                    .selectable(true),
-            )
+            .child(text(body.to_owned()).font(ty::BODY).color(t.ink).wrap())
     };
     let preview = Arc::clone(p);
     let n = draft.page;

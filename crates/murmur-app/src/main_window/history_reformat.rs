@@ -4,12 +4,12 @@
 use std::sync::Arc;
 
 use super::{Main, Tab};
-use crate::views::history::reformat::{Choice, Preview};
+use crate::views::history::reformat::{Choice, CopyPermit, Preview};
 use murmur_runtime::app::App;
 
 impl Main {
     pub(crate) fn start_reformat(&mut self, id: &str, choice: Choice) {
-        if self.tab != Tab::History {
+        if self.tab != Tab::History || !self.settings.history_reformat_enabled {
             return;
         }
         let Some(services) = self.services.clone() else {
@@ -59,16 +59,22 @@ impl Main {
         let Some(services) = self.services.clone() else {
             return;
         };
+        let permit = self.history.reformat.copy_permit();
+        let receipt = permit.clone();
         self.run(
             move || {
                 copy_checked(
                     &services,
                     &preview,
+                    &permit,
                     murmur_runtime::platform::macos::secure_input_enabled,
                     |body| murmur_runtime::adapters::output::copy_text(body).map_err(|_| ()),
                 )
             },
-            |main, result| {
+            move |main, result| {
+                if !receipt.current() {
+                    return;
+                }
                 if result.is_ok() {
                     main.toast(main.t().common.copied);
                 } else {
@@ -83,15 +89,21 @@ impl Main {
 pub(super) fn copy_checked(
     app: &App,
     preview: &Preview,
+    permit: &CopyPermit,
     secure_input: impl Fn() -> bool,
     copy: impl FnOnce(&str) -> Result<(), ()>,
 ) -> Result<(), ()> {
-    if secure_input() {
-        return Err(());
-    }
-    let row = app.store().get(&preview.id).map_err(|_| ())?.ok_or(())?;
-    if !preview.matches(&row, &app.settings()) || secure_input() {
-        return Err(());
-    }
-    copy(preview.output().ok_or(())?)
+    permit.serialized(|| {
+        if secure_input() {
+            return Err(());
+        }
+        let row = app.store().get(&preview.id).map_err(|_| ())?.ok_or(())?;
+        let body = preview.output().ok_or(())?;
+        if !preview.matches(&row, &app.settings()) || secure_input() || !permit.current() {
+            return Err(());
+        }
+        // Once the OS call itself has started, it cannot be revoked. A later copy waits
+        // off the UI thread for it and therefore always lands last.
+        copy(body)
+    })
 }

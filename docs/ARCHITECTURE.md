@@ -147,7 +147,8 @@ cleaned by Qwen3.5-2B, then LFM2-350M-ENJP-MT translates it. A failed cleanup is
 translated instead. A failed translation pastes nothing: the Japanese goes to the clipboard and the pill says so.
 The history keeps the Japanese.
 
-History > Reformat is a separate, explicitly opened, in-memory comparison. The source is the
+History > Reformat is a separate, explicitly opened, in-memory comparison, off by default.
+Settings > Privacy opts in without starting any work. The source is the
 first nonblank recognizer output, pre-refine text, or delivered result, in that order. Only
 the existing deterministic text rules run (no ASR, model, dictionary mutation, paste or DB
 write). A delivered-only translation uses its output language. A named mode is resolved by

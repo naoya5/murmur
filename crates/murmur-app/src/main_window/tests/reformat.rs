@@ -29,6 +29,17 @@ fn history_reformats_raw_and_named_modes_without_updating_history_or_active_mode
             (1160., 1060.),
         );
         screen.press("nav-history");
+        assert!(!screen.has("hist-reformat"), "opt-in is off by default");
+        screen.press("nav-settings");
+        let privacy = if ja {
+            i18n::JA.settings.privacy_tab
+        } else {
+            i18n::EN.settings.privacy_tab
+        };
+        screen.press(&format!("tab-{privacy}"));
+        screen.press("settings-history-reformat");
+        assert!(screen.services.settings().history_reformat_enabled);
+        screen.press("nav-history");
         assert!(!screen.has("hist-reformat-panel"));
         screen.press("hist-reformat");
         assert!(screen.has("hist-reformat-panel"));
@@ -50,6 +61,7 @@ fn history_reformats_raw_and_named_modes_without_updating_history_or_active_mode
             super::super::history_reformat::copy_checked(
                 &screen.services,
                 preview,
+                &draft.copy_permit(),
                 || false,
                 |body| {
                     *copied.borrow_mut() = body.to_owned();
@@ -76,6 +88,7 @@ fn fallback_sources_have_distinct_labels_and_languages_and_no_empty_copy() {
     entry.raw_text = Some("  ".into());
     let settings = Settings {
         onboarding_completed: true,
+        history_reformat_enabled: true,
         ui_language: UiLanguage::En,
         ..Default::default()
     };
@@ -132,6 +145,7 @@ fn stale_mode_secure_input_expiry_and_deleted_rows_never_reach_clipboard() {
     use super::super::history_reformat::copy_checked;
     let mut settings = Settings {
         onboarding_completed: true,
+        history_reformat_enabled: true,
         ..Default::default()
     };
     let id = settings
@@ -145,17 +159,20 @@ fn stale_mode_secure_input_expiry_and_deleted_rows_never_reach_clipboard() {
         settings.clone(),
         std::slice::from_ref(&row),
     );
+    let gate = crate::views::history::reformat::Draft::default();
+    let permit = gate.copy_permit();
     let calls = std::cell::Cell::new(0);
     let copy = |_: &str| {
         calls.set(calls.get() + 1);
         Ok(())
     };
-    assert!(copy_checked(&screen.services, &p, || true, copy).is_err());
+    assert!(copy_checked(&screen.services, &p, &permit, || true, copy).is_err());
     let checks = std::cell::Cell::new(0);
     assert!(
         copy_checked(
             &screen.services,
             &p,
+            &permit,
             || {
                 let n = checks.get();
                 checks.set(n + 1);
@@ -165,23 +182,27 @@ fn stale_mode_secure_input_expiry_and_deleted_rows_never_reach_clipboard() {
         )
         .is_err()
     );
+    let mut disabled = settings.clone();
+    disabled.history_reformat_enabled = false;
+    screen.services.replace_settings(disabled);
+    assert!(copy_checked(&screen.services, &p, &permit, || false, copy).is_err());
     let mut short = settings.clone();
     short.history_retention = HistoryRetention::Days { days: 1 };
     screen.services.replace_settings(short);
-    assert!(copy_checked(&screen.services, &p, || false, copy).is_err());
+    assert!(copy_checked(&screen.services, &p, &permit, || false, copy).is_err());
     let mut edited = settings.clone();
     edited
         .dictation_modes
         .save_mode(Some(id), "Mail", Style::Plain)
         .unwrap();
     screen.services.replace_settings(edited.clone());
-    assert!(copy_checked(&screen.services, &p, || false, copy).is_err());
+    assert!(copy_checked(&screen.services, &p, &permit, || false, copy).is_err());
     edited.dictation_modes.remove(id);
     screen.services.replace_settings(edited);
-    assert!(copy_checked(&screen.services, &p, || false, copy).is_err());
+    assert!(copy_checked(&screen.services, &p, &permit, || false, copy).is_err());
     screen.services.replace_settings(settings);
     screen.services.store().delete(&row.id).unwrap();
-    assert!(copy_checked(&screen.services, &p, || false, copy).is_err());
+    assert!(copy_checked(&screen.services, &p, &permit, || false, copy).is_err());
     assert_eq!(calls.get(), 0);
 }
 
@@ -193,6 +214,7 @@ fn bounded_unicode_comparison_copies_the_complete_result_and_wont_reopen_a_delet
         "reformat-long",
         Settings {
             onboarding_completed: true,
+            history_reformat_enabled: true,
             ..Default::default()
         },
         &[r],
@@ -209,4 +231,70 @@ fn bounded_unicode_comparison_copies_the_complete_result_and_wont_reopen_a_delet
     screen.update(Main::reload);
     assert!(!screen.has("hist-reformat-panel"));
     assert!(screen.rt.state.history.reformat.preview.is_none());
+}
+
+#[test]
+fn delayed_copy_cannot_overwrite_a_newer_choice_or_survive_close() {
+    use super::super::history_reformat::copy_checked;
+    use crate::views::history::reformat::Draft;
+    use std::{
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
+
+    let settings = Settings {
+        onboarding_completed: true,
+        history_reformat_enabled: true,
+        ..Default::default()
+    };
+    let row = row("copy-order", 1, "テスト");
+    let first = Preview::build(&row, &settings, Choice::Builtin(Style::Plain)).unwrap();
+    let second = Preview::build(&row, &settings, Choice::Builtin(Style::Polished)).unwrap();
+    let screen = Screen::new("copy-order", settings, std::slice::from_ref(&row));
+    let sink = Mutex::new(Vec::new());
+    let write = |text: &str| {
+        sink.lock().unwrap().push(text.to_owned());
+        Ok(())
+    };
+    let mut draft = Draft::default();
+    let stale = draft.copy_permit();
+    let latest = draft.copy_permit();
+    assert!(copy_checked(&screen.services, &second, &latest, || false, write).is_ok());
+    assert!(copy_checked(&screen.services, &first, &stale, || false, write).is_err());
+    let closed = draft.copy_permit();
+    draft.close();
+    assert!(copy_checked(&screen.services, &first, &closed, || false, write).is_err());
+    assert!(*sink.lock().unwrap() == ["テスト。"]);
+
+    // Simulate an OS write already in progress: issuing/selecting is nonblocking, and even
+    // then a later explicit copy lands last. No system pasteboard is touched.
+    let services = &*screen.services;
+    let (started, entered) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let wait = Duration::from_secs(5);
+    std::thread::scope(|scope| {
+        let active = draft.copy_permit();
+        let first = &first;
+        let earlier = scope.spawn(move || {
+            copy_checked(
+                services,
+                first,
+                &active,
+                || false,
+                |body| {
+                    started.send(()).unwrap();
+                    paused.recv_timeout(wait).unwrap();
+                    write(body)
+                },
+            )
+        });
+        entered.recv_timeout(wait).unwrap();
+        let later = draft.copy_permit();
+        let second = &second;
+        let later = scope.spawn(move || copy_checked(services, second, &later, || false, write));
+        resume.send(()).unwrap();
+        assert!(earlier.join().unwrap().is_ok());
+        assert!(later.join().unwrap().is_ok());
+    });
+    assert!(*sink.lock().unwrap() == ["テスト。", "テスト", "テスト。"]);
 }

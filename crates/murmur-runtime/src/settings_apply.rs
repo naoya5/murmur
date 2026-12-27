@@ -461,7 +461,8 @@ fn apply(
         SettingKey::RefineLists => Ok(()),
         SettingKey::DictationProfilesEnabled
         | SettingKey::DictationProfiles
-        | SettingKey::DictationModes => Ok(()),
+        | SettingKey::DictationModes
+        | SettingKey::HistoryReformatEnabled => Ok(()),
         // The shell starts or drops its focus sampler after the settings are durable.
         SettingKey::MeetingAppSuggestions => Ok(()),
         // Only the next manually opened Save panel uses this preference.
