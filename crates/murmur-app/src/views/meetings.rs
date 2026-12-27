@@ -18,6 +18,7 @@ pub use library::Library;
 mod markers;
 mod notes;
 mod removal;
+mod tags;
 
 mod handoff;
 
@@ -472,7 +473,11 @@ fn records(main: &Main, t: Tokens, snapshot: &Snapshot, view: &crate::views::Mee
             |main: &mut Main| main.meeting_records_hidden = false,
         );
     }
-    let records = main.library.rows(snapshot);
+    let records = main.library.rows(
+        snapshot,
+        main.meetings().map(|m| m.content_epoch()),
+        chrono::Utc::now().timestamp_millis(),
+    );
     let selected = records.iter().find_map(|(summary, _)| {
         (snapshot.selected.as_deref() == Some(summary.id.as_str())).then_some(*summary)
     });
@@ -499,6 +504,7 @@ fn records(main: &Main, t: Tokens, snapshot: &Snapshot, view: &crate::views::Mee
         .gap(space::S2)
         .child(ui::section_header(t, s.meetings.list_title))
         .child(library::search_bar(main, t))
+        .child(tags::filter(main, t))
         .child(list);
     let mut body = row()
         .key("meetings-body")
@@ -848,6 +854,7 @@ fn detail_pane(
                         )),
                 )
                 .child(handoff::panel(main, t, summary, snapshot.state))
+                .child(tags::editor(main, t, summary))
                 .child(actions)
                 .child(active::review_memo(main, t, &id))
                 .child(markers::review(main, t, detail))

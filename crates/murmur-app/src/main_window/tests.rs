@@ -24,6 +24,7 @@ use crate::i18n;
 use crate::tests::{Scratch, app_on_scratch};
 
 mod desktop;
+mod meeting_tags;
 mod meetings_clarity;
 #[cfg(target_os = "macos")]
 mod profile_picker;
@@ -149,6 +150,12 @@ impl Screen {
     /// Changes the window's own state through the runtime's update channel.
     fn update(&mut self, change: impl FnOnce(&mut Main)) {
         self.rt.update(|state: &mut Main, _tx| change(state));
+        self.rt.frame(0.0);
+    }
+
+    /// Exercise a real handler's transaction, including immediate privacy concealment.
+    fn update_tx(&mut self, change: impl FnOnce(&mut Main, &mut rune::Tx)) {
+        self.rt.update(change);
         self.rt.frame(0.0);
     }
 
@@ -1402,11 +1409,11 @@ fn meeting_handoff_reviews_one_time_slice_and_never_copies_a_changed_excerpt() {
         screen.press("meetings-handoff-open");
         screen.press("meetings-handoff-preview");
         assert!(screen.has("meetings-handoff-copy"));
-        screen.update(|main| {
+        screen.update_tx(|main, tx| {
             let mut settings = main.settings().clone();
             settings.meeting_app_suggestions = true;
             main.settings_changed(&settings);
-            main.open_meeting_suggestion();
+            main.open_meeting_suggestion(tx);
         });
         assert!(!screen.has("meetings-handoff-open"));
         assert!(!screen.has("meetings-handoff-copy"));
@@ -1474,7 +1481,7 @@ fn suggestion_shows_only_the_notice_until_the_user_reveals_recordings() {
     screen.update(move |main| main.meetings_select(Some(id)));
     screen.press("nav-meetings");
     assert!(screen.text().contains("the local side"));
-    screen.update(Main::open_meeting_suggestion);
+    screen.update_tx(Main::open_meeting_suggestion);
     screen.update(Main::reload);
     screen.settle();
     assert!(screen.has("meetings-notice-consent"));
@@ -1499,7 +1506,7 @@ fn opening_from_the_tray_shields_recordings_without_enabling_suggestions() {
     assert!(screen.text().contains("the local side"));
     screen.press("nav-settings");
     assert!(!screen.services.settings().meeting_app_suggestions);
-    screen.update(Main::open_private_meetings);
+    screen.update_tx(Main::open_private_meetings);
     screen.update(Main::reload);
     screen.settle();
     assert!(screen.has("screen-meetings"));
@@ -1513,7 +1520,7 @@ fn opening_from_the_tray_shields_recordings_without_enabling_suggestions() {
 #[test]
 fn a_stale_live_indicator_cannot_open_the_meeting_history() {
     let mut screen = meetings_screen("stale-live-indicator", true, false, SIZE);
-    screen.update(|main| main.open_live_meeting(murmur_core::meetings::Generation(42)));
+    screen.update_tx(|main, tx| main.open_live_meeting(murmur_core::meetings::Generation(42), tx));
     assert_eq!(screen.rt.state.tab(), Tab::Home);
     assert!(!screen.rt.state.meeting_records_hidden);
     assert!(!screen.services.paths().meetings.exists());
@@ -2102,7 +2109,7 @@ fn edge_decisions_open_only_the_current_meeting_and_require_confirmation() {
                 ConfirmAction::StopMeeting(stamp.generation),
             ),
         ] {
-            screen.update(|main| main.open_edge_sheet(stamp, sheet));
+            screen.update_tx(|main, tx| main.open_edge_sheet(stamp, sheet, tx));
             assert!(screen.has(key));
             assert!(screen.rt.state.meeting_records_hidden);
             assert!(!screen.text().contains("the local side"));
@@ -2118,7 +2125,7 @@ fn edge_decisions_open_only_the_current_meeting_and_require_confirmation() {
                     .is_none()
             );
             // Accepting a stale sheet cannot start or stop a new capture.
-            screen.update(|main| main.open_edge_sheet(stamp, sheet));
+            screen.update_tx(|main, tx| main.open_edge_sheet(stamp, sheet, tx));
             for _ in 0..4 {
                 if screen
                     .rt
@@ -2452,7 +2459,7 @@ fn meeting_memo_survives_switching_panes_but_only_appears_in_its_own_record() {
     screen.press("meetings-hide");
     // Headless has no window handle. Reopening the private view exercises the same
     // state-preserving path as the edge after its separate live-generation guard.
-    screen.update(Main::open_private_meetings);
+    screen.update_tx(Main::open_private_meetings);
     fake_recording(&mut screen, &same, 80_000);
     assert!(screen.has("meetings-live-split"));
     assert!(screen.text().contains("来週レビュー"));
@@ -2954,7 +2961,7 @@ fn private_meeting_return_supersedes_the_quick_history_picker() {
     screen.update(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.rt.state.showing_meetings());
-    screen.update(Main::open_private_meetings);
+    screen.update_tx(Main::open_private_meetings);
     assert!(screen.rt.state.showing_meetings());
     assert!(!screen.has("quick-history-picker"));
     assert!(screen.rt.state.meeting_records_hidden);
@@ -3478,14 +3485,14 @@ fn real_import_rune_wav_m4a_consent_error_cancellation_and_delete() {
         for from_suggestion in [false, true] {
             screen.press("import-choose");
             let (ticket, epoch) = screen.rt.state.synthetic_import_picker_ticket().unwrap();
-            screen.update(|main| {
+            screen.update_tx(|main, tx| {
                 if from_suggestion {
                     let mut settings = main.settings.clone();
                     settings.meeting_app_suggestions = true;
                     main.settings_changed(&settings);
-                    main.open_meeting_suggestion();
+                    main.open_meeting_suggestion(tx);
                 } else {
-                    main.open_private_meetings();
+                    main.open_private_meetings(tx);
                 }
             });
             screen.settle();

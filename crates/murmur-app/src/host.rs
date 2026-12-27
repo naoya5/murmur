@@ -147,7 +147,7 @@ impl RuneHost {
     pub fn open_meetings(&self) {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
-            main.update(|main: &mut Main, _tx| main.open_private_meetings());
+            main.update(|main: &mut Main, tx| main.open_private_meetings(tx));
         }
     }
 

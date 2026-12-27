@@ -138,6 +138,27 @@ fn schema_nine_does_not_extend_cli_capture_grant_to_imports() {
 }
 
 #[test]
+fn private_recording_tags_do_not_extend_cli_access() {
+    let f = Fixture::new();
+    let db = f.seed();
+    seed_imports(&db);
+    db.execute_batch(
+        "PRAGMA user_version=10;
+        CREATE TABLE meeting_tags(meeting_id TEXT,label TEXT);
+        INSERT INTO meeting_tags VALUES ('b','private tag sentinel');",
+    )
+    .unwrap();
+    f.enable(true);
+    for args in [&["list"][..], &["show", "b"][..]] {
+        assert!(!f.json(args).to_string().contains("private tag sentinel"));
+    }
+    assert_eq!(
+        f.json(&["search", "private tag sentinel"])["items"],
+        json!([])
+    );
+}
+
+#[test]
 fn closed_by_default_without_creating_a_store_or_leaking_paths() {
     let f = Fixture::new();
     assert!(!f.run(&["list"]).status.success());

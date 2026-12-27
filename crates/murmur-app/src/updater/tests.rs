@@ -346,6 +346,9 @@ fn fetch_fixture(response: &'static [u8]) -> (Result<Vec<u8>, UpdateError>, Vec<
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // On macOS accept inherits the listener's O_NONBLOCK flag:
+                    // a read timeout alone does not wait for an HTTP request.
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();

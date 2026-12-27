@@ -147,6 +147,14 @@ const MIGRATIONS: &[&str] = &[
         text TEXT NOT NULL,
         PRIMARY KEY(import_id,ordinal)
     );",
+    // Migration 10: private project labels belong to retained captured meetings only.
+    // No independent tag catalog: removing its last meeting removes the label, too.
+    "CREATE TABLE meeting_tags (
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        label TEXT NOT NULL COLLATE NOCASE CHECK(length(label) BETWEEN 1 AND 32),
+        PRIMARY KEY(meeting_id,label)
+    ) WITHOUT ROWID;
+    CREATE INDEX idx_meeting_tags_label ON meeting_tags(label,meeting_id);",
 ];
 
 macro_rules! annotation_columns {
@@ -229,6 +237,8 @@ macro_rules! meeting_select_columns {
          (SELECT COUNT(*) FROM meeting_turns t WHERE t.meeting_id = meetings.id), content_revision"
     };
 }
+
+mod meeting_tags;
 
 /// One stored meeting. No transcript text: the list never needs it, and a `Debug` line never
 /// carries words (G7).

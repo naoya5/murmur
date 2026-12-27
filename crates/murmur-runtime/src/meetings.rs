@@ -21,7 +21,7 @@
 
 mod library;
 pub use crate::meeting_scratch::MAX_MARKERS;
-pub use library::{ExportError, ExportFormat, SearchHit};
+pub use library::{ExportError, ExportFormat, SearchHit, recording_retained_at};
 pub mod notes;
 
 use std::ops::Range;
@@ -53,6 +53,8 @@ use crate::mic_lease::{Holder, MicLease};
 use crate::platform::macos;
 use crate::task;
 
+mod tags;
+pub use tags::{TAG_PAGE_SIZE, TagAction};
 mod controls;
 use controls::Target;
 pub use controls::{ControlStamp, RecordingControls};
