@@ -1361,7 +1361,7 @@ mod tests {
         // Every key is exercised exactly once (keep this list in step with `SettingKey`).
         seen.sort_by_key(|k| format!("{k:?}"));
         seen.dedup();
-        assert_eq!(seen.len(), 27);
+        assert_eq!(seen.len(), 28);
     }
 
     #[test]

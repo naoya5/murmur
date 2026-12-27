@@ -75,15 +75,25 @@ impl Main {
                 if !receipt.current() {
                     return;
                 }
-                if result.is_ok() {
-                    main.toast(main.t().common.copied);
-                } else {
-                    main.toast(main.t().history_reformat().unavailable);
-                    main.refresh();
+                let words = main.t().history_reformat();
+                match result {
+                    Ok(()) => main.toast(main.t().common.copied),
+                    Err(CopyError::SecureInput) => main.toast(words.secure),
+                    Err(CopyError::Clipboard) => main.toast(words.clipboard),
+                    Err(CopyError::Unavailable) => {
+                        main.toast(words.unavailable);
+                        main.refresh();
+                    }
                 }
             },
         );
     }
+}
+
+pub(super) enum CopyError {
+    Unavailable,
+    SecureInput,
+    Clipboard,
 }
 
 pub(super) fn copy_checked(
@@ -92,18 +102,30 @@ pub(super) fn copy_checked(
     permit: &CopyPermit,
     secure_input: impl Fn() -> bool,
     copy: impl FnOnce(&str) -> Result<(), ()>,
-) -> Result<(), ()> {
-    permit.serialized(|| {
-        if secure_input() {
-            return Err(());
-        }
-        let row = app.store().get(&preview.id).map_err(|_| ())?.ok_or(())?;
-        let body = preview.output().ok_or(())?;
-        if !preview.matches(&row, &app.settings()) || secure_input() || !permit.current() {
-            return Err(());
-        }
-        // Once the OS call itself has started, it cannot be revoked. A later copy waits
-        // off the UI thread for it and therefore always lands last.
-        copy(body)
-    })
+) -> Result<(), CopyError> {
+    permit
+        .serialized(|| {
+            if secure_input() {
+                return Err(CopyError::SecureInput);
+            }
+            let row = app
+                .store()
+                .get(&preview.id)
+                .map_err(|_| CopyError::Unavailable)?
+                .ok_or(CopyError::Unavailable)?;
+            let body = preview.output().ok_or(CopyError::Unavailable)?;
+            if !preview.matches(&row, &app.settings()) || !permit.current() {
+                return Err(CopyError::Unavailable);
+            }
+            if secure_input() {
+                return Err(CopyError::SecureInput);
+            }
+            if !permit.current() {
+                return Err(CopyError::Unavailable);
+            }
+            // Once the OS call itself has started, it cannot be revoked. A later copy waits
+            // off the UI thread for it and therefore always lands last.
+            copy(body).map_err(|()| CopyError::Clipboard)
+        })
+        .unwrap_or(Err(CopyError::Unavailable))
 }

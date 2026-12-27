@@ -186,12 +186,9 @@ impl CopyPermit {
         self.gate.generation.load(Ordering::SeqCst) == self.generation
     }
 
-    pub(crate) fn serialized(&self, action: impl FnOnce() -> Result<(), ()>) -> Result<(), ()> {
-        let _writer = self.gate.write.lock().map_err(|_| ())?;
-        if !self.current() {
-            return Err(());
-        }
-        action()
+    pub(crate) fn serialized<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        let _writer = self.gate.write.lock().ok()?;
+        self.current().then(action)
     }
 }
 

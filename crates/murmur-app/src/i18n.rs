@@ -536,6 +536,8 @@ impl Strings {
 
 /// History reformatting only applies local text rules, never the optional cleanup model.
 pub(crate) struct HistoryReformatText {
+    pub secure: &'static str,
+    pub clipboard: &'static str,
     pub enabled: &'static str,
     pub open: &'static str,
     pub hint: &'static str,
@@ -552,6 +554,8 @@ impl Strings {
     pub(crate) fn history_reformat(&self) -> HistoryReformatText {
         match self.locale {
             Locale::En => HistoryReformatText {
+                secure: "Copy is unavailable while Secure Input is active. Leave the protected field and try again.",
+                clipboard: "Could not write to the clipboard. Try copying the preview again.",
                 enabled: "History reformat previews",
                 open: "Reformat…",
                 hint: "Compare local text styles. Your saved dictation and active mode stay unchanged. No audio or AI model is used.",
@@ -564,6 +568,8 @@ impl Strings {
                 unavailable: "This preview is no longer available. Reopen a retained dictation to try again.",
             },
             Locale::Ja => HistoryReformatText {
+                secure: "セキュア入力中はコピーできません。保護された入力欄を離れてから、もう一度お試しください。",
+                clipboard: "クリップボードに書き込めませんでした。もう一度コピーしてください。",
                 enabled: "履歴の再整形プレビュー",
                 open: "再整形する…",
                 hint: "端末内の整形ルールで比較します。履歴や使用中のモードは変わりません。音声やAIモデルは使いません。",
