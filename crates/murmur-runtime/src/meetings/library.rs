@@ -14,6 +14,11 @@ pub(super) fn cutoff(now: i64) -> i64 {
     now.saturating_sub(i64::try_from(murmur_core::meetings::TRANSCRIPT_RETENTION_MS).unwrap_or(0))
 }
 
+/// Repeat retention checks at draw time for long-lived private library views.
+pub fn recording_retained_at(started_at_ms: i64, now_ms: i64) -> bool {
+    started_at_ms >= cutoff(now_ms)
+}
+
 pub struct SearchHit {
     pub record: Summary,
     pub first_frame: Option<u64>,

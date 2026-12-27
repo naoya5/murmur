@@ -4,14 +4,14 @@ use crate::main_window::{Main, Tab};
 use crate::theme::{Tokens, space, text as type_};
 use crate::ui;
 use murmur_core::meetings::{MAX_MEETING_TAGS, MeetingTag, RecordState, Summary};
-use murmur_runtime::meetings::{TAG_PAGE_SIZE, TagAction};
+use murmur_runtime::meetings::{TAG_PAGE_SIZE, TagAction, recording_retained_at};
 use rune::{El, TextEdit, col, el, row, text};
 use rune_kit::TextInput;
 
 #[derive(Default)]
 pub(super) struct Forms {
     generation: u64,
-    page: Option<(u64, u32, Vec<MeetingTag>)>,
+    page: Option<(u64, u32, Vec<(MeetingTag, i64)>)>,
     editor: Option<Editor>,
     input: TextEdit,
 }
@@ -57,6 +57,10 @@ fn selected(main: &Main, id: &str, revision: u32) -> bool {
                         d.summary.id == id
                             && d.summary.state != RecordState::Interrupted
                             && d.summary.content_revision == revision
+                            && recording_retained_at(
+                                d.summary.started_at_ms,
+                                chrono::Utc::now().timestamp_millis(),
+                            )
                     })
             })
 }
@@ -112,18 +116,27 @@ pub(super) fn filter(main: &Main, t: Tokens) -> El {
             }
         },
     ));
-    if let Some(tag) = &main.library.filter {
+    let epoch = main.meetings().map(|m| m.content_epoch());
+    let now = chrono::Utc::now().timestamp_millis();
+    if main.library.has_tag_filter() {
+        let label = main.library.active_tag_label(epoch, now).map_or_else(
+            || s.meetings.clear_tag.to_owned(),
+            |name| format!("{}: {name}", s.meetings.clear_tag),
+        );
         panel = panel.child(ui::button(
             t,
             "meetings-clear-tag",
-            format!("{}: {}", s.meetings.clear_tag, tag.as_str()),
+            label,
             false,
             false,
             |main: &mut Main| main.library.clear(),
         ));
     }
     if let Some((epoch, offset, tags)) = page {
-        if tags.is_empty() {
+        if !tags
+            .iter()
+            .any(|(_, last)| recording_retained_at(*last, now))
+        {
             panel = panel.child(
                 text(s.meetings.no_tags)
                     .font(type_::SMALL)
@@ -132,29 +145,37 @@ pub(super) fn filter(main: &Main, t: Tokens) -> El {
             );
         }
         let mut choices = row().flex_wrap().gap(space::S1);
-        for (i, tag) in tags.iter().take(TAG_PAGE_SIZE as usize).enumerate() {
+        for (i, (tag, last)) in tags.iter().take(TAG_PAGE_SIZE as usize).enumerate() {
+            if !recording_retained_at(*last, now) {
+                continue;
+            }
             let value = tag.clone();
             let epoch = *epoch;
-            choices =
-                choices.child(ui::button(
-                    t,
-                    format!("meetings-filter-tag-{i}"),
-                    tag.as_str(),
-                    false,
-                    false,
-                    move |main: &mut Main| {
-                        if available(main)
-                            && main.meetings().is_some_and(|m| m.content_epoch() == epoch)
-                            && main.library.tags.page.as_ref().is_some_and(|(e, _, list)| {
-                                *e == epoch && list.get(i) == Some(&value)
-                            })
-                        {
-                            main.library.query = TextEdit::default();
-                            main.library.filter = Some(value.clone());
-                            main.search_meetings();
-                        }
-                    },
-                ));
+            choices = choices.child(ui::button(
+                t,
+                format!("meetings-filter-tag-{i}"),
+                tag.as_str(),
+                false,
+                false,
+                move |main: &mut Main| {
+                    if available(main)
+                        && main.meetings().is_some_and(|m| m.content_epoch() == epoch)
+                        && main.library.tags.page.as_ref().is_some_and(|(e, _, list)| {
+                            *e == epoch
+                                && list.get(i).is_some_and(|(name, last)| {
+                                    name == &value
+                                        && recording_retained_at(
+                                            *last,
+                                            chrono::Utc::now().timestamp_millis(),
+                                        )
+                                })
+                        })
+                    {
+                        main.library.query = TextEdit::default();
+                        main.find_meetings_with_tag(Some(value.clone()));
+                    }
+                },
+            ));
         }
         let previous = offset.saturating_sub(TAG_PAGE_SIZE);
         let next = offset.saturating_add(TAG_PAGE_SIZE);
@@ -254,7 +275,7 @@ fn change(main: &mut Main, tag: MeetingTag, action: TagAction) {
                 main.toast(main.t().meetings.tag_error);
             }
             main.meetings_changed();
-            if main.library.filter.is_some() {
+            if main.library.has_tag_filter() {
                 main.search_meetings();
             }
             open_editor(main, id, revision);

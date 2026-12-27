@@ -55,6 +55,8 @@ fn recording_tags_edit_filter_and_remain_hidden_on_private_reopen() {
                 )
                 .unwrap()
         );
+        screen.press("meetings-tag-filter");
+        screen.press("meetings-filter-tag-0");
         screen.press("meetings-row-0");
         screen.press("meetings-edit-tags");
         let old_view = screen.rt.state.snapshot().unwrap().meetings.clone();
@@ -69,6 +71,11 @@ fn recording_tags_edit_filter_and_remain_hidden_on_private_reopen() {
         );
         screen.update(|main| main.apply_meetings(old_view));
         assert!(!screen.text().contains(tag.as_str()));
+        assert!(!screen.has("meetings-clear-tag"));
+        assert!(
+            screen.has("meetings-row-1"),
+            "no orphan label after removing its last assignment"
+        );
         assert!(
             !meetings
                 .change_recording_tag(&id, 0, old_epoch, &[], &tag, TagAction::Add)
@@ -76,5 +83,22 @@ fn recording_tags_edit_filter_and_remain_hidden_on_private_reopen() {
         );
         screen.press("meetings-tag-filter");
         assert!(!screen.has("meetings-filter-tag-0"));
+        screen.press("meetings-tag-filter");
+        screen.press("meetings-edit-tags");
+        screen.press("meetings-tag-input");
+        screen.rt.ime(Ime::Commit("試作 Alpha".into()));
+        screen.settle();
+        screen.press("meetings-add-tag");
+        screen.press("meetings-tag-filter");
+        screen.press("meetings-filter-tag-0");
+        assert!(screen.has("meetings-clear-tag"));
+        screen.press("meetings-delete");
+        screen.press("sheet-confirm");
+        assert!(
+            !screen.text().contains(tag.as_str()),
+            "deleting the last tagged recording drops its label"
+        );
+        assert!(!screen.has("meetings-clear-tag"));
+        assert!(meetings.filter_recording_tag(&tag).unwrap().is_empty());
     }
 }
