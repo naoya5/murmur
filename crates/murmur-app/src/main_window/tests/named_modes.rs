@@ -27,7 +27,8 @@ fn create_select_edit_and_remove_modes_through_output_settings() {
         screen.press(&format!("settings-mode-style/segments/segment-{polished}"));
         assert!(screen.text().contains(words.preview));
         screen.press("settings-mode-save");
-        let modes = screen.services.settings().dictation_modes;
+        let saved = screen.services.settings();
+        let modes = &saved.dictation_modes;
         assert_eq!(modes.entries.len(), 1);
         assert_eq!(modes.active_id, None, "saving never activates a mode");
         let id = modes.entries[0].id;
@@ -46,7 +47,8 @@ fn create_select_edit_and_remove_modes_through_output_settings() {
         screen.key(Key::End);
         screen.rt.ime(Ime::Commit("用".into()));
         screen.press("settings-mode-save");
-        let modes = screen.services.settings().dictation_modes;
+        let saved = screen.services.settings();
+        let modes = &saved.dictation_modes;
         assert_eq!(modes.active_id, Some(id));
         assert_eq!(modes.active().unwrap().name, "開発用");
 
@@ -70,7 +72,8 @@ fn create_select_edit_and_remove_modes_through_output_settings() {
         );
         screen.press(&format!("mode-remove-{id}"));
         screen.press(&format!("mode-confirm-{id}"));
-        let modes = screen.services.settings().dictation_modes;
+        let saved = screen.services.settings();
+        let modes = &saved.dictation_modes;
         assert!(modes.entries.is_empty());
         assert_eq!(modes.active_id, None);
     }
