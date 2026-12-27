@@ -277,6 +277,8 @@ pub struct Settings {
     pub history_retention: HistoryRetention,
     /// Opt-in shortcut for the local, copy-only history picker.
     pub quick_history_enabled: bool,
+    /// Opt-in, local-only text previews in the History screen.
+    pub history_reformat_enabled: bool,
     pub launch_at_login: bool,
     pub auto_check_updates: bool,
     pub ui_language: UiLanguage,
@@ -350,6 +352,7 @@ impl Default for Settings {
             typing_cpm_ja: 80,
             history_retention: HistoryRetention::Forever,
             quick_history_enabled: false,
+            history_reformat_enabled: false,
             launch_at_login: false,
             auto_check_updates: true,
             ui_language: UiLanguage::System,
@@ -394,6 +397,7 @@ pub enum SettingKey {
     TypingCpmJa,
     HistoryRetention,
     QuickHistoryEnabled,
+    HistoryReformatEnabled,
     LaunchAtLogin,
     AutoCheckUpdates,
     UiLanguage,
@@ -487,6 +491,7 @@ impl Settings {
             typing_cpm_ja,
             history_retention,
             quick_history_enabled,
+            history_reformat_enabled,
             launch_at_login,
             auto_check_updates,
             ui_language,
@@ -553,6 +558,10 @@ impl Settings {
         check(
             *quick_history_enabled != new.quick_history_enabled,
             SettingKey::QuickHistoryEnabled,
+        );
+        check(
+            *history_reformat_enabled != new.history_reformat_enabled,
+            SettingKey::HistoryReformatEnabled,
         );
         check(
             *launch_at_login != new.launch_at_login,
@@ -1283,6 +1292,10 @@ mod tests {
                 SettingKey::HistoryRetention,
             ),
             (
+                Box::new(|s| s.history_reformat_enabled = true),
+                SettingKey::HistoryReformatEnabled,
+            ),
+            (
                 Box::new(|s| s.launch_at_login = true),
                 SettingKey::LaunchAtLogin,
             ),
@@ -1348,7 +1361,7 @@ mod tests {
         // Every key is exercised exactly once (keep this list in step with `SettingKey`).
         seen.sort_by_key(|k| format!("{k:?}"));
         seen.dedup();
-        assert_eq!(seen.len(), 27);
+        assert_eq!(seen.len(), 28);
     }
 
     #[test]

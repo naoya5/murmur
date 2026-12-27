@@ -540,6 +540,57 @@ impl Strings {
     }
 }
 
+/// History reformatting only applies local text rules, never the optional cleanup model.
+pub(crate) struct HistoryReformatText {
+    pub secure: &'static str,
+    pub clipboard: &'static str,
+    pub enabled: &'static str,
+    pub open: &'static str,
+    pub hint: &'static str,
+    pub raw: &'static str,
+    pub pre_refine: &'static str,
+    pub delivered: &'static str,
+    pub result: &'static str,
+    pub copy: &'static str,
+    pub empty: &'static str,
+    pub unavailable: &'static str,
+}
+
+impl Strings {
+    pub(crate) fn history_reformat(&self) -> HistoryReformatText {
+        match self.locale {
+            Locale::En => HistoryReformatText {
+                secure: "Copy is unavailable while Secure Input is active. Leave the protected field and try again.",
+                clipboard: "Could not write to the clipboard. Try copying the preview again.",
+                enabled: "History reformat previews",
+                open: "Reformat…",
+                hint: "Compare local text styles. Your saved dictation and active mode stay unchanged. No audio or AI model is used.",
+                raw: "Source · recognizer output",
+                pre_refine: "Source · saved text before cleanup or translation",
+                delivered: "Source · saved result (original unavailable)",
+                result: "Reformatted preview",
+                copy: "Copy full reformatted text",
+                empty: "This style leaves no text to copy.",
+                unavailable: "This preview is no longer available. Reopen a retained dictation to try again.",
+            },
+            Locale::Ja => HistoryReformatText {
+                secure: "セキュア入力中はコピーできません。保護された入力欄を離れてから、もう一度お試しください。",
+                clipboard: "クリップボードに書き込めませんでした。もう一度コピーしてください。",
+                enabled: "履歴の再整形プレビュー",
+                open: "再整形する…",
+                hint: "端末内の整形ルールで比較します。履歴や使用中のモードは変わりません。音声やAIモデルは使いません。",
+                raw: "元の文 · 音声認識の出力",
+                pre_refine: "元の文 · AI整形・翻訳前の保存文",
+                delivered: "元の文 · 当時の保存結果（認識原文なし）",
+                result: "再整形のプレビュー",
+                copy: "再整形した全文をコピー",
+                empty: "このモードではコピーできる文字が残りません。",
+                unavailable: "このプレビューは使えなくなりました。保存されている履歴を開き直してください。",
+            },
+        }
+    }
+}
+
 pub struct ProfileText {
     pub title: &'static str,
     pub enabled: &'static str,

@@ -101,6 +101,7 @@ Murmur asks only for the permissions it uses, right before it uses them:
 | Cancel | `Esc` while recording or transcribing. `Esc` again within 3 s undoes the cancel. |
 | Switch language | Menu bar icon > Language, or Settings. You can also set a second hotkey that records in the other language. |
 | Copy a past result | Menu bar icon > Recent, or the History window |
+| Reformat a saved dictation | Enable Settings > Privacy > History reformat previews, then History > Reformat… > choose a style or named mode, compare and copy; the history entry does not change |
 
 If a text field does not accept the paste (password fields and other secure input), Murmur copies
 the text and tells you to press `Cmd + V`.

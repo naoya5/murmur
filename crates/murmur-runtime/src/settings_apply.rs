@@ -65,6 +65,9 @@ pub fn update(
         next.meeting_app_suggestions = false;
         next.meetings_export_folder = None;
     }
+    // Only an explicit Privacy toggle can change this consent. A delayed tray/UI save
+    // (even one prepared before the opt-out) must retain the latest committed value.
+    next.history_reformat_enabled = old.history_reformat_enabled;
     next.schema_version = old.schema_version;
     // Re-enabling Meetings must never silently restore agent access.
     next.meetings_agent_access &= old.meetings_enabled && next.meetings_enabled;
@@ -205,6 +208,28 @@ fn save_and_publish(
     }
     publish();
     Ok(())
+}
+
+/// Change only History reformat consent, serialized with all settings writers. The editor
+/// submits one explicit toggle at a time and never hands in an entire settings snapshot.
+pub fn set_history_reformat_enabled(services: &App, enabled: bool) -> Result<(), ApplyError> {
+    let _update = services
+        .settings_update
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let old = services.settings();
+    if old.history_reformat_enabled == enabled {
+        return Ok(());
+    }
+    let mut next = (*old).clone();
+    next.history_reformat_enabled = enabled;
+    next.validate()?;
+    save_and_publish(
+        &services.paths().settings,
+        &next,
+        || services.replace_settings(next.clone()),
+        || {},
+    )
 }
 
 /// A clash between a feature hotkey (annotations, translation; each while its feature is on) and
@@ -467,7 +492,8 @@ fn apply(
         SettingKey::RefineLists => Ok(()),
         SettingKey::DictationProfilesEnabled
         | SettingKey::DictationProfiles
-        | SettingKey::DictationModes => Ok(()),
+        | SettingKey::DictationModes
+        | SettingKey::HistoryReformatEnabled => Ok(()),
         // The shell starts or drops its focus sampler after the settings are durable.
         SettingKey::MeetingAppSuggestions => Ok(()),
         // Only the next manually opened Save panel uses this preference.

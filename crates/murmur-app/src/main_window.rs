@@ -34,6 +34,8 @@ use crate::i18n::Strings;
 use crate::theme::{Tokens, geometry, radius, space, text as type_};
 use crate::ui::{self, Confirm, Toast};
 use crate::updater;
+
+mod history_reformat;
 use crate::views::{
     self, Snapshot, dictionary, history, home, meetings, models, onboarding, settings,
 };
@@ -359,6 +361,7 @@ impl Main {
         if self.tab == tab {
             return;
         }
+        self.history.reformat.close();
         if self.tab == Tab::Meetings {
             self.library.clear();
         }
@@ -614,6 +617,9 @@ impl Main {
     pub fn apply(&mut self, snapshot: Snapshot) {
         // A page the total no longer covers (rows deleted, a search that matches less) slides back
         // to the last page that exists, and the next read asks for it.
+        self.history
+            .reformat
+            .reconcile(snapshot.history.as_ref(), &self.settings);
         if let Some(page) = &snapshot.history {
             let clamped = views::clamp_offset(self.history.offset, page.total);
             if clamped != self.history.offset {
@@ -640,12 +646,19 @@ impl Main {
         self.settings = settings.clone();
         self.strings = crate::i18n::for_ui_language(settings.ui_language);
         self.sync_meeting_edge();
-        // A delayed notification from any other settings write cannot paint a stale mode list.
-        if let Some(services) = &self.services {
+        // Out-of-order notifications must not paint a stale mode list or re-enable a
+        // disabled preview. Reconcile the draft against the same committed snapshot.
+        let committed = self.services.as_ref().map(|s| s.settings());
+        if let Some(current) = &committed {
             self.settings
                 .dictation_modes
-                .clone_from(&services.settings().dictation_modes);
+                .clone_from(&current.dictation_modes);
+            self.settings.history_reformat_enabled = current.history_reformat_enabled;
         }
+        self.history.reformat.reconcile(
+            self.snapshot.as_ref().and_then(|s| s.history.as_ref()),
+            committed.as_deref().unwrap_or(&self.settings),
+        );
         // Turning the experiment off hides its row: a window showing it returns to a screen that
         // exists rather than an empty one.
         self.keep_tab_reachable();

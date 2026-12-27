@@ -266,6 +266,12 @@ const ENTRIES: &[Entry] = &[
         label: |s| s.history.quick_history,
         aliases: "paste last quick history 履歴",
     },
+    Entry {
+        tab: Privacy,
+        key: "settings-history-reformat",
+        label: |s| s.history_reformat().enabled,
+        aliases: "history rewrite style preview 履歴 書き直し 再整形",
+    },
     entry!(
         Privacy,
         "settings-mic-permission",
