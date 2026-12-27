@@ -96,6 +96,17 @@ the per-track frame counts, trim, first and last host timestamps, measured drift
 the transport recorded. Only a meeting ID names a folder, and the folder is removed when its record
 commits, is deleted or its audio expires.
 
+### Private recording tags
+
+From a saved meeting, open **Recording tags**, enter a project name, and choose **Add**.
+Use **Filter by tag** in Past recordings to select an existing label, or **Clear filter**
+to return to recent recordings. Removing a tag only removes it from this recording.
+Each ready or partial capture can have eight single-line tags of up to 32 characters.
+Tag comparisons fold ASCII case; other characters match literally. Tags belong to the
+parent capture and expire or are deleted with it. They are not bookmarks, transcript
+search terms, agent-access fields, notes, exported text, or labels on imported files.
+The recording suggestion/tray shield hides the picker and drops open tag forms.
+
 ### Meeting app suggestions (experimental, separate opt-in)
 
 Under **Settings → Recording**, enable Meetings, then **Suggest recording in meeting apps**.

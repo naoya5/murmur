@@ -15,7 +15,9 @@
 //! `crates/murmur-app/src/views/meetings.rs`.
 
 mod subtitles;
+mod tags;
 pub use subtitles::SubtitleFormat;
+pub use tags::{MAX_MEETING_TAGS, MeetingTag};
 
 use serde::{Deserialize, Serialize};
 
