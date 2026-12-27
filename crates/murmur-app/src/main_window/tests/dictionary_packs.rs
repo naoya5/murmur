@@ -226,3 +226,34 @@ fn a_save_panel_cannot_export_stale_or_uncommitted_words() {
     assert_eq!(terms[0].written, kept.written);
     assert_eq!(terms[1].written, added.written);
 }
+
+#[test]
+fn an_ordinary_late_settings_save_cannot_restore_removed_dictionary_entries() {
+    use murmur_runtime::settings_apply;
+    let old = entry("old", "Private", DictionaryScope::En);
+    let s = Screen::open("pack-stale-settings", &[]);
+    let mut cached = (*s.services.settings()).clone();
+    cached.dictionary.push(old);
+    s.services.replace_settings(cached.clone());
+    settings_apply::replace_dictionary(&*s._host, &s.services, &cached.dictionary, Vec::new())
+        .unwrap();
+    let mut unrelated = cached.clone();
+    unrelated.add_final_punctuation = !unrelated.add_final_punctuation;
+    let saved = settings_apply::update(&*s._host, &s.services, unrelated.clone()).unwrap();
+    assert!(saved.dictionary.is_empty());
+    assert_eq!(saved.add_final_punctuation, unrelated.add_final_punctuation);
+    let mut attempted = cached.clone();
+    attempted
+        .dictionary
+        .push(entry("late-add", "New", DictionaryScope::Both));
+    assert!(matches!(
+        settings_apply::update_from_dictionary_base(
+            &*s._host,
+            &s.services,
+            &cached.dictionary,
+            attempted
+        ),
+        Err(settings_apply::ApplyError::DictionaryChanged)
+    ));
+    assert!(s.services.settings().dictionary.is_empty());
+}

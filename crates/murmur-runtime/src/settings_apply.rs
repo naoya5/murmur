@@ -39,9 +39,22 @@ impl From<SettingsError> for ApplyError {
     }
 }
 
-/// Validates, applies and saves new settings. A key whose side effect fails keeps its old value;
-/// the other keys still apply. Returns the settings now in effect, or the first error.
+/// Validates, applies and saves ordinary settings, retaining the committed dictionary.
+/// A key whose side effect fails keeps its old value; the other keys still apply.
 pub fn update(
+    host: &dyn RuntimeHost,
+    services: &Arc<App>,
+    mut requested: Settings,
+) -> Result<Settings, ApplyError> {
+    update_with(host, services, |old| {
+        requested.dictionary.clone_from(&old.dictionary);
+        Ok(requested)
+    })
+}
+
+/// A UI save may also edit the dictionary. If so, require the original dictionary to match
+/// the committed one, just as an explicit pack apply does.
+pub fn update_from_dictionary_base(
     host: &dyn RuntimeHost,
     services: &Arc<App>,
     base_dictionary: &[DictionaryEntry],

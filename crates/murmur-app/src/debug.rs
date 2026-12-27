@@ -94,11 +94,10 @@ async fn listen(host: Host, services: Arc<App>, controller: ControllerHandle) {
             Some(()) = toggle.recv() => {
                 let (host, services) = (host.clone(), services.clone());
                 let _job = murmur_runtime::task::spawn_blocking(move || {
-                    let current = services.settings();
-                let mut settings = (*current).clone();
+                    let mut settings = (*services.settings()).clone();
                     settings.annotations_enabled = !settings.annotations_enabled;
                     let enabled = settings.annotations_enabled;
-                    match murmur_runtime::settings_apply::update(&*host, &services, &current.dictionary, settings) {
+                    match murmur_runtime::settings_apply::update(&*host, &services, settings) {
                         Ok(_) => tracing::info!(enabled, "debug: annotations switch flipped"),
                         Err(error) => tracing::warn!(%error, "debug: annotations switch failed"),
                     }

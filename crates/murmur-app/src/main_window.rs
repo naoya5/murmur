@@ -629,7 +629,14 @@ impl Main {
         self.settings = next.clone();
         self.strings = crate::i18n::for_ui_language(next.ui_language);
         self.run(
-            move || settings_apply::update(&*host, &services, &base_dictionary, next),
+            move || {
+                settings_apply::update_from_dictionary_base(
+                    &*host,
+                    &services,
+                    &base_dictionary,
+                    next,
+                )
+            },
             |main: &mut Main, result: Result<Settings, ApplyError>| match result {
                 Ok(settings) => {
                     main.settings_changed(&settings);
