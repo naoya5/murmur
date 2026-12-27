@@ -11,10 +11,16 @@ use rune_kit::TextInput;
 #[derive(Default)]
 pub(super) struct Forms {
     generation: u64,
-    page: Option<(u64, u32, Vec<(MeetingTag, i64)>)>,
+    page: Option<TagPage>,
     editor: Option<Editor>,
     input: TextEdit,
 }
+struct TagPage {
+    epoch: u64,
+    offset: u32,
+    tags: Vec<(MeetingTag, i64)>,
+}
+
 struct Editor {
     id: String,
     revision: u32,
@@ -83,7 +89,13 @@ fn load_page(main: &mut Main, offset: u32) {
                 && main.meetings().is_some_and(|m| m.content_epoch() == epoch)
             {
                 match result {
-                    Ok(tags) => main.library.tags.page = Some((epoch, offset, tags)),
+                    Ok(tags) => {
+                        main.library.tags.page = Some(TagPage {
+                            epoch,
+                            offset,
+                            tags,
+                        })
+                    }
                     Err(_) => main.toast(main.t().meetings.search_error),
                 }
             }
@@ -96,12 +108,10 @@ pub(super) fn filter(main: &Main, t: Tokens) -> El {
         return el();
     }
     let s = main.t();
-    let page = main
-        .library
-        .tags
-        .page
-        .as_ref()
-        .filter(|(epoch, _, _)| main.meetings().is_some_and(|m| m.content_epoch() == *epoch));
+    let page = main.library.tags.page.as_ref().filter(|page| {
+        main.meetings()
+            .is_some_and(|m| m.content_epoch() == page.epoch)
+    });
     let mut panel = col().gap(space::S1).w_full().child(ui::button(
         t,
         "meetings-tag-filter",
@@ -132,7 +142,12 @@ pub(super) fn filter(main: &Main, t: Tokens) -> El {
             |main: &mut Main| main.library.clear(),
         ));
     }
-    if let Some((epoch, offset, tags)) = page {
+    if let Some(TagPage {
+        epoch,
+        offset,
+        tags,
+    }) = page
+    {
         if !tags
             .iter()
             .any(|(_, last)| recording_retained_at(*last, now))
@@ -160,9 +175,9 @@ pub(super) fn filter(main: &Main, t: Tokens) -> El {
                 move |main: &mut Main| {
                     if available(main)
                         && main.meetings().is_some_and(|m| m.content_epoch() == epoch)
-                        && main.library.tags.page.as_ref().is_some_and(|(e, _, list)| {
-                            *e == epoch
-                                && list.get(i).is_some_and(|(name, last)| {
+                        && main.library.tags.page.as_ref().is_some_and(|page| {
+                            page.epoch == epoch
+                                && page.tags.get(i).is_some_and(|(name, last)| {
                                     name == &value
                                         && recording_retained_at(
                                             *last,
