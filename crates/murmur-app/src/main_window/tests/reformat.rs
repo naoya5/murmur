@@ -298,3 +298,27 @@ fn delayed_copy_cannot_overwrite_a_newer_choice_or_survive_close() {
     });
     assert!(*sink.lock().unwrap() == ["テスト。", "テスト", "テスト。"]);
 }
+
+#[test]
+fn delayed_notifications_do_not_close_a_current_preview_or_redisplay_a_revoked_one() {
+    let mut settings = Settings {
+        onboarding_completed: true,
+        ..Default::default()
+    };
+    let disabled = settings.clone();
+    settings.history_reformat_enabled = true;
+    let mut screen = Screen::sized(
+        "reformat-stale-notice",
+        settings.clone(),
+        &[row("i", 1, "原文")],
+        (1160., 1000.),
+    );
+    screen.press("nav-history");
+    screen.press("hist-reformat");
+    screen.update(|main| main.settings_changed(&disabled));
+    assert!(screen.has("hist-reformat-panel"));
+    screen.services.replace_settings(disabled);
+    screen.update(|main| main.settings_changed(&settings));
+    assert!(!screen.has("hist-reformat"));
+    assert!(screen.rt.state.history.reformat.preview.is_none());
+}
