@@ -27,9 +27,37 @@ fn recording_tags_edit_filter_and_remain_hidden_on_private_reopen() {
         screen.press("meetings-filter-tag-0");
         assert!(screen.has("meetings-row-0"));
         assert!(!screen.has("meetings-row-1"));
-        screen.update(Main::open_private_meetings);
-        assert!(!screen.text().contains(tag.as_str()));
-        assert!(!screen.has("meetings-tag-filter"));
+        // Pressing the filter previously rendered real private text. On a shielded
+        // reopening it must disappear in the very first frame, not after a fade.
+        assert!(screen.text().contains(tag.as_str()));
+        for suggestion in [false, true] {
+            screen.update_tx(|main, tx| {
+                tx.animated(); // simulate reopening while a transition is active
+                if suggestion {
+                    let mut settings = main.settings().clone();
+                    settings.meeting_app_suggestions = true;
+                    main.settings_changed(&settings);
+                    main.open_meeting_suggestion(tx);
+                } else {
+                    main.open_private_meetings(tx);
+                }
+            });
+            assert!(screen.rt.state.meeting_records_hidden);
+            assert!(!screen.text().contains(tag.as_str()));
+            assert!(!screen.text().contains("the local side"));
+            assert!(!screen.rt.elements().iter().any(|el| {
+                el.label
+                    .as_ref()
+                    .is_some_and(|label| label.contains(tag.as_str()))
+            }));
+            assert!(!screen.has("meetings-tag-filter"));
+            if !suggestion {
+                screen.press("meeting-show-recordings");
+                screen.press("meetings-tag-filter");
+                screen.press("meetings-filter-tag-0");
+                assert!(screen.text().contains(tag.as_str()));
+            }
+        }
         screen.press("meeting-show-recordings");
         assert!(
             screen.has("meetings-row-1"),

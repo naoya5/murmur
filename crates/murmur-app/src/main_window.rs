@@ -924,9 +924,9 @@ impl Main {
 
     /// Open the existing notice, not Start. Apply the shield before requesting window
     /// activation; a later snapshot with a selected record must not reveal it.
-    pub(crate) fn open_meeting_suggestion(&mut self) {
+    pub(crate) fn open_meeting_suggestion(&mut self, tx: &mut rune::Tx) {
         if self.settings.meeting_app_suggestions {
-            self.open_private_meetings();
+            self.open_private_meetings(tx);
         }
     }
 
@@ -951,7 +951,12 @@ impl Main {
             .sync(handle, live, meetings_tab, self.strings);
     }
 
-    pub(crate) fn edge_meeting_action(&mut self, stamp: ControlStamp, cmd: EdgeCommand) {
+    pub(crate) fn edge_meeting_action(
+        &mut self,
+        stamp: ControlStamp,
+        cmd: EdgeCommand,
+        tx: &mut rune::Tx,
+    ) {
         if !self.settings.meetings_enabled || !self.meeting_edge.showing(stamp) {
             return;
         }
@@ -965,21 +970,21 @@ impl Main {
             return;
         }
         match cmd {
-            EdgeCommand::Open => self.open_live_meeting(stamp.generation),
+            EdgeCommand::Open => self.open_live_meeting(stamp.generation, tx),
             EdgeCommand::MuteMic => {
                 meetings.set_edge_mic_muted(stamp, true);
             }
             EdgeCommand::Pause => {
                 meetings.set_edge_paused(stamp, true);
             }
-            EdgeCommand::Resume => self.open_edge_sheet(stamp, EdgeSheet::Both),
-            EdgeCommand::ResumeMic => self.open_edge_sheet(stamp, EdgeSheet::Mic),
-            EdgeCommand::Stop => self.open_edge_sheet(stamp, EdgeSheet::Stop),
+            EdgeCommand::Resume => self.open_edge_sheet(stamp, EdgeSheet::Both, tx),
+            EdgeCommand::ResumeMic => self.open_edge_sheet(stamp, EdgeSheet::Mic, tx),
+            EdgeCommand::Stop => self.open_edge_sheet(stamp, EdgeSheet::Stop, tx),
         }
     }
 
-    fn open_edge_sheet(&mut self, stamp: ControlStamp, sheet: EdgeSheet) {
-        self.open_private_meetings();
+    fn open_edge_sheet(&mut self, stamp: ControlStamp, sheet: EdgeSheet, tx: &mut rune::Tx) {
+        self.open_private_meetings(tx);
         match sheet {
             EdgeSheet::Both => self.ask_meeting_resume(ConfirmAction::ResumeEdgeMeeting(stamp)),
             EdgeSheet::Mic => {
@@ -1000,21 +1005,29 @@ impl Main {
         }
     }
 
-    pub(crate) fn open_live_meeting(&mut self, expected: murmur_core::meetings::Generation) {
+    pub(crate) fn open_live_meeting(
+        &mut self,
+        expected: murmur_core::meetings::Generation,
+        tx: &mut rune::Tx,
+    ) {
         use murmur_runtime::meetings::Activity;
         if matches!(self.meetings().and_then(|m| m.activity()),
             Some(Activity::Recording { generation, .. }) if expected == generation)
         {
-            self.open_private_meetings();
+            self.open_private_meetings(tx);
         }
     }
 
     /// A tray action can run during screen sharing, even with suggestions switched off.
-    pub(crate) fn open_private_meetings(&mut self) {
+    pub(crate) fn open_private_meetings(&mut self, tx: &mut rune::Tx) {
         self.close_imports();
         if !self.settings.meetings_enabled {
             return;
         }
+        // The logical shield is not enough: Rune can retain a removed tag label, title
+        // or transcript as an exiting visual for 240 ms. Cut the entire existing
+        // transition, including already-exiting elements, before reopening the window.
+        tx.settle();
         // A deliberate live-meeting return takes precedence over this transient picker.
         // Unlike Escape, this replaces the contents without hiding the window.
         self.quick_history.close();
