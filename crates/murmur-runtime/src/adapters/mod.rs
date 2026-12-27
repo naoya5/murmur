@@ -3,6 +3,7 @@
 //! adapters never call each other's internals.
 
 pub mod audio;
+pub mod dictionary_pack;
 pub mod draw;
 pub mod engine;
 pub mod frontmost;

@@ -19,6 +19,8 @@ use murmur_runtime::app::App;
 use murmur_runtime::host::{Host, OverlayPhase, PillSnapshot, RuntimeHost};
 use rune::{Env, Ime, Key, KeyEvent, Runtime};
 
+mod dictionary_packs;
+
 use super::*;
 use crate::i18n;
 use crate::tests::{Scratch, app_on_scratch};

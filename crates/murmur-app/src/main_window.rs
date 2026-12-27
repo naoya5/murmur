@@ -21,7 +21,7 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use murmur_core::settings::Settings;
+use murmur_core::settings::{DictionaryEntry, Settings};
 use murmur_runtime::app::App;
 use murmur_runtime::host::{Host, RuntimeHost};
 use murmur_runtime::platform::macos::{self, PrivacyPane};
@@ -326,6 +326,9 @@ impl Main {
         if self.tab == Tab::Meetings {
             self.library.clear();
         }
+        if self.tab == Tab::Dictionary {
+            self.dictionary.dismiss_pack();
+        }
         if self.tab == Tab::Settings {
             self.settings_ui.search.close();
         }
@@ -619,13 +622,21 @@ impl Main {
         let Some(host) = self.host() else {
             return;
         };
+        let base_dictionary = self.settings.dictionary.clone();
         let mut next = self.settings.clone();
         change(&mut next);
         // The switch moves with the click; a refusal puts the old value back and says why.
         self.settings = next.clone();
         self.strings = crate::i18n::for_ui_language(next.ui_language);
         self.run(
-            move || settings_apply::update(&*host, &services, next),
+            move || {
+                settings_apply::update_from_dictionary_base(
+                    &*host,
+                    &services,
+                    &base_dictionary,
+                    next,
+                )
+            },
             |main: &mut Main, result: Result<Settings, ApplyError>| match result {
                 Ok(settings) => {
                     main.settings_changed(&settings);
@@ -1375,6 +1386,64 @@ impl Main {
         format!("{} {message}", self.strings.models.error_generic)
     }
 
+    /// A pack is visible as saved (and undoable) only after the constrained write succeeds.
+    pub(crate) fn write_reviewed_dictionary(
+        &mut self,
+        expected: Vec<DictionaryEntry>,
+        next: Vec<DictionaryEntry>,
+        done: impl FnOnce(&mut Main, bool) + Send + 'static,
+    ) {
+        let (Some(services), Some(host)) = (self.services.clone(), self.host()) else {
+            done(self, false);
+            return;
+        };
+        self.run(
+            move || {
+                let result = settings_apply::replace_dictionary(&*host, &services, &expected, next);
+                (services, result)
+            },
+            move |main, (services, result)| {
+                // Update only the dictionary; do not overwrite unrelated pending controls.
+                main.settings
+                    .dictionary
+                    .clone_from(&services.settings().dictionary);
+                if let Err(error) = &result {
+                    main.toast(apply_error_text(error, main.t()));
+                }
+                done(main, result.is_ok());
+            },
+        );
+    }
+
+    /// Export only the exact authorized, committed dictionary, not the cached UI settings.
+    pub(crate) fn export_reviewed_dictionary(
+        &mut self,
+        expected: Vec<DictionaryEntry>,
+        path: std::path::PathBuf,
+        done: impl FnOnce(&mut Main, Result<(), murmur_core::dictionary_pack::Error>) + Send + 'static,
+    ) {
+        let Some(services) = self.services.clone() else {
+            done(self, Err(murmur_core::dictionary_pack::Error::File));
+            return;
+        };
+        self.run(
+            move || {
+                let result =
+                    settings_apply::export_reviewed_dictionary(&services, &expected, &path);
+                (services, result)
+            },
+            move |main, (services, result)| {
+                if result == Err(murmur_core::dictionary_pack::Error::Changed) {
+                    // Refresh just the dictionary. Do not roll back unrelated pending UI settings.
+                    main.settings
+                        .dictionary
+                        .clone_from(&services.settings().dictionary);
+                }
+                done(main, result);
+            },
+        );
+    }
+
     /// Deletes one dictionary entry and saves the list.
     pub fn delete_dictionary(&mut self, id: String) {
         let remaining: Vec<_> = self
@@ -1469,6 +1538,7 @@ fn remove_audio(path: Option<String>) {
 fn apply_error_text(error: &ApplyError, t: &Strings) -> String {
     let head = match error {
         ApplyError::Invalid(_) => t.settings.apply_invalid,
+        ApplyError::DictionaryChanged => return t.dictionary.pack_changed.to_owned(),
         ApplyError::Hotkey(_) => t.settings.apply_hotkey,
         ApplyError::Autostart(_) => t.settings.apply_autostart,
         ApplyError::Save(_) => t.settings.apply_save,
