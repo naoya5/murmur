@@ -493,6 +493,8 @@ pub struct ModeText {
     pub limit: &'static str,
     pub missing: &'static str,
     pub confirm_remove: &'static str,
+    pub changed: &'static str,
+    pub saving: &'static str,
 }
 
 impl Strings {
@@ -513,6 +515,8 @@ impl Strings {
                 limit: "Remove a mode before adding another.",
                 missing: "This mode is no longer available.",
                 confirm_remove: "Delete this mode?",
+                changed: "The modes changed. Review the current list before retrying.",
+                saving: "Saving mode…",
             },
             Locale::Ja => ModeText {
                 title: "カスタム音声入力モード",
@@ -529,6 +533,8 @@ impl Strings {
                 limit: "新しく追加するには、既存のモードを削除してください。",
                 missing: "このモードはすでに削除されています。",
                 confirm_remove: "このモードを削除しますか？",
+                changed: "モードが更新されています。現在の一覧を確認してから再試行してください。",
+                saving: "モードを保存中…",
             },
         }
     }
