@@ -292,6 +292,42 @@ impl Main {
         self.handle.clone()
     }
 
+    /// The mode editor has its own compare-and-apply transaction. Update only its field
+    /// in this window, so a late response never overwrites another control's pending edit.
+    pub(crate) fn write_mode_change(
+        &mut self,
+        expected: murmur_core::settings::DictationModes,
+        change: settings_apply::ModeChange,
+        done: impl FnOnce(&mut Main, bool) + Send + 'static,
+    ) {
+        let Some(services) = self.services.clone() else {
+            done(self, false);
+            return;
+        };
+        self.run(
+            move || {
+                let result = settings_apply::edit_dictation_modes(&services, &expected, change);
+                (services, result)
+            },
+            move |main, (services, result)| {
+                main.settings
+                    .dictation_modes
+                    .clone_from(&services.settings().dictation_modes);
+                if let Err(error) = &result {
+                    use settings_apply::ModeSaveError;
+                    let words = main.t().modes();
+                    let error = match error {
+                        ModeSaveError::Changed => words.changed,
+                        ModeSaveError::Invalid => main.t().settings.apply_invalid,
+                        ModeSaveError::Apply(_) => main.t().settings.apply_save,
+                    };
+                    main.toast(error);
+                }
+                done(main, result.is_ok());
+            },
+        );
+    }
+
     /// The kit `rune-kit`'s text fields paint with, in Murmur's colours.
     pub fn kit(&self) -> Kit {
         ui::kit(self.tokens())
@@ -602,14 +638,14 @@ impl Main {
             self.close_quick_history();
         }
         self.settings = settings.clone();
+        self.strings = crate::i18n::for_ui_language(settings.ui_language);
+        self.sync_meeting_edge();
         // A delayed notification from any other settings write cannot paint a stale mode list.
         if let Some(services) = &self.services {
             self.settings
                 .dictation_modes
                 .clone_from(&services.settings().dictation_modes);
         }
-        self.strings = crate::i18n::for_ui_language(settings.ui_language);
-        self.sync_meeting_edge();
         // Turning the experiment off hides its row: a window showing it returns to a screen that
         // exists rather than an empty one.
         self.keep_tab_reachable();
@@ -649,42 +685,6 @@ impl Main {
                     let sentence = apply_error_text(&error, main.strings);
                     main.toast(sentence);
                 }
-            },
-        );
-    }
-
-    /// The mode editor has its own compare-and-apply transaction. Update only its field
-    /// in this window, so a late response never overwrites another control's pending edit.
-    pub(crate) fn write_mode_change(
-        &mut self,
-        expected: murmur_core::settings::DictationModes,
-        change: settings_apply::ModeChange,
-        done: impl FnOnce(&mut Main, bool) + Send + 'static,
-    ) {
-        let Some(services) = self.services.clone() else {
-            done(self, false);
-            return;
-        };
-        self.run(
-            move || {
-                let result = settings_apply::edit_dictation_modes(&services, &expected, change);
-                (services, result)
-            },
-            move |main, (services, result)| {
-                main.settings
-                    .dictation_modes
-                    .clone_from(&services.settings().dictation_modes);
-                if let Err(error) = &result {
-                    use settings_apply::ModeSaveError;
-                    let words = main.t().modes();
-                    let error = match error {
-                        ModeSaveError::Changed => words.changed,
-                        ModeSaveError::Invalid => main.t().settings.apply_invalid,
-                        ModeSaveError::Apply(_) => main.t().settings.apply_save,
-                    };
-                    main.toast(error);
-                }
-                done(main, result.is_ok());
             },
         );
     }
