@@ -579,11 +579,11 @@ impl Main {
 
     /// Takes a snapshot the runtime just produced.
     pub fn apply(&mut self, snapshot: Snapshot) {
+        // A page the total no longer covers (rows deleted, a search that matches less) slides back
+        // to the last page that exists, and the next read asks for it.
         self.history
             .reformat
             .reconcile(snapshot.history.as_ref(), &self.settings);
-        // A page the total no longer covers (rows deleted, a search that matches less) slides back
-        // to the last page that exists, and the next read asks for it.
         if let Some(page) = &snapshot.history {
             let clamped = views::clamp_offset(self.history.offset, page.total);
             if clamped != self.history.offset {
@@ -602,15 +602,15 @@ impl Main {
             self.library.clear();
             self.active_meeting = Default::default();
         }
+        self.history.reformat.reconcile(
+            self.snapshot.as_ref().and_then(|s| s.history.as_ref()),
+            settings,
+        );
         if !settings.quick_history_enabled
             || self.settings.history_retention != settings.history_retention
         {
             self.close_quick_history();
         }
-        self.history.reformat.reconcile(
-            self.snapshot.as_ref().and_then(|s| s.history.as_ref()),
-            settings,
-        );
         self.settings = settings.clone();
         self.strings = crate::i18n::for_ui_language(settings.ui_language);
         self.sync_meeting_edge();

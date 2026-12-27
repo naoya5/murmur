@@ -24,7 +24,6 @@ use crate::i18n;
 use crate::tests::{Scratch, app_on_scratch};
 
 mod desktop;
-mod reformat;
 
 /// The runtime port, with no shell behind it: every notification and window operation is a no-op.
 struct SilentHost;
@@ -326,6 +325,8 @@ fn home_offers_no_preview_before_the_first_dictation() {
     assert!(screen.has("screen-home"));
     assert!(!screen.has("home-chart"), "no chart before the first row");
 }
+
+mod reformat;
 
 #[test]
 fn history_pages_searches_and_opens_the_original_text() {
