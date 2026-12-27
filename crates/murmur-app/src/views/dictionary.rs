@@ -8,6 +8,8 @@
 //! One addition over the React screen: a filter field over the list, which the phase brief asked
 //! for.
 
+mod packs;
+
 use murmur_core::Language;
 use murmur_core::settings::{DictionaryEntry, DictionaryScope};
 use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
@@ -57,6 +59,7 @@ impl Draft {
 #[derive(Default)]
 pub struct State {
     pub draft: Draft,
+    packs: packs::State,
     /// Whether the form is on screen.
     pub open: bool,
     /// A user started explicit correction from a dictation row. No row text is copied.
@@ -70,6 +73,10 @@ pub struct State {
 }
 
 impl State {
+    pub(crate) fn dismiss_pack(&mut self) {
+        self.packs.close();
+    }
+
     /// Opens the form for a new entry.
     pub fn start_new(&mut self) {
         self.correction = false;
@@ -175,7 +182,8 @@ pub fn view(main: &Main, t: Tokens) -> El {
                     )),
             ),
         ))
-        .child(ui::lead(t, s.dictionary.explain.to_owned()));
+        .child(ui::lead(t, s.dictionary.explain.to_owned()))
+        .child(packs::view(main, t));
     if main.dictionary.open {
         screen = screen.child(form(t, main));
     }

@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use murmur_core::refine::RefineKind;
 use murmur_core::session::Event;
-use murmur_core::settings::{SettingKey, Settings, SettingsError, same_accelerator};
+use murmur_core::settings::{
+    DictionaryEntry, SettingKey, Settings, SettingsError, same_accelerator,
+};
 use serde::Serialize;
 
 use crate::adapters::settings_file;
@@ -21,6 +23,8 @@ use crate::task;
 pub enum ApplyError {
     #[error("{0}")]
     Invalid(String),
+    #[error("the dictionary changed since it was displayed")]
+    DictionaryChanged,
     #[error("hotkey: {0}")]
     Hotkey(String),
     #[error("launch at login: {0}")]
@@ -40,7 +44,41 @@ impl From<SettingsError> for ApplyError {
 pub fn update(
     host: &dyn RuntimeHost,
     services: &Arc<App>,
-    requested: Settings,
+    base_dictionary: &[DictionaryEntry],
+    mut requested: Settings,
+) -> Result<Settings, ApplyError> {
+    update_with(host, services, |old| {
+        // A tray change or an earlier UI task must not restore an obsolete dictionary.
+        if requested.dictionary == base_dictionary {
+            requested.dictionary.clone_from(&old.dictionary);
+        } else if old.dictionary != base_dictionary {
+            return Err(ApplyError::DictionaryChanged);
+        }
+        Ok(requested)
+    })
+}
+
+/// Apply exactly the dictionary reviewed on screen. Other settings may have changed meanwhile.
+pub fn replace_dictionary(
+    host: &dyn RuntimeHost,
+    services: &Arc<App>,
+    expected: &[DictionaryEntry],
+    next: Vec<DictionaryEntry>,
+) -> Result<Settings, ApplyError> {
+    update_with(host, services, move |old| {
+        if old.dictionary != expected {
+            return Err(ApplyError::DictionaryChanged);
+        }
+        let mut edited = old.clone();
+        edited.dictionary = next;
+        Ok(edited)
+    })
+}
+
+fn update_with(
+    host: &dyn RuntimeHost,
+    services: &Arc<App>,
+    build: impl FnOnce(&Settings) -> Result<Settings, ApplyError>,
 ) -> Result<Settings, ApplyError> {
     // Updates run one at a time; a second one (a quick double toggle in the UI) waits for the
     // first instead of failing. The section is short: validation, side effects, one file write.
@@ -49,6 +87,7 @@ pub fn update(
         Err(poisoned) => poisoned.into_inner(),
     };
     let old = services.settings();
+    let requested = build(&old)?;
     if let Some(error) = hotkey_clash(&old, &requested) {
         return Err(error);
     }

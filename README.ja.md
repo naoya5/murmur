@@ -343,3 +343,5 @@ Murmur は [MIT ライセンス](LICENSE) です。次のものを同梱、ま�
 音声モデルの GGUF 変換は [sakasegawa](https://huggingface.co/sakasegawa) によるものです。
 Parakeet TDT 0.6B v3 は CC-BY-4.0 で使用しています (帰属: NVIDIA)。全体の一覧はアプリの
 **設定 > このアプリについて** にあります。
+
+「辞書 → 用語集の読み込み・書き出し…」から [Murmur 用語集](docs/dictionary-packs.md) を移せます。追加前に新規・重複・競合を確認でき、既存の単語は上書きされません。

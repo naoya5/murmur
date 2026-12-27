@@ -2745,3 +2745,5 @@ fn recording_settings_model_label_follows_actual_dictation_route_and_readiness()
         assert!(!screen.text().contains("Haas-ja-v1.5 (Core ML)"));
     }
 }
+
+mod dictionary_packs;

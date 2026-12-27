@@ -13,6 +13,7 @@
 
 pub mod annotations;
 pub mod catalog;
+pub mod dictionary_pack;
 pub mod meeting_notes;
 pub mod meeting_prompt;
 pub mod meetings;
