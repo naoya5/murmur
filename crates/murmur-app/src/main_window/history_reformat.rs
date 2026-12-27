@@ -8,8 +8,46 @@ use crate::views::history::reformat::{Choice, CopyPermit, Preview};
 use murmur_runtime::app::App;
 
 impl Main {
+    /// Commit only the consent the user clicked. General settings saves cannot change it.
+    pub(crate) fn write_history_reformat_consent(&mut self, enabled: bool) {
+        if self.history.reformat_saving {
+            return;
+        }
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        self.history.reformat_saving = true;
+        if !enabled {
+            // Don't keep an existing comparison while its explicit opt-out is saving.
+            self.history.reformat.close();
+        }
+        self.run(
+            move || {
+                let result = murmur_runtime::settings_apply::set_history_reformat_enabled(
+                    &services, enabled,
+                );
+                (services, result)
+            },
+            |main, (services, result)| {
+                main.history.reformat_saving = false;
+                let current = services.settings();
+                main.settings.history_reformat_enabled = current.history_reformat_enabled;
+                main.history.reformat.reconcile(
+                    main.snapshot.as_ref().and_then(|s| s.history.as_ref()),
+                    &current,
+                );
+                if result.is_err() {
+                    main.toast(main.t().settings.apply_save);
+                }
+            },
+        );
+    }
+
     pub(crate) fn start_reformat(&mut self, id: &str, choice: Choice) {
-        if self.tab != Tab::History || !self.settings.history_reformat_enabled {
+        if self.tab != Tab::History
+            || self.history.reformat_saving
+            || !self.settings.history_reformat_enabled
+        {
             return;
         }
         let Some(services) = self.services.clone() else {

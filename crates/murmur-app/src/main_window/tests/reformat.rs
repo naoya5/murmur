@@ -322,3 +322,35 @@ fn delayed_notifications_do_not_close_a_current_preview_or_redisplay_a_revoked_o
     assert!(!screen.has("hist-reformat"));
     assert!(screen.rt.state.history.reformat.preview.is_none());
 }
+
+#[test]
+fn delayed_general_settings_writes_cannot_restore_revoked_consent_on_disk_or_in_memory() {
+    use murmur_runtime::{adapters::settings_file, settings_apply};
+    let settings = Settings {
+        onboarding_completed: true,
+        ..Default::default()
+    };
+    let screen = Screen::new("reformat-consent-transaction", settings, &[]);
+    let services = &screen.services;
+    // Reproduce the ordering exactly: a tray/other settings writer takes an enabled
+    // snapshot, the explicit opt-out commits, then the delayed general write commits.
+    settings_apply::set_history_reformat_enabled(services, true).unwrap();
+    let mut stale = (*services.settings()).clone();
+    settings_apply::set_history_reformat_enabled(services, false).unwrap();
+    stale.sounds = !stale.sounds;
+    let saved = settings_apply::update(&SilentHost, services, stale.clone()).unwrap();
+    assert!(!saved.history_reformat_enabled && !services.settings().history_reformat_enabled);
+    assert_eq!(saved.sounds, stale.sounds);
+    let loaded = settings_file::load(&services.paths().settings);
+    assert!(!loaded.settings.history_reformat_enabled);
+    assert_eq!(loaded.settings.sounds, stale.sounds);
+    // Conversely an explicit opt-in cannot be lost when another writer carries an old off bit.
+    settings_apply::set_history_reformat_enabled(services, true).unwrap();
+    settings_apply::update(&SilentHost, services, saved).unwrap();
+    assert!(services.settings().history_reformat_enabled);
+    assert!(
+        settings_file::load(&services.paths().settings)
+            .settings
+            .history_reformat_enabled
+    );
+}

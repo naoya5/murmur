@@ -35,6 +35,8 @@ pub struct State {
     pub expanded: HashSet<String>,
     /// The rows whose text before cleanup or translation is open.
     pub show_before: HashSet<String>,
+    /// The privacy switch has at most one explicit disk write in flight.
+    pub(crate) reformat_saving: bool,
     /// One explicitly opened, read-only reformat preview. Never persisted.
     pub(crate) reformat: reformat::Draft,
     /// The row a retry is running for.
