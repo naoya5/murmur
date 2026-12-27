@@ -24,6 +24,7 @@ use crate::i18n;
 use crate::tests::{Scratch, app_on_scratch};
 
 mod desktop;
+mod meeting_tags;
 mod meetings_clarity;
 #[cfg(target_os = "macos")]
 mod profile_picker;

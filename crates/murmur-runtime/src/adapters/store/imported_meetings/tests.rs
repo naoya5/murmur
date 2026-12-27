@@ -65,7 +65,7 @@ fn append_only_schema_and_same_id_origin_isolation_after_reopen() {
     .unwrap();
     drop(old);
     {
-        let store = Store::open(&path).unwrap();
+        let store = Store::init(Connection::open(&path).unwrap(), &MIGRATIONS[..9]).unwrap();
         assert_eq!(store.list_imports(0, 50).unwrap(), []);
         store
             .insert_import(&summary(id.clone(), 200), &turns())

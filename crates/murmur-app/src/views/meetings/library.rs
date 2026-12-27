@@ -16,7 +16,9 @@ use crate::ui;
 
 #[derive(Default)]
 pub struct Library {
-    query: TextEdit,
+    pub(super) query: TextEdit,
+    pub(super) tags: super::tags::Forms,
+    pub(super) filter: Option<murmur_core::meetings::MeetingTag>,
     generation: u64,
     results: Results,
     pub full: bool,
@@ -48,6 +50,7 @@ impl Library {
         self.clear_handoff();
         self.marker_editor.clear();
         self.removal = Default::default();
+        self.tags.clear();
     }
 
     pub fn invalidate(&mut self) {
@@ -60,6 +63,7 @@ impl Library {
     pub fn clear(&mut self) {
         self.invalidate();
         self.query = TextEdit::default();
+        self.filter = None;
     }
 
     fn accept(&mut self, generation: u64, result: Result<Vec<SearchHit>, ()>) {
@@ -114,7 +118,12 @@ impl Main {
     pub fn search_meetings(&mut self) {
         self.library.invalidate();
         let query = self.library.query.text.trim().to_owned();
-        if query.is_empty() || !self.shows_meetings_tab() || self.pending_meeting_removal {
+        let filter = self.library.filter.clone();
+        if (query.is_empty() && filter.is_none())
+            || !self.shows_meetings_tab()
+            || self.meeting_records_hidden
+            || self.pending_meeting_removal
+        {
             return;
         }
         let Some(meetings) = self.meetings().cloned() else {
@@ -124,7 +133,13 @@ impl Main {
         self.library.results = Results::Pending;
         let epoch = meetings.content_epoch();
         self.run(
-            move || meetings.search(&query).map_err(|_| ()),
+            move || {
+                match filter {
+                    Some(tag) => meetings.filter_recording_tag(&tag),
+                    None => meetings.search(&query),
+                }
+                .map_err(|_| ())
+            },
             move |main, result| {
                 if !main.pending_meeting_removal
                     && main.meetings().is_some_and(|m| m.content_epoch() == epoch)
@@ -144,7 +159,10 @@ pub fn search_bar(main: &Main, t: Tokens) -> El {
         .width(Some(220.0))
         .clear_button()
         .on_edit(|main: &mut Main| &mut main.library.query)
-        .on_change(|main: &mut Main, _| main.library.invalidate())
+        .on_change(|main: &mut Main, _| {
+            main.library.filter = None;
+            main.library.invalidate();
+        })
         .on_key(|main: &mut Main, event, _| {
             if event.key == Key::Escape && main.library.active() {
                 main.library.clear();

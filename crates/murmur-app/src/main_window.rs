@@ -1019,7 +1019,7 @@ impl Main {
         self.toasts.clear();
         self.set_tab(Tab::Meetings);
         self.meeting_records_hidden = true;
-        self.library.clear_private_forms();
+        self.library.clear();
         self.meetings_changed();
         if let Some(handle) = self.handle() {
             handle.open();

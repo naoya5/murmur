@@ -18,6 +18,7 @@ pub use library::Library;
 mod markers;
 mod notes;
 mod removal;
+mod tags;
 
 mod handoff;
 
@@ -499,6 +500,7 @@ fn records(main: &Main, t: Tokens, snapshot: &Snapshot, view: &crate::views::Mee
         .gap(space::S2)
         .child(ui::section_header(t, s.meetings.list_title))
         .child(library::search_bar(main, t))
+        .child(tags::filter(main, t))
         .child(list);
     let mut body = row()
         .key("meetings-body")
@@ -848,6 +850,7 @@ fn detail_pane(
                         )),
                 )
                 .child(handoff::panel(main, t, summary, snapshot.state))
+                .child(tags::editor(main, t, summary))
                 .child(actions)
                 .child(active::review_memo(main, t, &id))
                 .child(markers::review(main, t, detail))
