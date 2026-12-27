@@ -11,7 +11,7 @@ pub enum TagAction {
 }
 
 impl Meetings {
-    pub fn recording_tag_page(&self, offset: u32) -> Result<Vec<MeetingTag>, StoreError> {
+    pub fn recording_tag_page(&self, offset: u32) -> Result<Vec<(MeetingTag, i64)>, StoreError> {
         let inner = self.lock();
         if !inner.enabled || !inner.machine.state().accepts_start() {
             return Ok(vec![]);

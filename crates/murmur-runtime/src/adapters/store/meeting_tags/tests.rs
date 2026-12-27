@@ -132,7 +132,10 @@ fn compare_and_change_is_bounded_literal_and_cascades_on_delete() {
         db.change_recording_tag("new", 0, &[], &tag("project %_"), true, 0)
             .unwrap()
     );
-    assert_eq!(db.recording_tag_page(0, 6, 0).unwrap(), vec![first.clone()]);
+    assert_eq!(
+        db.recording_tag_page(0, 6, 0).unwrap(),
+        vec![(first.clone(), 20)]
+    );
     assert!(db.by_recording_tag(&tag("%_"), 0).unwrap().is_empty());
     assert_eq!(
         db.by_recording_tag(&first, 0)

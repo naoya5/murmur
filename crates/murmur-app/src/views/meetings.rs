@@ -473,7 +473,11 @@ fn records(main: &Main, t: Tokens, snapshot: &Snapshot, view: &crate::views::Mee
             |main: &mut Main| main.meeting_records_hidden = false,
         );
     }
-    let records = main.library.rows(snapshot);
+    let records = main.library.rows(
+        snapshot,
+        main.meetings().map(|m| m.content_epoch()),
+        chrono::Utc::now().timestamp_millis(),
+    );
     let selected = records.iter().find_map(|(summary, _)| {
         (snapshot.selected.as_deref() == Some(summary.id.as_str())).then_some(*summary)
     });

@@ -98,15 +98,19 @@ impl Store {
         offset: u32,
         limit: u32,
         cutoff: i64,
-    ) -> Result<Vec<MeetingTag>, StoreError> {
+    ) -> Result<Vec<(MeetingTag, i64)>, StoreError> {
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(
-            "SELECT min(t.label COLLATE BINARY) FROM meeting_tags t JOIN meetings m ON m.id=t.meeting_id
+            "SELECT min(t.label COLLATE BINARY),max(m.started_at_ms) FROM meeting_tags t JOIN meetings m ON m.id=t.meeting_id
              WHERE m.state IN ('ready','partial') AND m.started_at_ms>=?1
              GROUP BY t.label ORDER BY t.label LIMIT ?2 OFFSET ?3")?;
-        stmt.query_map(params![cutoff, limit, offset], parse)?
-            .map(|row| row?)
-            .collect()
+        stmt.query_map(params![cutoff, limit, offset], |row| {
+            let label = parse(row)?;
+            let newest = row.get(1)?;
+            Ok(label.map(|tag| (tag, newest)))
+        })?
+        .map(|row| row?)
+        .collect()
     }
 }
 
