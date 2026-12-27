@@ -227,7 +227,11 @@ pub fn dashboard(
     }
 
     let per_minute = |amount: u64, ms: u64| -> Option<f64> {
-        (ms > 0).then(|| amount as f64 / (ms as f64 / 60_000.0))
+        if ms == 0 {
+            None
+        } else {
+            Some(amount as f64 / (ms as f64 / 60_000.0))
+        }
     };
     let sessions_on = |day: i32| by_day.get(&day).map_or(0, |d| d.sessions);
     let point = |day: i32| {
