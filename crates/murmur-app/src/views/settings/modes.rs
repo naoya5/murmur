@@ -4,6 +4,7 @@ use murmur_core::{
     settings::{DictationStyle, ModeError, NamedDictationMode},
     text::{FormatOptions, format},
 };
+use murmur_runtime::settings_apply::ModeChange;
 use rune::{El, TextEdit, col, row, text};
 use rune_kit::TextInput;
 
@@ -18,6 +19,7 @@ pub(super) struct Editor {
     draft: Option<Draft>,
     name_input: TextEdit,
     confirm_remove: Option<u64>,
+    busy: bool,
 }
 
 #[derive(Default)]
@@ -33,6 +35,9 @@ const STYLES: [DictationStyle; 3] = [
 ];
 
 fn begin(main: &mut Main, mode: Option<&NamedDictationMode>) {
+    if main.settings_ui.modes.busy {
+        return;
+    }
     let mut draft = Draft::default();
     let mut name_input = TextEdit::default();
     if let Some(mode) = mode {
@@ -44,10 +49,32 @@ fn begin(main: &mut Main, mode: Option<&NamedDictationMode>) {
         draft: Some(draft),
         name_input,
         confirm_remove: None,
+        busy: false,
     };
 }
 
+/// Only one submitted operation is outstanding. The durable catalog stays visible until the
+/// worker confirms success, so the new ID cannot be selected or edited before it exists.
+fn submit(main: &mut Main, change: ModeChange) {
+    if main.settings_ui.modes.busy {
+        return;
+    }
+    main.settings_ui.open = None;
+    main.settings_ui.modes.busy = true;
+    let reset_editor = !matches!(&change, ModeChange::Select(_));
+    let expected = main.settings().dictation_modes.clone();
+    main.write_mode_change(expected, change, move |main, saved| {
+        main.settings_ui.modes.busy = false;
+        if saved && reset_editor {
+            main.settings_ui.modes = Editor::default();
+        }
+    });
+}
+
 fn save(main: &mut Main) {
+    if main.settings_ui.modes.busy {
+        return;
+    }
     let Some(draft) = &main.settings_ui.modes.draft else {
         return;
     };
@@ -56,8 +83,7 @@ fn save(main: &mut Main) {
         main.settings_ui.modes.name_input.text.clone(),
         draft.style,
     );
-    let mut modes = main.settings().dictation_modes.clone();
-    if let Err(error) = modes.save_mode(id, &name, style) {
+    if let Err(error) = main.settings().dictation_modes.check_edit(id, &name) {
         let words = main.t().modes();
         main.toast(match error {
             ModeError::Name => words.invalid_name,
@@ -67,8 +93,7 @@ fn save(main: &mut Main) {
         });
         return;
     }
-    main.settings_ui.modes.draft = None;
-    main.save(move |settings| settings.dictation_modes = modes);
+    submit(main, ModeChange::Save { id, name, style });
 }
 
 fn form(main: &Main, t: Tokens, draft: &Draft) -> El {
@@ -90,10 +115,12 @@ fn form(main: &Main, t: Tokens, draft: &Draft) -> El {
         },
         &[],
     );
+    let busy = main.settings_ui.modes.busy;
     let name = TextInput::new(&main.settings_ui.modes.name_input)
         .label(words.name)
         .placeholder(words.example)
         .width(None)
+        .disabled(busy)
         .on_edit(|main: &mut Main| &mut main.settings_ui.modes.name_input)
         .on_submit(|main: &mut Main, _| save(main))
         .build(&main.kit())
@@ -111,9 +138,11 @@ fn form(main: &Main, t: Tokens, draft: &Draft) -> El {
             profile.style,
             &profile.styles,
             draft.style as usize,
-            false,
+            busy,
             |m: &mut Main, i| {
-                if let (Some(d), Some(style)) = (&mut m.settings_ui.modes.draft, STYLES.get(i)) {
+                if !m.settings_ui.modes.busy
+                    && let (Some(d), Some(style)) = (&mut m.settings_ui.modes.draft, STYLES.get(i))
+                {
                     d.style = *style;
                 }
             },
@@ -130,7 +159,7 @@ fn form(main: &Main, t: Tokens, draft: &Draft) -> El {
                     "settings-mode-save",
                     common.save,
                     true,
-                    false,
+                    busy,
                     save,
                 ))
                 .child(ui::button(
@@ -138,8 +167,12 @@ fn form(main: &Main, t: Tokens, draft: &Draft) -> El {
                     "settings-mode-cancel",
                     common.cancel,
                     false,
-                    false,
-                    |m: &mut Main| m.settings_ui.modes.draft = None,
+                    busy,
+                    |m: &mut Main| {
+                        if !m.settings_ui.modes.busy {
+                            m.settings_ui.modes.draft = None;
+                        }
+                    },
                 )),
         )
 }
@@ -149,6 +182,7 @@ pub(super) fn panel(main: &Main, t: Tokens) -> El {
     let words = main.t().modes();
     let common = main.t().common;
     let modes = &main.settings().dictation_modes;
+    let busy = main.settings_ui.modes.busy;
     let ids: Vec<_> = std::iter::once(None)
         .chain(modes.entries.iter().map(|m| Some(m.id)))
         .collect();
@@ -171,14 +205,16 @@ pub(super) fn panel(main: &Main, t: Tokens) -> El {
         &options,
         selected,
         main.settings_ui.open == Some(KEY),
-        modes.entries.is_empty(),
+        busy || modes.entries.is_empty(),
         |m: &mut Main| {
-            m.settings_ui.open = (m.settings_ui.open != Some(KEY)).then_some(KEY);
+            if !m.settings_ui.modes.busy {
+                m.settings_ui.open = (m.settings_ui.open != Some(KEY)).then_some(KEY);
+            }
         },
         move |m: &mut Main, index| {
             m.settings_ui.open = None;
             if let Some(id) = ids.get(index).copied() {
-                m.save(move |settings| settings.dictation_modes.select(id));
+                submit(m, ModeChange::Select(id));
             }
         },
     );
@@ -190,6 +226,9 @@ pub(super) fn panel(main: &Main, t: Tokens) -> El {
         Some(words.hint),
         picker,
     )];
+    if busy {
+        rows.push(ui::hint(t, words.saving));
+    }
     let styles = main.t().profiles().styles;
     for mode in &modes.entries {
         let id = mode.id;
@@ -202,10 +241,11 @@ pub(super) fn panel(main: &Main, t: Tokens) -> El {
                     format!("mode-confirm-{id}"),
                     words.confirm_remove,
                     false,
-                    false,
+                    busy,
                     move |m: &mut Main| {
-                        m.settings_ui.modes = Editor::default();
-                        m.save(move |settings| settings.dictation_modes.remove(id));
+                        if m.settings_ui.modes.confirm_remove == Some(id) {
+                            submit(m, ModeChange::Remove(id));
+                        }
                     },
                 ))
                 .child(ui::button(
@@ -213,8 +253,12 @@ pub(super) fn panel(main: &Main, t: Tokens) -> El {
                     format!("mode-keep-{id}"),
                     common.cancel,
                     false,
-                    false,
-                    |m: &mut Main| m.settings_ui.modes.confirm_remove = None,
+                    busy,
+                    |m: &mut Main| {
+                        if !m.settings_ui.modes.busy {
+                            m.settings_ui.modes.confirm_remove = None;
+                        }
+                    },
                 ))
         } else {
             row()
@@ -226,7 +270,7 @@ pub(super) fn panel(main: &Main, t: Tokens) -> El {
                         format!("mode-edit-{id}"),
                         common.edit,
                         false,
-                        false,
+                        busy,
                         move |m: &mut Main| {
                             let found = m
                                 .settings()
@@ -248,10 +292,12 @@ pub(super) fn panel(main: &Main, t: Tokens) -> El {
                         format!("mode-remove-{id}"),
                         common.delete,
                         false,
-                        false,
+                        busy,
                         move |m: &mut Main| {
-                            m.settings_ui.modes.draft = None;
-                            m.settings_ui.modes.confirm_remove = Some(id);
+                            if !m.settings_ui.modes.busy {
+                                m.settings_ui.modes.draft = None;
+                                m.settings_ui.modes.confirm_remove = Some(id);
+                            }
                         },
                     )
                     .label(format!("{}: {}", common.delete, mode.name)),
@@ -276,7 +322,7 @@ pub(super) fn panel(main: &Main, t: Tokens) -> El {
             "settings-mode-new",
             words.new,
             false,
-            false,
+            busy,
             |m: &mut Main| begin(m, None),
         )));
     }

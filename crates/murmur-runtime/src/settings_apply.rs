@@ -16,6 +16,9 @@ use crate::app::App;
 use crate::host::RuntimeHost;
 use crate::task;
 
+mod modes;
+pub use modes::{ModeChange, ModeSaveError, edit_dictation_modes};
+
 #[derive(Debug, thiserror::Error, Serialize)]
 #[serde(tag = "kind", content = "message", rename_all = "snake_case")]
 pub enum ApplyError {
@@ -54,6 +57,9 @@ pub fn update(
     }
     requested.validate()?;
     let mut next = requested;
+    // Named modes are edited through the field-scoped transaction, never by a whole
+    // settings snapshot from an unrelated control or the tray. Do not restore stale modes.
+    next.dictation_modes.clone_from(&old.dictation_modes);
     // Re-enabling Meetings must not silently resume foreground-app sampling.
     if !next.meetings_enabled {
         next.meeting_app_suggestions = false;
