@@ -108,7 +108,7 @@ impl Watcher {
                 {
                     watcher
                         .main
-                        .update(|main, _| main.open_meeting_suggestion());
+                        .update(|main, tx| main.open_meeting_suggestion(tx));
                 }
             });
         });

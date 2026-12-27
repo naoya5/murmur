@@ -97,7 +97,8 @@ impl Edge {
                         value: None,
                         expanded: false,
                         send: Box::new(move |stamp, cmd| {
-                            main_window.update(move |main, _| main.edge_meeting_action(stamp, cmd));
+                            main_window
+                                .update(move |main, tx| main.edge_meeting_action(stamp, cmd, tx));
                         }),
                     },
                 )
