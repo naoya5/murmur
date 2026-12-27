@@ -144,3 +144,85 @@ fn invalid_special_and_oversized_inputs_never_change_the_dictionary() {
         assert_eq!(files::read(&good).unwrap().len(), 1);
     }
 }
+
+#[test]
+fn a_save_panel_cannot_export_stale_or_uncommitted_words() {
+    let old = entry("initial", "Unshared", DictionaryScope::En);
+    let kept = entry("keep", "Keep", DictionaryScope::Ja);
+    let mut s = Screen::new(
+        "pack-stale-export",
+        Settings {
+            dictionary: vec![old.clone(), kept.clone()],
+            ui_language: UiLanguage::En,
+            onboarding_completed: true,
+            ..Settings::default()
+        },
+        &[],
+    );
+    s.press("nav-dictionary");
+    s.press("pack-open");
+    s.press("pack-export");
+    // Persist a deletion, but do not let the old window receive its change notification.
+    let expected = s.services.settings().dictionary.clone();
+    murmur_runtime::settings_apply::replace_dictionary(
+        &*s._host,
+        &s.services,
+        &expected,
+        vec![kept.clone()],
+    )
+    .unwrap();
+    assert_eq!(s.rt.state.settings().dictionary, expected);
+    let blocked = s._scratch.path().join("stale.murmurwords");
+    s.rt.resolve_file_dialog(Some(blocked.clone())).unwrap();
+    s.settle();
+    assert!(!blocked.exists());
+    assert_eq!(
+        s.rt.state.settings().dictionary.as_slice(),
+        std::slice::from_ref(&kept)
+    );
+    assert!(s.text().contains(i18n::EN.dictionary.pack_export_changed));
+
+    // A window can also contain an optimistic change that never reached the settings file.
+    s.update(|m| {
+        let mut optimistic = m.settings().clone();
+        optimistic.dictionary.push(old.clone());
+        m.settings_changed(&optimistic);
+    });
+    s.press("pack-export");
+    let unsaved = s._scratch.path().join("unsaved.murmurwords");
+    s.rt.resolve_file_dialog(Some(unsaved.clone())).unwrap();
+    s.settle();
+    assert!(!unsaved.exists());
+    assert_eq!(
+        s.services.settings().dictionary.as_slice(),
+        std::slice::from_ref(&kept)
+    );
+
+    // Even if a notification arrives before chooser completion, the authorized snapshot
+    // cannot silently change to a different dictionary.
+    s.press("pack-export");
+    let current = s.services.settings();
+    let added = entry("new", "Do not silently add", DictionaryScope::Both);
+    let updated = murmur_runtime::settings_apply::replace_dictionary(
+        &*s._host,
+        &s.services,
+        &current.dictionary,
+        vec![kept.clone(), added.clone()],
+    )
+    .unwrap();
+    s.update(|m| m.settings_changed(&updated));
+    let changed = s._scratch.path().join("changed.murmurwords");
+    s.rt.resolve_file_dialog(Some(changed.clone())).unwrap();
+    s.settle();
+    assert!(!changed.exists());
+
+    // A fresh, explicit Export after reviewing the new list succeeds.
+    s.press("pack-export");
+    let valid = s._scratch.path().join("valid.murmurwords");
+    s.rt.resolve_file_dialog(Some(valid.clone())).unwrap();
+    s.settle();
+    let terms = files::read(&valid).unwrap();
+    assert_eq!(terms.len(), 2);
+    assert_eq!(terms[0].written, kept.written);
+    assert_eq!(terms[1].written, added.written);
+}

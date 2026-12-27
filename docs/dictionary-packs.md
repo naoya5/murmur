@@ -10,6 +10,9 @@ application profiles or accounts.
   in this running window. Entries subsequently edited, removed, or separately added stay as-is.
 - **Export all words…** asks where to write the entire dictionary, not just visible search
   results. Pick a new filename; even a confirmed replacement in the OS panel is refused.
+  If the dictionary changes or contains an unsaved edit while the Save panel is open, no file
+  is created. Review the current words and choose Export again. The exported copy contains
+  the committed vocabulary at the confirmed export's snapshot; later edits cannot revoke it.
   Files are not encrypted. A shared or synced destination shares the vocabulary you export.
 
 ## File format

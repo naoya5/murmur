@@ -93,6 +93,7 @@ fn import(main: &mut Main, tx: &mut Tx) {
 
 fn export(main: &mut Main, tx: &mut Tx) {
     let w = main.t().dictionary;
+    let expected = main.settings().dictionary.clone();
     let state = &mut main.dictionary.packs;
     if state.busy || !state.shown || main.dictionary.open {
         return;
@@ -120,17 +121,19 @@ fn export(main: &mut Main, tx: &mut Tx) {
                 return;
             }
         };
-        let entries = main.settings().dictionary.clone();
-        main.run(
-            move || files::export(&path, &entries),
-            |main, result| {
-                main.dictionary.packs.busy = false;
-                match result {
-                    Ok(()) => main.toast(main.t().common.saved),
-                    Err(e) => error(main, e),
-                }
-            },
-        );
+        if expected != main.settings().dictionary {
+            main.dictionary.packs.busy = false;
+            main.toast(main.t().dictionary.pack_export_changed);
+            return;
+        }
+        main.export_reviewed_dictionary(expected, path, |main, result| {
+            main.dictionary.packs.busy = false;
+            match result {
+                Ok(()) => main.toast(main.t().common.saved),
+                Err(Error::Changed) => main.toast(main.t().dictionary.pack_export_changed),
+                Err(e) => error(main, e),
+            }
+        });
     });
 }
 

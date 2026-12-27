@@ -677,6 +677,35 @@ impl Main {
         );
     }
 
+    /// Export only the exact authorized, committed dictionary, not the cached UI settings.
+    pub(crate) fn export_reviewed_dictionary(
+        &mut self,
+        expected: Vec<DictionaryEntry>,
+        path: std::path::PathBuf,
+        done: impl FnOnce(&mut Main, Result<(), murmur_core::dictionary_pack::Error>) + Send + 'static,
+    ) {
+        let Some(services) = self.services.clone() else {
+            done(self, Err(murmur_core::dictionary_pack::Error::File));
+            return;
+        };
+        self.run(
+            move || {
+                let result =
+                    settings_apply::export_reviewed_dictionary(&services, &expected, &path);
+                (services, result)
+            },
+            move |main, (services, result)| {
+                if result == Err(murmur_core::dictionary_pack::Error::Changed) {
+                    // Refresh just the dictionary. Do not roll back unrelated pending UI settings.
+                    main.settings
+                        .dictionary
+                        .clone_from(&services.settings().dictionary);
+                }
+                done(main, result);
+            },
+        );
+    }
+
     /// Runs `job` off the UI thread and applies its result. Without a window handle (a headless
     /// window with no event loop) the job runs here, so the next frame reads its result.
     pub fn run<R: Send + 'static>(

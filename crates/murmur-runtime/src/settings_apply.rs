@@ -75,6 +75,30 @@ pub fn replace_dictionary(
     })
 }
 
+/// A Save answer authorizes exactly the displayed vocabulary snapshot. Take it from the
+/// published settings under the same lock as writes, not a window's optimistic/stale cache.
+/// The lock ends before writing the destination (which might be a slow or synced filesystem).
+pub fn export_reviewed_dictionary(
+    services: &Arc<App>,
+    expected: &[DictionaryEntry],
+    path: &std::path::Path,
+) -> Result<(), murmur_core::dictionary_pack::Error> {
+    use murmur_core::dictionary_pack::Error;
+
+    let committed = {
+        let _update = match services.settings_update.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let current = services.settings();
+        if current.dictionary != expected {
+            return Err(Error::Changed);
+        }
+        current
+    };
+    crate::adapters::dictionary_pack::export(path, &committed.dictionary)
+}
+
 fn update_with(
     host: &dyn RuntimeHost,
     services: &Arc<App>,
