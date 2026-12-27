@@ -2115,7 +2115,7 @@ fn edge_decisions_open_only_the_current_meeting_and_require_confirmation() {
                 ConfirmAction::StopMeeting(stamp.generation),
             ),
         ] {
-            screen.update(|main| main.open_edge_sheet(stamp, sheet));
+            screen.update_tx(|main, tx| main.open_edge_sheet(stamp, sheet, tx));
             assert!(screen.has(key));
             assert!(screen.rt.state.meeting_records_hidden);
             assert!(!screen.text().contains("the local side"));
@@ -2131,7 +2131,7 @@ fn edge_decisions_open_only_the_current_meeting_and_require_confirmation() {
                     .is_none()
             );
             // Accepting a stale sheet cannot start or stop a new capture.
-            screen.update(|main| main.open_edge_sheet(stamp, sheet));
+            screen.update_tx(|main, tx| main.open_edge_sheet(stamp, sheet, tx));
             for _ in 0..4 {
                 if screen
                     .rt
