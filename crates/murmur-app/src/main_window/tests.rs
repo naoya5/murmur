@@ -24,7 +24,6 @@ use crate::i18n;
 use crate::tests::{Scratch, app_on_scratch};
 
 mod desktop;
-mod named_modes;
 
 /// The runtime port, with no shell behind it: every notification and window operation is a no-op.
 struct SilentHost;
@@ -931,6 +930,8 @@ fn settings_renders_in_both_languages_and_a_toggle_saves() {
     );
     assert!(screen.has("settings-refine-lists"), "and its plans appear");
 }
+
+mod named_modes;
 
 #[test]
 fn app_profile_settings_add_validate_toggle_and_remove_through_rune() {
