@@ -9,6 +9,9 @@
 //!        in `crates/murmur-runtime/src/settings_apply.rs`; the UI edits them in
 //!        `crates/murmur-app/src/views/settings.rs`.
 
+mod dictation_modes;
+pub use dictation_modes::{DictationModes, ModeError, NamedDictationMode};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -268,6 +271,7 @@ pub struct Settings {
     pub dictionary: Vec<DictionaryEntry>,
     pub dictation_profiles_enabled: bool,
     pub dictation_profiles: Vec<AppDictationProfile>,
+    pub dictation_modes: DictationModes,
     pub typing_wpm_en: u32,
     pub typing_cpm_ja: u32,
     pub history_retention: HistoryRetention,
@@ -341,6 +345,7 @@ impl Default for Settings {
             dictionary: Vec::new(),
             dictation_profiles_enabled: false,
             dictation_profiles: Vec::new(),
+            dictation_modes: DictationModes::default(),
             typing_wpm_en: 40,
             typing_cpm_ja: 80,
             history_retention: HistoryRetention::Forever,
@@ -384,6 +389,7 @@ pub enum SettingKey {
     Dictionary,
     DictationProfilesEnabled,
     DictationProfiles,
+    DictationModes,
     TypingWpmEn,
     TypingCpmJa,
     HistoryRetention,
@@ -476,6 +482,7 @@ impl Settings {
             dictionary,
             dictation_profiles_enabled,
             dictation_profiles,
+            dictation_modes,
             typing_wpm_en,
             typing_cpm_ja,
             history_retention,
@@ -532,6 +539,10 @@ impl Settings {
         check(
             *dictation_profiles != new.dictation_profiles,
             SettingKey::DictationProfiles,
+        );
+        check(
+            *dictation_modes != new.dictation_modes,
+            SettingKey::DictationModes,
         );
         check(*typing_wpm_en != new.typing_wpm_en, SettingKey::TypingWpmEn);
         check(*typing_cpm_ja != new.typing_cpm_ja, SettingKey::TypingCpmJa);
@@ -669,6 +680,9 @@ impl Settings {
             if entry.written.trim().is_empty() {
                 return invalid(SettingKey::Dictionary, "written form is empty");
             }
+        }
+        if !self.dictation_modes.valid() {
+            return invalid(SettingKey::DictationModes, "invalid mode list or selection");
         }
         if self.dictation_profiles.len() > MAX_DICTATION_PROFILES {
             return invalid(SettingKey::DictationProfiles, "too many profiles");
