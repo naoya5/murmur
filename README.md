@@ -154,6 +154,19 @@ English and alternate-language routing remain independent. See the
 
 ## Experimental features
 
+### Custom dictation modes
+
+In **Settings → Output → Custom dictation modes**, choose **New mode**, name it (for example
+"Development" or "Mail"), pick Plain, Casual or Polished and compare the example. Saving does
+not activate it. Choose the name under **Active mode** to use it starting with the next
+dictation. Edit or delete it here; deleting the selected mode returns to **Automatic**.
+
+A named mode overrides app profiles and uses deterministic text rules on the recognized text,
+without AI cleanup or a new model. The recognizer can already have omitted words. Translation,
+screen annotations and Meetings are unchanged. The foreground PID at recording start is used
+only to guard pasting; if the target is unknown or no longer in front, Murmur copies instead.
+Choose **Automatic** (the default) to restore the app-specific and general settings.
+
 ### App dictation profiles
 
 In **Settings → Output → App dictation profiles**, enable profiles and enter an app's exact
