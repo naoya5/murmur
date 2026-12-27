@@ -651,61 +651,6 @@ impl Main {
         );
     }
 
-    /// A pack is visible as saved (and undoable) only after the constrained write succeeds.
-    pub(crate) fn write_reviewed_dictionary(
-        &mut self,
-        expected: Vec<DictionaryEntry>,
-        next: Vec<DictionaryEntry>,
-        done: impl FnOnce(&mut Main, bool) + Send + 'static,
-    ) {
-        let (Some(services), Some(host)) = (self.services.clone(), self.host()) else {
-            done(self, false);
-            return;
-        };
-        self.run(
-            move || {
-                let result = settings_apply::replace_dictionary(&*host, &services, &expected, next);
-                (services, result)
-            },
-            move |main, (services, result)| {
-                main.settings_changed(&services.settings());
-                if let Err(error) = &result {
-                    main.toast(apply_error_text(error, main.t()));
-                }
-                done(main, result.is_ok());
-            },
-        );
-    }
-
-    /// Export only the exact authorized, committed dictionary, not the cached UI settings.
-    pub(crate) fn export_reviewed_dictionary(
-        &mut self,
-        expected: Vec<DictionaryEntry>,
-        path: std::path::PathBuf,
-        done: impl FnOnce(&mut Main, Result<(), murmur_core::dictionary_pack::Error>) + Send + 'static,
-    ) {
-        let Some(services) = self.services.clone() else {
-            done(self, Err(murmur_core::dictionary_pack::Error::File));
-            return;
-        };
-        self.run(
-            move || {
-                let result =
-                    settings_apply::export_reviewed_dictionary(&services, &expected, &path);
-                (services, result)
-            },
-            move |main, (services, result)| {
-                if result == Err(murmur_core::dictionary_pack::Error::Changed) {
-                    // Refresh just the dictionary. Do not roll back unrelated pending UI settings.
-                    main.settings
-                        .dictionary
-                        .clone_from(&services.settings().dictionary);
-                }
-                done(main, result);
-            },
-        );
-    }
-
     /// Runs `job` off the UI thread and applies its result. Without a window handle (a headless
     /// window with no event loop) the job runs here, so the next frame reads its result.
     pub fn run<R: Send + 'static>(
@@ -1432,6 +1377,64 @@ impl Main {
             return self.strings.models.error_disk.to_owned();
         }
         format!("{} {message}", self.strings.models.error_generic)
+    }
+
+    /// A pack is visible as saved (and undoable) only after the constrained write succeeds.
+    pub(crate) fn write_reviewed_dictionary(
+        &mut self,
+        expected: Vec<DictionaryEntry>,
+        next: Vec<DictionaryEntry>,
+        done: impl FnOnce(&mut Main, bool) + Send + 'static,
+    ) {
+        let (Some(services), Some(host)) = (self.services.clone(), self.host()) else {
+            done(self, false);
+            return;
+        };
+        self.run(
+            move || {
+                let result = settings_apply::replace_dictionary(&*host, &services, &expected, next);
+                (services, result)
+            },
+            move |main, (services, result)| {
+                // Update only the dictionary; do not overwrite unrelated pending controls.
+                main.settings
+                    .dictionary
+                    .clone_from(&services.settings().dictionary);
+                if let Err(error) = &result {
+                    main.toast(apply_error_text(error, main.t()));
+                }
+                done(main, result.is_ok());
+            },
+        );
+    }
+
+    /// Export only the exact authorized, committed dictionary, not the cached UI settings.
+    pub(crate) fn export_reviewed_dictionary(
+        &mut self,
+        expected: Vec<DictionaryEntry>,
+        path: std::path::PathBuf,
+        done: impl FnOnce(&mut Main, Result<(), murmur_core::dictionary_pack::Error>) + Send + 'static,
+    ) {
+        let Some(services) = self.services.clone() else {
+            done(self, Err(murmur_core::dictionary_pack::Error::File));
+            return;
+        };
+        self.run(
+            move || {
+                let result =
+                    settings_apply::export_reviewed_dictionary(&services, &expected, &path);
+                (services, result)
+            },
+            move |main, (services, result)| {
+                if result == Err(murmur_core::dictionary_pack::Error::Changed) {
+                    // Refresh just the dictionary. Do not roll back unrelated pending UI settings.
+                    main.settings
+                        .dictionary
+                        .clone_from(&services.settings().dictionary);
+                }
+                done(main, result);
+            },
+        );
     }
 
     /// Deletes one dictionary entry and saves the list.
