@@ -2430,30 +2430,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_short_recording_discards_partials_and_runs_whole() {
-        let _serial = serial();
-        let inference = Inference::spawn(engines, vads);
-        let rate = 16_000;
-        let mut pcm = vec![0.0; 20 * rate];
-        pcm[rate..5 * rate].fill(0.5);
-        pcm[8 * rate..19 * rate].fill(0.5);
-        let id = StreamId(8);
-        inference.stream_start(
-            id,
-            stream_request(catalog::DEFAULT_JA_MODEL, CancelToken::new()),
-        );
-        push_all(&inference, id, &pcm);
-        let out = rt()
-            .block_on(inference.stream_finish(id, request(pcm, catalog::DEFAULT_JA_MODEL)))
-            .unwrap();
-        assert_eq!(out.raw.unwrap().text, "w320000");
-    }
-
-    /// Wave 1: a short recording never re-runs the whole-buffer Silero pass at stop. The stream's
-    /// own detection proved speech and the plan fits one chunk, so the stop is the recognition
-    /// alone.
-    #[test]
-    fn short_stream_finish_does_not_rerun_the_offline_vad() {
+    fn short_stream_finish_transcribes_the_whole_buffer_without_rerunning_vad() {
         let _serial = serial();
         let inference = Inference::spawn(engines, vads);
         let rate = 16_000;

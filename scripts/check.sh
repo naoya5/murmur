@@ -7,7 +7,7 @@
 #   3. cargo test --workspace
 #   4. bash scripts/guardrails.sh
 #
-# It never builds llama.cpp. The sidecar is its own Cargo workspace
+# By default it does not build llama.cpp. The sidecar is its own Cargo workspace
 # (`crates/murmur-llm/Cargo.toml`), and its checks are the slow ones, so they run only when asked.
 # Bundling needs the built sidecar, not checked: that is `scripts/build-sidecar.sh`.
 #
@@ -25,7 +25,6 @@ cd "$root"
 WANT_SIDECAR=0
 
 usage() {
-  # The header comment, from the line after the shebang up to the `set` line.
   awk 'NR == 1 { next } /^set -euo/ { exit } { sub(/^# ?/, ""); print }' "$0"
 }
 
@@ -56,8 +55,6 @@ step 'cargo clippy --workspace --all-targets -- -D warnings'
 cargo clippy --workspace --all-targets -- -D warnings
 
 step 'cargo test --workspace'
-# The tests that need the speech models are #[ignore]d, so this runs without them. See
-# CONTRIBUTING.md for those.
 cargo test --workspace
 
 step 'scripts/guardrails.sh'

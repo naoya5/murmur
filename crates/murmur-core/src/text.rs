@@ -603,8 +603,6 @@ mod tests {
         }
     }
 
-    // --- is_cjk_char / is_cjk_punct ---
-
     #[test]
     fn cjk_classes() {
         for c in ['あ', 'ア', '漢', '々', 'ｱ', 'ー'] {
@@ -622,6 +620,13 @@ mod tests {
     }
 
     // --- is_hallucination ---
+
+    #[test]
+    fn hallucination_constants_are_normalized() {
+        for &phrase in HALLUCINATIONS {
+            assert_eq!(phrase_core(phrase), phrase);
+        }
+    }
 
     #[test]
     fn hallucination_phrases_match_after_normalization() {
@@ -662,8 +667,6 @@ mod tests {
         }
     }
 
-    // --- English fillers ---
-
     #[test]
     fn english_fillers_with_commas() {
         assert_eq!(en("Um, hello there."), "Hello there.");
@@ -695,8 +698,6 @@ mod tests {
         };
         assert_eq!(format("um, hello", Language::En, &opts, &[]), "Um, hello.");
     }
-
-    // --- Japanese fillers ---
 
     #[test]
     fn japanese_fillers_between_punctuation() {
@@ -791,8 +792,6 @@ mod tests {
         );
     }
 
-    // --- final punctuation ---
-
     #[test]
     fn final_punctuation_on() {
         assert_eq!(en("hello"), "Hello.");
@@ -878,7 +877,6 @@ mod tests {
 
     #[test]
     fn dictionary_longest_reading_first() {
-        // "cloud code" (10 chars) wins over "cloud" (5 chars).
         assert_eq!(
             format("cloud code and cloud", Language::En, &ALL, &dict()),
             "Claude Code and Claude."
@@ -944,8 +942,6 @@ mod tests {
         assert_eq!(format("x marks", Language::En, &ALL, &blank), "X marks.");
     }
 
-    // --- realistic samples ---
-
     #[test]
     fn realistic_japanese_haas_output() {
         let raw = "えーと、今日 は Claude Code で 新しい 機能 を 実装しました 。 うーん、テスト も 全部 通りました";
@@ -966,20 +962,16 @@ mod tests {
 
     // --- performance ---
 
-    /// Run with `cargo test -p murmur-core --release -- --ignored`.
-    #[test]
-    #[ignore = "timing; run in release"]
-    fn format_2000_chars_under_2ms() {
+    fn assert_format_budget(dictionary: &[DictionaryEntry]) {
         let unit = "えーと、今日 は Claude Code で 新しい 機能 を 実装しました 。 um, the the tests pass, uh. ";
         let mut raw = String::new();
         while raw.chars().count() < 2_000 {
             raw.push_str(unit);
         }
-        let dictionary = dict();
         let mut times = Vec::new();
         for _ in 0..21 {
             let start = std::time::Instant::now();
-            let out = format(&raw, Language::Ja, &ALL, &dictionary);
+            let out = format(&raw, Language::Ja, &ALL, dictionary);
             times.push(start.elapsed());
             assert!(!out.is_empty());
         }
@@ -988,24 +980,16 @@ mod tests {
         assert!(median.as_micros() < 2_000, "median {median:?}");
     }
 
-    /// A large user dictionary must not push the rules over their budget. The first-character
-    /// index keeps the scan linear in the text, so 500 entries cost about the same as 4.
     /// Run with `cargo test -p murmur-core --release -- --ignored`.
     #[test]
-    fn hallucination_constants_are_normalized() {
-        for &phrase in HALLUCINATIONS {
-            assert_eq!(phrase_core(phrase), phrase);
-        }
+    #[ignore = "timing; run in release"]
+    fn format_2000_chars_under_2ms() {
+        assert_format_budget(&dict());
     }
 
     #[test]
     #[ignore = "timing; run in release"]
     fn format_2000_chars_with_500_entries_under_2ms() {
-        let unit = "えーと、今日 は Claude Code で 新しい 機能 を 実装しました 。 um, the the tests pass, uh. ";
-        let mut raw = String::new();
-        while raw.chars().count() < 2_000 {
-            raw.push_str(unit);
-        }
         let mut dictionary = Vec::new();
         for i in 0..500 {
             dictionary.push(entry(
@@ -1014,15 +998,6 @@ mod tests {
                 DictionaryScope::Both,
             ));
         }
-        let mut times = Vec::new();
-        for _ in 0..21 {
-            let start = std::time::Instant::now();
-            let out = format(&raw, Language::Ja, &ALL, &dictionary);
-            times.push(start.elapsed());
-            assert!(!out.is_empty());
-        }
-        times.sort();
-        let median = times[times.len() / 2];
-        assert!(median.as_micros() < 2_000, "median {median:?}");
+        assert_format_budget(&dictionary);
     }
 }

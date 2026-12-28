@@ -463,7 +463,10 @@ mod tests {
 
     #[test]
     fn accepts_modifier_combos_and_function_keys() {
-        assert!(parse_accelerator("Alt+Space").is_ok());
+        assert_eq!(
+            parse_accelerator("alt+space").unwrap(),
+            parse_accelerator("Alt+Space").unwrap()
+        );
         // The defaults of the feature hotkeys, registered only at start when the feature is on.
         assert!(parse_accelerator(murmur_core::settings::DEFAULT_ANNOTATIONS_HOTKEY).is_ok());
         assert!(parse_accelerator(murmur_core::settings::DEFAULT_TRANSLATE_HOTKEY).is_ok());
@@ -475,37 +478,11 @@ mod tests {
 
     #[test]
     fn rejects_bare_keys_and_garbage() {
-        assert!(matches!(
-            parse_accelerator("A"),
-            Err(HotkeyError::Invalid(_))
-        ));
-        assert!(matches!(
-            parse_accelerator("Escape"),
-            Err(HotkeyError::Invalid(_))
-        ));
-        assert!(matches!(
-            parse_accelerator(""),
-            Err(HotkeyError::Invalid(_))
-        ));
-        assert!(matches!(
-            parse_accelerator("Alt+"),
-            Err(HotkeyError::Invalid(_))
-        ));
-        assert!(matches!(
-            parse_accelerator("Alt+NoSuchKey"),
-            Err(HotkeyError::Invalid(_))
-        ));
-        assert!(matches!(
-            parse_accelerator("Alt+A+B"),
-            Err(HotkeyError::Invalid(_))
-        ));
-    }
-
-    #[test]
-    fn modifiers_are_case_insensitive() {
-        assert_eq!(
-            parse_accelerator("alt+space").ok(),
-            parse_accelerator("Alt+Space").ok()
-        );
+        for input in ["A", "Escape", "", "Alt+", "Alt+NoSuchKey", "Alt+A+B"] {
+            assert!(
+                matches!(parse_accelerator(input), Err(HotkeyError::Invalid(_))),
+                "{input:?}"
+            );
+        }
     }
 }

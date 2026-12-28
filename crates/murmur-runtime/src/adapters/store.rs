@@ -1736,7 +1736,7 @@ mod tests {
 
     #[test]
     fn local_day_matches_calendar() {
-        use chrono::{Datelike, TimeZone};
+        use chrono::TimeZone;
         // Local noon on 2024-03-05 is day 19787 in every time zone.
         let noon = chrono::Local
             .with_ymd_and_hms(2024, 3, 5, 12, 0, 0)
@@ -1744,7 +1744,6 @@ mod tests {
         assert_eq!(local_day(noon.timestamp_millis()), 19_787);
         let next = chrono::Local.with_ymd_and_hms(2024, 3, 6, 0, 0, 1).unwrap();
         assert_eq!(local_day(next.timestamp_millis()), 19_788);
-        assert_eq!(noon.date_naive().year(), 2024);
         assert!(local_day(0).abs() <= 1);
     }
 
@@ -1872,7 +1871,7 @@ mod tests {
         assert_eq!(store.count("").unwrap(), 1);
         store.delete_all().unwrap();
         assert_eq!(store.list_annotations_oldest_first().unwrap().len(), 0);
-        // The database opened fresh has every migration applied.
+        // Erasing user data must not reset the schema version.
         let v: i64 = store
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))

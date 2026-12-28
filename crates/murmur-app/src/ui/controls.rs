@@ -881,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn a_segment_a_tab_and_an_option_all_write_the_state() {
+    fn a_segment_and_a_tab_write_the_selection() {
         let mut rt = render(screen());
         press(&mut rt, "segment-Two");
         assert_eq!(rt.state.picked, 1);
@@ -950,20 +950,5 @@ mod tests {
         });
         rt.frame(0.0);
         assert_eq!(rt.state.recorded, None, "nothing is recorded yet");
-    }
-
-    #[test]
-    fn a_toggle_row_carries_its_switch() {
-        let t = Tokens::dark();
-        let _row = setting_row::<Screen>(
-            t,
-            "sounds",
-            "Start and stop sounds",
-            None,
-            None,
-            Some(true),
-            toggle(t, true),
-            Some(|app: &mut Screen| app.picked = 1),
-        );
     }
 }

@@ -1596,7 +1596,6 @@ mod tests {
         assert_eq!(clean_gate("了解です。"), CleanGate::SkipShort);
         assert_eq!(clean_gate("あの、すみません。"), CleanGate::Run);
         assert_eq!(clean_gate("3時、いや4時で。"), CleanGate::Run);
-        assert_eq!(CLEAN_MAX_CHARS, 150);
         assert_eq!(clean_gate(&"長".repeat(150)), CleanGate::Run);
         assert_eq!(clean_gate(&"長".repeat(151)), CleanGate::SkipLong);
         let twenty = "あ".repeat(SHORT_MAX_CHARS);
