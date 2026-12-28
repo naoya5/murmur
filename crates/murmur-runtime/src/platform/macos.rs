@@ -47,6 +47,134 @@ pub fn choose_haas_enrollment_clip(
     true
 }
 
+/// The import picker is owned by one UI view and is independent of the
+/// Haas enrollment panel. Its cancellation can be requested off the main
+/// thread; only the main queue ever touches the AppKit object.
+#[derive(Clone)]
+pub struct ImportPickerLease(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ImportPickerLease {
+    pub fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )))
+    }
+
+    fn belongs_to(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn mark_cancelled(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn cancel(&self) {
+        self.mark_cancelled();
+        let lease = self.clone();
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            // Take before cancelling so the completion block may safely reenter.
+            let panel = IMPORT_PANEL.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot
+                    .as_ref()
+                    .is_some_and(|(owner, _)| lease.belongs_to(owner))
+                {
+                    slot.take().map(|(_, panel)| panel)
+                } else {
+                    None
+                }
+            });
+            if let Some(panel) = panel {
+                // SAFETY: AppKit main queue; only the panel owned by this lease;
+                // nil sender is the documented optional parameter.
+                unsafe { panel.cancel(None) };
+            }
+        });
+    }
+}
+
+impl Default for ImportPickerLease {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+thread_local! {
+    static IMPORT_PANEL: std::cell::RefCell<Option<(
+        ImportPickerLease, objc2::rc::Retained<objc2_app_kit::NSOpenPanel>
+    )>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Explicit import file selection. The caller launches the bounded metadata
+/// pin directly from this completion, away from AppKit's main queue. Consent
+/// must not be shown until the descriptor is pinned. No source bytes here.
+pub fn choose_import_audio_file(
+    message: &str,
+    lease: ImportPickerLease,
+    on_choice: impl Fn(Option<std::path::PathBuf>) + 'static,
+) -> bool {
+    let Some(main) = objc2::MainThreadMarker::new() else {
+        return false;
+    };
+    if lease.cancelled() || IMPORT_PANEL.with(|slot| slot.borrow().is_some()) {
+        return false;
+    }
+    let panel = objc2_app_kit::NSOpenPanel::openPanel(main);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(false);
+    panel.setResolvesAliases(false);
+    panel.setMessage(Some(&NSString::from_str(message)));
+    IMPORT_PANEL.with(|slot| *slot.borrow_mut() = Some((lease.clone(), panel.clone())));
+    let chosen_panel = panel.clone();
+    let handler = RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
+        let current = IMPORT_PANEL.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|(owner, _)| lease.belongs_to(owner))
+            {
+                let _ = slot.take();
+                true
+            } else {
+                false
+            }
+        });
+        let path = if current && !lease.cancelled() && response == objc2_app_kit::NSModalResponseOK
+        {
+            chosen_panel
+                .URL()
+                .filter(|url| url.isFileURL())
+                .and_then(|url| url.path())
+                .map(|path| std::path::PathBuf::from(path.to_string()))
+        } else {
+            None
+        };
+        // Start only the metadata pin from this callback, not an extra UI
+        // event round trip. The pin may perform VFS IO, so it must be off-main.
+        on_choice(path);
+    });
+    panel.beginWithCompletionHandler(&handler);
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn import_panel_leases_are_distinct_and_cancellation_cannot_affect_another() {
+    let first = ImportPickerLease::new();
+    let old_callback = first.clone();
+    let second = ImportPickerLease::new();
+    first.mark_cancelled();
+    assert!(old_callback.cancelled());
+    assert!(!second.cancelled());
+    assert!(!first.belongs_to(&second));
+    assert!(first.belongs_to(&old_callback));
+}
+
 /// How long `request_microphone` waits for the user to answer the system prompt (G5).
 const MICROPHONE_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 

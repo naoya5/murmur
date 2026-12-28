@@ -5,6 +5,7 @@
 # What it produces: target/bundle/Murmur.app, with
 #   Contents/MacOS/murmur-app            the Rune shell
 #   Contents/MacOS/murmur                the read-only Meetings CLI and stdio server
+#   Contents/MacOS/murmur-audio-decode  one-shot, entitlement-free local file decoder
 #   Contents/MacOS/murmur-haas-coreml   optional experimental Core ML helper (macOS 15+)
 #   Contents/MacOS/murmur-llm            the LLM sidecar (refiner.rs looks for it beside the shell)
 #   Contents/Resources/default.metallib  the precompiled Metal libraries the sidecar requires
@@ -22,7 +23,7 @@
 #   --dmg             also write target/bundle/Murmur_<version>_aarch64.dmg
 #   --updater-tarball also write target/bundle/Murmur_<version>_aarch64.app.tar.gz, the artifact the
 #                     in-app updater downloads (sign it with the release runbook, step 6)
-#   --skip-build      use the app and CLI executables already in target/release
+#   --skip-build      use prebuilt app, CLI and import decoder from target/release
 #   --with-haas-coreml include the staged experimental helper and upstream license
 #   --help            print this text
 #
@@ -42,6 +43,7 @@ APP_NAME="Murmur"
 BUNDLE_ID="io.github.naoya5.murmur"
 EXECUTABLE="murmur-app"
 SIDECAR="murmur-llm"
+CODEC="murmur-audio-decode"
 HAAS="murmur-haas-coreml"
 METAL_LIBRARIES="default.metallib ggml-tensor.metallib"
 MINIMUM_MACOS="14.0"
@@ -97,6 +99,7 @@ app="$out/$APP_NAME.app"
 staged="$root/target/sidecar"
 binary="$root/target/$PROFILE/$EXECUTABLE"
 cli="$root/target/$PROFILE/murmur"
+codec="$root/target/$PROFILE/$CODEC"
 sidecar_source="$staged/$SIDECAR"
 haas_source="$staged/$HAAS"
 icon_source="$root/crates/murmur-app/assets/icon.icns"
@@ -105,13 +108,13 @@ entitlements="$root/crates/murmur-app/assets/Entitlements.plist"
 if [ "$SKIP_BUILD" -eq 0 ]; then
   printf 'Building %s (%s)\n' "$EXECUTABLE" "$PROFILE"
   if [ "$PROFILE" = "release" ]; then
-    cargo build --locked --release -p murmur-app -p murmur-cli
+    cargo build --locked --release -p murmur-app -p murmur-cli -p murmur-import-codec
   else
-    cargo build -p murmur-app -p murmur-cli
+    cargo build -p murmur-app -p murmur-cli -p murmur-import-codec
   fi
 fi
 
-for required in "$binary" "$cli" "$sidecar_source" "$icon_source"; do
+for required in "$binary" "$codec" "$cli" "$sidecar_source" "$icon_source"; do
   if [ ! -f "$required" ]; then
     printf 'Missing %s\n' "${required#"$root/"}" >&2
     printf 'Run scripts/build-sidecar.sh first for the sidecar and the Metal libraries.\n' >&2
@@ -142,6 +145,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
 install -m 755 "$binary" "$app/Contents/MacOS/$EXECUTABLE"
+install -m 755 "$codec" "$app/Contents/MacOS/$CODEC"
 install -m 755 "$cli" "$app/Contents/MacOS/murmur"
 install -m 755 "$sidecar_source" "$app/Contents/MacOS/$SIDECAR"
 if [ "$WITH_HAAS" -eq 1 ]; then
@@ -215,6 +219,18 @@ if [ -n "$SIGN_IDENTITY" ]; then
 else
   printf 'SIGN_IDENTITY is unset: signing ad hoc (the bundle runs on this Mac only)\n'
 fi
+# Only this one-shot, entitlement-free decoder is trusted by the signed parent.
+codec_path="$app/Contents/MacOS/$CODEC"
+if [ -n "$SIGN_IDENTITY" ]; then
+  codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" "$codec_path"
+else
+  codesign --force --sign - "$codec_path"
+fi
+codec_hash=$(codesign -dvvv "$codec_path" 2>&1 | awk -F= '/^CDHash=/{print $2}')
+if ! [[ "$codec_hash" =~ ^[[:xdigit:]]{40}$ ]]; then
+  printf 'Missing import decoder CDHash\n' >&2; exit 1
+fi
+/usr/libexec/PlistBuddy -c "Add :MurmurImportCodecCDHash string $codec_hash" "$app/Contents/Info.plist"
 sign "$app/Contents/MacOS/murmur"
 sign "$app/Contents/MacOS/$SIDECAR"
 if [ "$WITH_HAAS" -eq 1 ]; then

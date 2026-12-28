@@ -288,7 +288,11 @@ pub struct SettingsText {
     pub checking: &'static str,
     pub up_to_date: &'static str,
     pub installing: &'static str,
-    pub install_and_restart: &'static str,
+    pub cancel_prepared: &'static str,
+    pub update_ready: &'static str,
+    pub update_quit_hint: &'static str,
+    pub update_audio_busy: &'static str,
+    pub install_update: &'static str,
     pub update_check_failed: &'static str,
     pub update_install_failed: &'static str,
     pub release_notes: &'static str,
@@ -350,6 +354,10 @@ pub struct MeetingsText {
     pub suggestion_open: &'static str,
     pub suggestion_skip: &'static str,
     pub suggestion_hint: &'static str,
+    pub new_recording: &'static str,
+    pub capture_sources: &'static str,
+    pub capture_details: &'static str,
+    pub close_details: &'static str,
     pub consent_title: &'static str,
     pub consent_body: &'static str,
     pub consent_scope: &'static str,
@@ -378,6 +386,13 @@ pub struct MeetingsText {
     pub mic_muted: &'static str,
     pub mic_dictation_active: &'static str,
     pub mic_resuming: &'static str,
+    pub both_scope: &'static str,
+    pub source_loss_scope: &'static str,
+    pub closing_mic_scope: &'static str,
+    pub reopening_mic_scope: &'static str,
+    pub borrowed_mic_scope: &'static str,
+    pub mic_source: &'static str,
+    pub mac_source: &'static str,
     pub mic_scope: &'static str,
     pub mic_preview_blocked: &'static str,
     pub state_stopping: &'static str,
@@ -392,6 +407,7 @@ pub struct MeetingsText {
     pub full_text: &'static str,
     pub matches_only: &'static str,
     pub no_turns: &'static str,
+    pub no_turns_removed: &'static str,
     pub export: &'static str,
     pub export_srt: &'static str,
     pub export_vtt: &'static str,
@@ -415,12 +431,10 @@ pub struct MeetingsText {
     pub unsupported_title: &'static str,
     pub unsupported_body: &'static str,
     pub active_title: &'static str,
-    pub active_summary: &'static str,
     pub active_memo: &'static str,
     pub active_expand: &'static str,
     pub active_collapse: &'static str,
     pub active_hide: &'static str,
-    pub active_summary_help: &'static str,
     pub active_memo_hint: &'static str,
     pub active_memo_local: &'static str,
     pub active_end_title: &'static str,
@@ -431,12 +445,29 @@ pub struct MeetingsText {
     pub active_preview_help: &'static str,
     pub preview_on: &'static str,
     pub preview_off: &'static str,
+    pub preview_updating: &'static str,
     pub preview_title: &'static str,
     pub preview_waiting: &'static str,
+    pub marker_help: &'static str,
+    pub marker_added: &'static str,
     pub marker_add: &'static str,
     pub markers_title: &'static str,
     pub marker_jump: &'static str,
     pub marker_unmatched: &'static str,
+    pub marker_nearby: &'static str,
+    pub marker_rename: &'static str,
+    pub marker_name: &'static str,
+    pub marker_placeholder: &'static str,
+    pub marker_local: &'static str,
+    pub marker_name_error: &'static str,
+    pub remove_turns: &'static str,
+    pub select_turns: &'static str,
+    pub turn_selected: &'static str,
+    pub turn_unselected: &'static str,
+    pub remove_turns_title: &'static str,
+    pub remove_turns_body: &'static str,
+    pub remove_turns_done: &'static str,
+    pub remove_turns_error: &'static str,
     pub preview_unavailable: &'static str,
     pub level_mic: &'static str,
     pub level_mac: &'static str,
@@ -483,6 +514,10 @@ pub struct ProfileText {
     pub enabled: &'static str,
     pub hint: &'static str,
     pub bundle: &'static str,
+    #[cfg(target_os = "macos")]
+    pub choose: &'static str,
+    #[cfg(target_os = "macos")]
+    pub invalid_app: &'static str,
     pub style: &'static str,
     pub styles: [&'static str; 3],
     pub add: &'static str,
@@ -499,6 +534,10 @@ impl Strings {
                 enabled: "Use app profiles",
                 hint: "Matches the app in front when dictation starts, using only its bundle ID. Plain keeps fillers and skips final punctuation; Casual removes fillers; Polished also adds punctuation and follows the Japanese cleanup setting. The dictionary stays shared. If the matched app is not in front at delivery, the result is copied without pasting.",
                 bundle: "App bundle ID",
+                #[cfg(target_os = "macos")]
+                choose: "Choose app…",
+                #[cfg(target_os = "macos")]
+                invalid_app: "This app’s ID couldn’t be read. Choose an installed app or enter its bundle ID.",
                 style: "Dictation style",
                 styles: ["Plain", "Casual", "Polished"],
                 add: "Add profile",
@@ -511,6 +550,10 @@ impl Strings {
                 enabled: "アプリ別プロファイルを使う",
                 hint: "音声入力を始めたときに、前面のアプリのIDだけを照合します。「原文寄り」はつなぎ言葉を残し、文末の句読点を足しません。「会話」はつなぎ言葉を除き、「整形」は句読点を足して日本語の整形設定にも従います。辞書は共通です。貼り付け時に対象アプリが前面にない場合は、貼り付けずにコピーします。",
                 bundle: "アプリのバンドルID",
+                #[cfg(target_os = "macos")]
+                choose: "アプリを選ぶ…",
+                #[cfg(target_os = "macos")]
+                invalid_app: "アプリのIDを読み取れませんでした。別のアプリを選ぶか、バンドルIDを入力してください。",
                 style: "音声入力のスタイル",
                 styles: ["原文寄り", "会話", "整形"],
                 add: "プロファイルを追加",
@@ -1006,21 +1049,73 @@ impl Strings {
         }
     }
 
-    /// Accessible name for the floating return-to-recording control.
-    pub fn meeting_return_to_live(&self, clock: &str, lost: Option<Source>) -> String {
+    /// Keep the state short enough for the folded edge control. A transition or
+    /// source error must never look like a successful mute/pause.
+    pub fn meeting_edge_status(
+        &self,
+        controls: murmur_runtime::meetings::RecordingControls,
+    ) -> &'static str {
+        use murmur_runtime::meetings::{MicMode, PauseMode};
+        let (en, ja) = match (controls.lost, controls.pause, controls.mic) {
+            (Some(Source::Microphone), _, _) => ("Mic lost", "マイク断"),
+            (Some(Source::MacAudio), _, _) => ("Mac audio lost", "Mac音声断"),
+            (_, PauseMode::Pausing, _) => ("Pausing…", "一時停止処理中"),
+            (_, PauseMode::Paused, _) => ("Paused", "一時停止中"),
+            (_, PauseMode::Resuming, _) => ("Checking audio…", "両音源を確認中"),
+            (_, PauseMode::Live, MicMode::Muting) => ("Muting mic…", "マイク停止処理中"),
+            (_, PauseMode::Live, MicMode::Muted) => ("Mac audio only", "Mac音声のみ"),
+            (_, PauseMode::Live, MicMode::Resuming) => ("Opening mic…", "マイク再開中"),
+            (_, PauseMode::Live, MicMode::Recording) => ("Mic + Mac", "マイクとMac音声"),
+        };
+        if self.locale.tight() { ja } else { en }
+    }
+
+    pub fn meeting_edge_mute(&self) -> &'static str {
+        if self.locale.tight() {
+            "マイク録音を停止"
+        } else {
+            "Mute mic in Murmur"
+        }
+    }
+
+    pub fn meeting_edge_options(&self, expanded: bool) -> String {
+        match expanded {
+            true => pick(
+                self.locale.tight(),
+                "Hide recording controls",
+                "録音操作を閉じる",
+            ),
+            false => pick(
+                self.locale.tight(),
+                "Show recording controls",
+                "録音操作を開く",
+            ),
+        }
+    }
+
+    pub fn meeting_edge_open(&self, clock: &str, status: &str) -> String {
         let name = pick(
             self.locale.tight(),
-            "Open ongoing meeting recording",
-            "録音中の会議を開く",
+            "Open current meeting",
+            "今の会議を開く",
         );
-        let name = format!("{name} ({clock})");
-        if let Some(source) = lost {
-            return format!(
-                "{name}. {}",
-                self.meeting_notice(Notice::SourceLost(source))
-            );
-        }
-        name
+        format!("{name}: {status} ({clock})")
+    }
+
+    pub fn meeting_edge_resume_refused(&self) -> String {
+        pick(
+            self.locale.tight(),
+            "Recording did not resume. Check the current meeting and whether dictation is using the microphone.",
+            "録音は再開しませんでした。会議の状態と、音声入力がマイクを使用中でないかを確認してください。",
+        )
+    }
+
+    pub fn meeting_edge_resume_mic_check(&self) -> String {
+        pick(
+            self.locale.tight(),
+            "Record your microphone again? Mac audio is already recording.",
+            "マイクの録音を再開しますか？ Mac音声の録音は継続しています。",
+        )
     }
 
     /// What a coarse notice says, as a toast.
@@ -1131,6 +1226,23 @@ impl Strings {
         match self.locale {
             Locale::En => format!("Version {version} is available"),
             Locale::Ja => format!("バージョン {version} が利用できます"),
+        }
+    }
+
+    /// A truthful installation stage, including a percentage only when the server supplies a length.
+    pub fn update_progress(&self, progress: crate::updater::Progress) -> String {
+        use crate::updater::Progress::*;
+        let label = match (self.locale, progress) {
+            (Locale::En, Downloading(_)) => "Downloading update",
+            (Locale::Ja, Downloading(_)) => "アップデートをダウンロード中",
+            (Locale::En, Verifying) => "Verifying signature",
+            (Locale::Ja, Verifying) => "署名を確認中",
+            (Locale::En, Installing) => "Preparing update",
+            (Locale::Ja, Installing) => "アップデートを準備中",
+        };
+        match progress {
+            Downloading(Some(percent)) => format!("{label} ({percent}%)"),
+            _ => label.to_owned(),
         }
     }
 
@@ -1382,8 +1494,12 @@ pub static EN: Strings = Strings {
         check_for_updates: "Check for updates",
         checking: "Checking",
         up_to_date: "Murmur is up to date",
-        installing: "Installing",
-        install_and_restart: "Install and restart",
+        installing: "Preparing",
+        install_update: "Prepare update",
+        cancel_prepared: "Cancel update",
+        update_ready: "Update ready",
+        update_quit_hint: "Update ready. Finish your work, then choose Quit Murmur from the menu bar to install and open the new version.",
+        update_audio_busy: "Finish recording and transcription before installing the update.",
         update_check_failed: "Could not reach GitHub to check for updates",
         update_install_failed: "The update could not be installed",
         release_notes: "What changed",
@@ -1455,19 +1571,19 @@ pub static EN: Strings = Strings {
         suggestion_open: "Open Meetings",
         suggestion_skip: "Not now",
         suggestion_hint: "To record, review the notice and press Start.",
+        new_recording: "New recording",
+        capture_sources: "Record your microphone and everything playing on this Mac.",
+        capture_details: "Sound check & storage",
+        close_details: "Hide details",
         consent_title: "Before you start",
-        consent_body: "Murmur records two tracks at once: your microphone and this Mac's audio \
-                       output. Anything else playing on this Mac is recorded too, and the call \
-                       itself can leak into the microphone, so headphones are best. A short sound \
-                       plays before each recording to check Mac audio.",
+        consent_body: "A short sound check plays before recording. Headphones help keep Mac playback out of the microphone.",
         consent_scope: "Audio is removed after transcription. At startup with Meetings on or when \
                         enabled, Murmur removes interrupted audio older than 24 hours and transcripts \
                         older than 7 days. Turning Meetings off pauses cleanup.",
         confirm_scope: "Have you obtained everyone's consent? After a short sound check, Murmur \
                         records the microphone and all audio playing on this Mac. Participants \
                         will not be notified.",
-        consent_consent: "Murmur does not tell anyone it is recording. Ask the people in the \
-                          meeting first: their consent is your responsibility.",
+        consent_consent: "Ask everyone before recording. Murmur does not notify participants.",
         start: "Start recording",
         cancel_open: "Cancel",
         stop: "Stop and transcribe",
@@ -1475,8 +1591,8 @@ pub static EN: Strings = Strings {
         state_idle: "Ready",
         state_opening: "Checking Mac audio before recording",
         state_recording: "Recording",
-        mute_mic: "Mute my mic",
-        pause_all: "Pause recording",
+        mute_mic: "Mute mic only",
+        pause_all: "Pause both",
         resume_all: "Resume recording",
         pausing_all: "Pausing both sources",
         paused_all: "Paused · no audio capture",
@@ -1486,16 +1602,23 @@ pub static EN: Strings = Strings {
         pause_closing_scope: "Closing both recording sources. Wait for Paused before treating recording as stopped. Dictation is unavailable.",
         pause_resume_scope: "Verifying both audio sources before recording restarts. Dictation is unavailable.",
         resume_check: "Resume both audio sources? A short audible tone verifies Mac audio before recording restarts. Recording is never resumed automatically.",
-        resume_mic: "Resume my mic",
+        resume_mic: "Resume mic",
         mic_muting: "Closing microphone…",
-        mic_muted: "Mic muted · Dictation available",
+        mic_muted: "Meeting mic stopped",
         mic_dictation_active: "Dictation active · Mic muted",
         mic_resuming: "Resuming microphone…",
-        mic_scope: "Mic-only mute enables dictation. Mac audio and calls continue; playback or echo may be recorded. Resuming the mic records it again.",
+        source_loss_scope: "An audio source was interrupted. Check the warning above for which source and when.",
+        both_scope: "Recording sources: microphone and all Mac playback.",
+        closing_mic_scope: "Waiting for the meeting mic to close. Dictation is unavailable.",
+        reopening_mic_scope: "Reopening the meeting mic. Dictation is unavailable.",
+        borrowed_mic_scope: "Dictation is using the microphone. Finish dictation before resuming the meeting mic.",
+        mic_source: "Microphone",
+        mac_source: "Mac playback",
+        mic_scope: "The meeting mic is stopped. Mac playback, including calls, is still in scope.",
         mic_preview_blocked: "Live captions are off after a recording control change. The final transcript will still be available.",
         state_stopping: "Stopping meeting recording",
         state_processing: "Transcribing",
-        list_title: "Recordings",
+        list_title: "Past recordings",
         search_hint: "Title, YYYY-MM-DD or text",
         search: "Find",
         no_matches: "No matching meetings",
@@ -1505,6 +1628,7 @@ pub static EN: Strings = Strings {
         full_text: "Show full transcript",
         matches_only: "Show matches only",
         no_turns: "No speech was recognized.",
+        no_turns_removed: "All saved utterances were deleted. This meeting’s timestamps and local notes remain.",
         export: "Save .md…",
         export_srt: "SRT…",
         export_vtt: "VTT…",
@@ -1530,28 +1654,43 @@ pub static EN: Strings = Strings {
         unsupported_title: "Meetings needs macOS 15",
         unsupported_body: "This Mac cannot capture its own audio for Meetings, so the feature is \
                            unavailable here. Dictation works as before.",
-        active_title: "Live meeting",
-        active_summary: "Summary",
+        active_title: "Meeting recording",
         active_memo: "Memo",
-        active_expand: "Expand",
-        active_collapse: "Compact",
-        active_hide: "Hide",
-        active_summary_help: "After recording, open this meeting in Recordings to create a summary linked to the transcript.",
+        active_expand: "Show both",
+        active_collapse: "One pane",
+        active_hide: "Back to edge",
         active_memo_hint: "Jot down decisions or questions…",
         active_memo_local: "This draft stays in Murmur until you quit or start a new meeting. Copy it to keep it.",
         active_end_title: "Stop this recording?",
         active_end_body: "Murmur will finish the transcript. You can still copy your memo from this meeting.",
         active_local: "Recording and transcription stay on this Mac.",
-        active_transcript: "Transcript",
+        active_transcript: "Live transcript",
         active_preview_off: "Live captions are off",
         active_preview_help: "You can show recent speech now. The full transcript is made after you stop.",
         preview_on: "Show live captions",
         preview_off: "Hide captions",
-        marker_add: "Mark moment",
-        markers_title: "Marked moments",
+        marker_help: "Saves the time so you can find nearby speech in the final transcript.",
+        marker_added: "Time bookmarked",
+        marker_add: "Bookmark time",
+        markers_title: "Bookmarks",
         marker_jump: "Jump to transcript",
         marker_unmatched: "No nearby transcript",
-        preview_title: "Live preview · Recent speech only. The full transcript is made after you stop.",
+        marker_nearby: "Jump to nearby speech",
+        marker_rename: "Rename",
+        marker_name: "Bookmark name",
+        marker_placeholder: "e.g. Decisions",
+        marker_local: "Names stay in this meeting; they aren't exported. Leave blank to clear (80 characters max).",
+        marker_name_error: "Could not save this bookmark's name. Check that this meeting is still selected.",
+        remove_turns: "Delete selected utterances",
+        select_turns: "Select utterances",
+        turn_selected: "Selected",
+        turn_unselected: "Select",
+        remove_turns_title: "Delete selected utterances?",
+        remove_turns_body: "This permanently removes the selected utterances from Murmur’s stored transcript, search, summaries and future exports or agent reads. The generated summary will be cleared; regenerate it manually. Existing exports, clipboard or responses, handwritten notes, bookmark names and backups are not changed. Physical erasure of all audio or SQLite traces is not guaranteed. This cannot be undone.",
+        remove_turns_done: "Selected utterances deleted. Regenerate the summary if needed.",
+        remove_turns_error: "Could not delete utterances. If a copy or export is running, wait for it; review the current transcript and retry.",
+        preview_updating: "Updating",
+        preview_title: "Recent speech · The current passage can change. The full transcript is made after you stop.",
         preview_waiting: "Listening for speech… Captions appear after a few seconds.",
         preview_unavailable: "Captions unavailable. Recording continues. Hide and show captions to try again.",
         level_mic: "You / microphone",
@@ -1851,8 +1990,12 @@ pub static JA: Strings = Strings {
         check_for_updates: "アップデートを確認",
         checking: "確認中",
         up_to_date: "最新のバージョンです",
-        installing: "インストール中",
-        install_and_restart: "インストールして再起動",
+        installing: "準備中",
+        install_update: "アップデートを準備",
+        cancel_prepared: "更新を取り消す",
+        update_ready: "更新準備完了",
+        update_quit_hint: "更新の準備ができました。作業を終えてメニューバーの「Murmur を終了」を選ぶと、更新して新しい版を開きます。",
+        update_audio_busy: "録音や文字起こしを終えてからアップデートしてください。",
         update_check_failed: "GitHub に接続できず、アップデートを確認できませんでした",
         update_install_failed: "アップデートをインストールできませんでした",
         release_notes: "変更点",
@@ -1911,11 +2054,15 @@ pub static JA: Strings = Strings {
         suggestion_open: "会議を開く",
         suggestion_skip: "今はしない",
         suggestion_hint: "注意事項を確認し、「録音を開始」を押すまで録音しません。",
+        new_recording: "新しい録音",
+        capture_sources: "マイクの声と、このMacで再生されるすべての音を録音します。",
+        capture_details: "確認音・保存期間",
+        close_details: "詳細を閉じる",
         consent_title: "始める前に",
-        consent_body: "Murmur はマイクと、この Mac が再生している音の 2 つを同時に録音します。この Mac で鳴っている他の音も入り、通話の声がマイクに回り込むこともあります。ヘッドホンをおすすめします。録音のたびに、開始前に短い確認音が鳴ります。",
+        consent_body: "開始前に短い確認音が鳴ります。再生音のマイクへの回り込みを抑えるには、ヘッドホンを使ってください。",
         consent_scope: "音声は文字起こしの完了後に削除します。中断した音声は 24 時間、文字起こしは 7 日を過ぎると、会議をオンにしたときか、オンの状態でアプリを起動したときに削除します。オフの間は削除しません。",
         confirm_scope: "参加者全員の同意を得ましたか？ 短い確認音の後、マイクとこの Mac で鳴るすべての音を録音します。参加者には通知されません。",
-        consent_consent: "Murmur は録音していることを相手に知らせません。参加者に確認してください。同意を得るのはあなたの責任です。",
+        consent_consent: "参加者全員の同意を得てください。相手には通知されません。",
         start: "録音を開始",
         cancel_open: "キャンセル",
         stop: "停止して文字起こし",
@@ -1923,8 +2070,8 @@ pub static JA: Strings = Strings {
         state_idle: "待機中",
         state_opening: "録音前に Mac の出力音を確認しています",
         state_recording: "録音中",
-        mute_mic: "マイク録音をミュート",
-        pause_all: "一時停止",
+        mute_mic: "マイクのみ停止",
+        pause_all: "両方を一時停止",
         resume_all: "録音を再開",
         pausing_all: "両音源を停止中",
         paused_all: "一時停止中・録音なし",
@@ -1934,16 +2081,23 @@ pub static JA: Strings = Strings {
         pause_closing_scope: "両音源を停止しています。「一時停止中」の表示までお待ちください。音声入力は利用できません。",
         pause_resume_scope: "両音源を確認し、準備ができてから再開します。音声入力は利用できません。",
         resume_check: "両音源の録音を再開しますか？Mac音声の確認のため短い確認音が鳴ります。自動的に録音が再開することはありません。",
-        resume_mic: "マイク録音を再開",
+        resume_mic: "マイクを再開",
         mic_muting: "マイク停止中…",
-        mic_muted: "マイク停止・音声入力可",
+        mic_muted: "会議マイク停止",
         mic_dictation_active: "音声入力中・会議マイク停止",
         mic_resuming: "マイク再開中…",
-        mic_scope: "マイクのみ停止中は音声入力できます。Mac音声と通話は継続し、再生音や反響が録音される場合があります。マイクを再開するとマイク録音も再開します。",
+        source_loss_scope: "録れなかった音があります。どの音源かは上の警告を確認してください。",
+        both_scope: "録音の対象：マイクとMacのすべての再生音。",
+        closing_mic_scope: "会議マイクの停止を確認中です。音声入力はまだ使えません。",
+        reopening_mic_scope: "会議マイクを再開しています。音声入力は使えません。",
+        borrowed_mic_scope: "音声入力がマイクを使用中です。音声入力を終えると、会議マイクを再開できます。",
+        mic_source: "マイク",
+        mac_source: "Macの再生音",
+        mic_scope: "会議マイクは停止しました。通話を含むMacの再生音は引き続き録音対象です。",
         mic_preview_blocked: "録音状態の変更後はライブ字幕を停止します。録音終了後の文字起こしは引き続き利用できます。",
         state_stopping: "会議の録音を停止しています",
         state_processing: "文字起こし中",
-        list_title: "録音",
+        list_title: "過去の録音",
         search_hint: "タイトル・日付・発言",
         search: "検索",
         no_matches: "一致する会議はありません",
@@ -1953,6 +2107,7 @@ pub static JA: Strings = Strings {
         full_text: "全文を表示",
         matches_only: "一致した発言のみ",
         no_turns: "認識できた発言はありません。",
+        no_turns_removed: "保存済みの発言はすべて削除されました。会議の時刻とローカルメモは残ります。",
         export: ".md で保存…",
         export_srt: "SRT…",
         export_vtt: "VTT…",
@@ -1975,28 +2130,43 @@ pub static JA: Strings = Strings {
         open_settings: "設定を開く",
         unsupported_title: "会議には macOS 15 が必要です",
         unsupported_body: "この Mac では会議のために音を録れないため、この機能は使えません。音声入力はこれまで通り動きます。",
-        active_title: "会議セッション",
-        active_summary: "要約",
+        active_title: "会議の録音",
         active_memo: "メモ",
-        active_expand: "拡大",
-        active_collapse: "コンパクト",
-        active_hide: "隠す",
-        active_summary_help: "録音が終わったら、録音一覧からこの会議を開くと、発言を引用した要約を作成できます。",
+        active_expand: "並べて表示",
+        active_collapse: "片方を表示",
+        active_hide: "画面端へ",
         active_memo_hint: "決まったことや質問をメモ…",
         active_memo_local: "メモはMurmurを終了するか次の会議を始めるまで残ります。残したい場合はコピーしてください。",
         active_end_title: "この録音を終了しますか？",
         active_end_body: "録音を止め、文字起こしを仕上げます。この会議からメモを引き続きコピーできます。",
         active_local: "録音と文字起こしは、このMacの中だけで行います。",
-        active_transcript: "文字起こし",
+        active_transcript: "ライブ文字起こし",
         active_preview_off: "ライブ字幕はオフです",
         active_preview_help: "直近の発言だけをプレビューできます。全文は録音停止後に文字起こしします。",
         preview_on: "ライブ字幕を表示",
         preview_off: "字幕を閉じる",
-        marker_add: "印を付ける",
-        markers_title: "会議中に付けた印",
+        marker_help: "時刻を保存します。終了後、近くの発言を探せます。",
+        marker_added: "この時点をブックマークしました",
+        marker_add: "この時点をブックマーク",
+        markers_title: "ブックマーク",
         marker_jump: "文字起こしへ移動",
         marker_unmatched: "近くに発言がありません",
-        preview_title: "仮の字幕 · 直近の発言のみ表示します。録音停止後に全体を文字起こしします。",
+        marker_nearby: "近くの発言へ移動",
+        marker_rename: "名前を編集",
+        marker_name: "ブックマーク名",
+        marker_placeholder: "例：決定事項",
+        marker_local: "名前はこの会議内だけに保存され、出力には含まれません。空欄で名前を消せます（80文字まで）。",
+        marker_name_error: "名前を保存できませんでした。会議が選択されているか確認してください。",
+        remove_turns: "選択した発言を削除",
+        select_turns: "発言を選択",
+        turn_selected: "選択済み",
+        turn_unselected: "選択",
+        remove_turns_title: "選択した発言を削除しますか？",
+        remove_turns_body: "選択した発言はMurmurの保存済み文字起こし・検索・要約・今後の書き出しやエージェント取得から消えます。作成済みの要約は消去されるので、必要なら再生成してください。すでに書き出したファイル・コピー・取得済みの結果、手書きメモ・ブックマーク名・バックアップは変わりません。音声やSQLiteの痕跡の物理消去は保証できません。元に戻せません。",
+        remove_turns_done: "選択した発言を削除しました。必要なら要約を再生成してください。",
+        remove_turns_error: "発言を削除できませんでした。コピー・書き出し中なら完了を待ち、文字起こしを確認して再試行してください。",
+        preview_updating: "認識中",
+        preview_title: "直近の発言を仮表示します。「認識中」の文は変わることがあります。録音を止めると全体を文字起こしします。",
         preview_waiting: "発言を待っています。字幕は数秒遅れて表示されます。",
         preview_unavailable: "字幕を表示できません。録音は続いています。字幕を閉じて再度表示してください。",
         level_mic: "自分 / マイク",
@@ -2123,6 +2293,154 @@ impl Strings {
                 translation_models: "Translation models",
             }
         }
+    }
+}
+
+/// Local file import has its own origin, not microphone/system audio strings.
+pub struct ImportText {
+    pub nav: &'static str,
+    pub back: &'static str,
+    pub title: &'static str,
+    pub local: &'static str,
+    pub choose: &'static str,
+    pub picker_message: &'static str,
+    pub help: &'static str,
+    pub consent: &'static str,
+    pub title_label: &'static str,
+    pub title_hint: &'static str,
+    pub confirm: &'static str,
+    pub selected_file: &'static str,
+    pub inspecting: &'static str,
+    pub converting: &'static str,
+    pub transcribing: &'static str,
+    pub cancelling: &'static str,
+    pub cancelling_help: &'static str,
+    pub complete: &'static str,
+    pub library: &'static str,
+    pub previous: &'static str,
+    pub next: &'static str,
+    pub empty: &'static str,
+    pub empty_detail: &'static str,
+    pub mixed: &'static str,
+    pub copy: &'static str,
+    pub copied: &'static str,
+    pub delete: &'static str,
+    pub delete_title: &'static str,
+    pub delete_body: &'static str,
+    pub deleted: &'static str,
+    pub changed: &'static str,
+    pub read_failed: &'static str,
+}
+
+pub fn import_strings(ja: bool) -> &'static ImportText {
+    if ja { &IMPORT_JA } else { &IMPORT_EN }
+}
+
+const IMPORT_EN: ImportText = ImportText {
+    nav: "Audio files",
+    back: "Recorded meetings",
+    title: "Imported audio",
+    local: "Local only",
+    choose: "Choose audio…",
+    picker_message: "Choose a downloaded WAV or M4A audio file (up to 1 hour)",
+    help: "WAV or M4A (AAC-LC/ALAC), up to 1 hour. Transcribed on this Mac with the selected Meetings model. The original is not changed; temporary audio is discarded. Transcripts are kept for 7 days and are excluded from CLI and MCP.",
+    consent: "I have permission to transcribe this recording. Murmur will read the chosen file locally, without recording audio or identifying speakers.",
+    title_label: "Title (optional)",
+    title_hint: "Import date if left empty",
+    confirm: "Transcribe locally",
+    selected_file: "Selected file",
+    inspecting: "Checking the selected file…",
+    converting: "Converting audio…",
+    transcribing: "Transcribing locally…",
+    cancelling: "Cancelling…",
+    cancelling_help: "Waiting for the current local decoder or recognition call to finish. Nothing partial is saved. If it does not finish, quit and reopen Murmur.",
+    complete: "Transcript saved",
+    library: "Imports",
+    previous: "Prev",
+    next: "Next",
+    empty: "No audio files imported yet",
+    empty_detail: "Choose an imported transcript to read it.",
+    mixed: "Mixed audio · speakers not identified",
+    copy: "Copy transcript",
+    copied: "Imported transcript copied.",
+    delete: "Delete",
+    delete_title: "Delete imported transcript?",
+    delete_body: "The saved transcript will be removed from this Mac. The original audio and any copies you made are unchanged. This cannot be undone.",
+    deleted: "Imported transcript deleted.",
+    changed: "The selected file or view has changed. Choose it again.",
+    read_failed: "Could not read the imported library. Try again.",
+};
+
+const IMPORT_JA: ImportText = ImportText {
+    nav: "音声ファイル",
+    back: "録音した会議",
+    title: "音声ファイルの取り込み",
+    local: "端末内のみ",
+    choose: "音声ファイルを選ぶ…",
+    picker_message: "ダウンロード済みのWAVまたはM4Aを選択（1時間以内）",
+    help: "WAV・M4A（AAC-LC/ALAC）、1時間以内。設定中の会議用ローカルモデルで文字起こしします。元のファイルは変更せず、一時音声は破棄します。文字起こしの保持は7日間、CLI・MCPには公開しません。",
+    consent: "この録音を文字起こしする許可があることを確認してください。選んだファイルを端末内で読み取り、録音や話者の推定は行いません。",
+    title_label: "タイトル（任意）",
+    title_hint: "未入力の場合は取り込み日時",
+    confirm: "端末内で文字起こし",
+    selected_file: "選んだファイル",
+    inspecting: "ファイルを確認中…",
+    converting: "音声を変換中…",
+    transcribing: "端末内で文字起こし中…",
+    cancelling: "停止処理中…",
+    cancelling_help: "現在の変換または認識処理の終了を待っています。途中の結果は保存しません。停止が進まない場合はMurmurを終了し、開き直してください。",
+    complete: "文字起こしを保存しました",
+    library: "取り込み済み",
+    previous: "前へ",
+    next: "次へ",
+    empty: "まだ音声を取り込んでいません",
+    empty_detail: "取り込んだ文字起こしを選んでください。",
+    mixed: "混合音声 · 話者の区別なし",
+    copy: "文字起こしをコピー",
+    copied: "取り込んだ文字起こしをコピーしました。",
+    delete: "削除",
+    delete_title: "文字起こしを削除しますか？",
+    delete_body: "このMac上の文字起こしを削除します。元の音声ファイルや既にコピーした内容は変更されません。元に戻せません。",
+    deleted: "取り込んだ文字起こしを削除しました。",
+    changed: "ファイルまたは画面の状態が変わりました。もう一度選んでください。",
+    read_failed: "取り込み済みの一覧を読み込めませんでした。再試行してください。",
+};
+
+pub fn import_error(ja: bool, error: murmur_runtime::meetings::ImportError) -> &'static str {
+    use murmur_runtime::meetings::ImportError::*;
+    match (ja, error) {
+        (true, Busy) => "処理が実行中か状態が変わりました。終了後にもう一度選んでください。",
+        (false, Busy) => {
+            "Another task is running or the view changed. Choose again when it finishes."
+        }
+        (true, Unsupported) => "Meetingsを有効にした対応Macで取り込んでください。",
+        (false, Unsupported) => "Enable Meetings on a supported Mac.",
+        (true, InvalidTitle) => "タイトルは改行なしの80文字以内にしてください。",
+        (false, InvalidTitle) => "Use a single-line title of up to 80 characters.",
+        (true, ModelMissing) => {
+            "会議用の認識モデルとVADが必要です（音声入力用とは異なる場合があります）。モデル画面から取得してください。"
+        }
+        (false, ModelMissing) => {
+            "The selected Meetings recognition model and VAD are required (these may differ from dictation). Open Models to obtain them."
+        }
+        (true, DiskFull) => "一時変換に必要なディスクの空き容量がありません。",
+        (false, DiskFull) => "Not enough free disk space for temporary conversion.",
+        (true, Limit) => "音声の長さ・サイズ、または一時ファイルの上限を超えています。",
+        (false, Limit) => "Audio length, file size, or temporary storage exceeds the limit.",
+        (true, InvalidFile) => "端末内にある正常なWAVまたはM4A（AAC-LC/ALAC）を選んでください。",
+        (false, InvalidFile) => "Choose a valid local WAV or M4A (AAC-LC/ALAC) file.",
+        (true, Changed) => IMPORT_JA.changed,
+        (false, Changed) => IMPORT_EN.changed,
+        (true, Cancelled) => "取り込みを中止しました。途中の結果は保存していません。",
+        (false, Cancelled) => "Import cancelled. No partial transcript was saved.",
+        (true, Timeout) => "処理時間の上限に達しました。元のファイルは変更していません。",
+        (false, Timeout) => "Processing timed out. The original file is unchanged.",
+        (true, Storage) => "文字起こしを保存できませんでした。もう一度選んでください。",
+        (false, Storage) => "Could not save the transcript. Choose the file again.",
+        (true, Recognition) => "音声認識が完了しませんでした。もう一度選んでください。",
+        (false, Recognition) => "Recognition did not complete. Choose the file again.",
+        (true, NoSpeech) => "音声から発話を認識できませんでした。",
+        (false, NoSpeech) => "No speech was recognized in the audio.",
     }
 }
 

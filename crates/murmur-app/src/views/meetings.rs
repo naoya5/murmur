@@ -11,10 +11,13 @@
 
 mod active;
 pub(crate) use active::Active;
+mod imports;
+pub(crate) use imports::Imports;
 mod library;
 pub use library::Library;
 mod markers;
 mod notes;
+mod removal;
 
 mod handoff;
 
@@ -75,7 +78,8 @@ pub fn view(main: &Main, t: Tokens) -> El {
                     false,
                     false,
                     |main: &mut Main| {
-                        main.settings_ui.tab = crate::views::settings::SettingsTab::Recording;
+                        main.settings_ui
+                            .select_tab(crate::views::settings::SettingsTab::Recording);
                         main.set_tab(crate::main_window::Tab::Settings);
                     },
                 )),
@@ -88,8 +92,16 @@ pub fn view(main: &Main, t: Tokens) -> El {
             Some(s.meetings.unsupported_body),
         )));
     }
-    screen = screen.child(notice_card(main, t));
-    screen = screen.child(live_card(main, t, snapshot));
+    if main.imports.active && !main.meeting_records_hidden && snapshot.state.accepts_start() {
+        return imports::view(main, t, snapshot);
+    }
+    if snapshot.state.accepts_start() {
+        screen = screen.child(notice_card(main, t));
+    }
+    // A static "Ready" panel competes with Start and says nothing about a saved recording.
+    if !snapshot.state.accepts_start() || snapshot.error.is_some() {
+        screen = screen.child(live_card(main, t, snapshot));
+    }
     if !snapshot.warnings.is_empty() {
         screen = screen.child(warnings_card(main, t, snapshot));
     }
@@ -102,16 +114,18 @@ fn header(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
     let state = snapshot.state;
     let mut trailing = row().key("meetings-actions").gap(space::S2).items_center();
     if snapshot.enabled && snapshot.supported {
-        trailing = match state {
-            State::Off => trailing,
-            State::Idle | State::Interrupted => trailing.child(ui::button(
+        if state.accepts_start() && !main.meeting_records_hidden {
+            trailing = trailing.child(ui::button(
                 t,
-                "meetings-start",
-                s.meetings.start,
-                true,
+                "meetings-audio-files",
+                crate::i18n::import_strings(s.locale.tight()).nav,
                 false,
-                |main: &mut Main| main.meetings_start(),
-            )),
+                false,
+                Main::open_imports,
+            ));
+        }
+        trailing = match state {
+            State::Off | State::Idle | State::Interrupted => trailing,
             State::Starting => trailing.child(ui::button(
                 t,
                 "meetings-cancel-open",
@@ -153,33 +167,75 @@ fn header(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
     .child(trailing)
 }
 
-/// The consent notice: what is captured, where it stays, and who to ask. Always above Start, so a
-/// start only happens after it was read.
+/// Keep the scope and consent visible at the point of action. Only the additional device
+/// and retention details are collapsible; Start still opens the explicit confirmation sheet.
 fn notice_card(main: &Main, t: Tokens) -> El {
-    let s = main.t();
-    col()
+    let labels = &main.t().meetings;
+    let expanded = main.library.show_capture_details;
+    let mut card = col()
         .key("meetings-notice")
         .w_full()
         .padding(space::S3)
-        .gap(space::S1)
+        .gap(space::S2)
         .radius(radius::SM)
         .fill(t.well)
         .border(1.0, t.hairline)
         .child(
-            text(s.meetings.consent_title.to_owned())
+            text(labels.new_recording)
                 .key("meetings-notice-title")
-                .font(type_::BODY_STRONG)
+                .font(type_::TITLE)
                 .color(t.ink),
         )
-        .child(body(
-            text(s.meetings.consent_body.to_owned()).key("meetings-notice-body"),
-        ))
-        .child(body(
-            text(s.meetings.consent_consent.to_owned()).key("meetings-notice-consent"),
-        ))
-        .child(body(
-            text(s.meetings.consent_scope.to_owned()).key("meetings-notice-scope"),
-        ))
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(body(text(labels.capture_sources).key("meetings-notice-body")).color(t.ink))
+                .child(
+                    body(text(labels.consent_consent).key("meetings-notice-consent")).color(t.ink2),
+                ),
+        )
+        .child(
+            row()
+                .gap(space::S2)
+                .items_center()
+                .flex_wrap()
+                .child(ui::button(
+                    t,
+                    "meetings-start",
+                    labels.start,
+                    true,
+                    main.meetings().is_some_and(|m| m.import_state().1.busy()),
+                    Main::meetings_start,
+                ))
+                .child(ui::button(
+                    t,
+                    "meetings-capture-details",
+                    if expanded {
+                        labels.close_details
+                    } else {
+                        labels.capture_details
+                    },
+                    false,
+                    false,
+                    |main: &mut Main| {
+                        main.library.show_capture_details = !main.library.show_capture_details
+                    },
+                )),
+        );
+    if expanded {
+        card = card.child(
+            col()
+                .w_full()
+                .max_h(92.0)
+                .scroll(rune::ScrollSpec::default())
+                .gap(space::S1)
+                .child(body(text(labels.active_local)).color(t.ink2))
+                .child(body(text(labels.consent_body)).color(t.ink2))
+                .child(body(text(labels.consent_scope).key("meetings-notice-scope")).color(t.ink2)),
+        );
+    }
+    card
 }
 
 fn body(element: El) -> El {
@@ -354,19 +410,26 @@ fn captions(main: &Main, t: Tokens, preview: &murmur_runtime::meetings::PreviewS
             .wrap(),
         );
     }
-    for (index, caption) in preview.rows.iter().enumerate() {
+    for caption in &preview.rows {
         let source = match caption.source {
-            core_meetings::Source::Microphone => labels.level_mic,
-            core_meetings::Source::MacAudio => labels.level_mac,
+            core_meetings::Source::Microphone => labels.mic_source,
+            core_meetings::Source::MacAudio => labels.mac_source,
         };
         let time = core_meetings::clock(core_meetings::ms_at_frame(caption.start_frame));
+        let source_id = caption.source.order();
+        let anchor = caption.anchor_frame;
+        let meta = if caption.updating {
+            format!("{time}   {source} · {}", labels.preview_updating)
+        } else {
+            format!("{time}   {source}")
+        };
         feed = feed.child(
             col()
-                .key(format!("meetings-caption-{index}"))
+                .key(format!("meetings-caption-{source_id}-{anchor}"))
                 .w_full()
                 .gap(2.0)
                 .child(
-                    text(format!("{time}   {source}"))
+                    text(meta)
                         .key("meetings-caption-time")
                         .font(type_::CAPTION)
                         .color(t.ink2),
@@ -429,36 +492,35 @@ fn records(main: &Main, t: Tokens, snapshot: &Snapshot, view: &crate::views::Mee
             .scroll(rune::ScrollSpec::default())
             .child(ui::panel(t).children(rows))
     };
-    let detail = detail_pane(main, t, selected, view);
-    row()
+    let list_pane = col()
+        .key("meetings-list-pane")
+        .h_full()
+        .min_h(0.0)
+        .gap(space::S2)
+        .child(ui::section_header(t, s.meetings.list_title))
+        .child(library::search_bar(main, t))
+        .child(list);
+    let mut body = row()
         .key("meetings-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(space::S3)
-        .child(
-            col()
-                .key("meetings-list-pane")
-                .w(300.0)
-                .min_w(240.0)
-                .h_full()
-                .min_h(0.0)
-                .gap(space::S2)
-                .child(ui::section_header(t, s.meetings.list_title))
-                .child(library::search_bar(main, t))
-                .child(list),
-        )
-        .child(
-            col()
-                .key("meetings-detail-pane")
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .min_h(0.0)
-                .gap(space::S2)
-                .child(ui::section_header(t, s.meetings.detail_title))
-                .child(detail),
-        )
+        .gap(space::S3);
+    if selected.is_none() {
+        return body.child(list_pane.w_full());
+    }
+    body = body.child(list_pane.w(290.0).min_w(220.0));
+    body.child(
+        col()
+            .key("meetings-detail-pane")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .gap(space::S2)
+            .child(ui::section_header(t, s.meetings.detail_title))
+            .child(detail_pane(main, t, selected, view)),
+    )
 }
 
 /// One recording: when, how long, how it ended, and how many turns it holds.
@@ -603,7 +665,7 @@ fn detail_pane(
             |main: &mut Main| main.library.full = !main.library.full,
         ));
     }
-    for (index, turn) in detail.turns.iter().enumerate() {
+    for turn in &detail.turns {
         if !main.library.full
             && query
                 .as_ref()
@@ -613,7 +675,7 @@ fn detail_pane(
         }
         turns = turns.child(
             col()
-                .key(format!("meetings-turn-{index}"))
+                .key(format!("meetings-turn-{}", turn.ordinal.0))
                 .w_full()
                 .gap(2.0)
                 .child(
@@ -637,7 +699,8 @@ fn detail_pane(
                             .key("meetings-turn-source")
                             .font(type_::CAPTION)
                             .color(t.ink2),
-                        ),
+                        )
+                        .child(removal::toggle(main, t, detail, turn)),
                 )
                 .child(
                     text(turn.text.clone())
@@ -653,6 +716,8 @@ fn detail_pane(
         turns = turns.child(
             text(if summary.state == RecordState::Interrupted {
                 s.meeting_status(summary.state)
+            } else if detail.summary.content_revision > 0 {
+                s.meetings.no_turns_removed
             } else {
                 s.meetings.no_turns
             })
@@ -662,6 +727,10 @@ fn detail_pane(
             .wrap(),
         );
     }
+    let mut turns = col()
+        .gap(space::S2)
+        .child(removal::toolbar(main, t, detail))
+        .child(turns);
     let mut actions = row()
         .key("meetings-detail-actions")
         .w_full()
@@ -670,6 +739,7 @@ fn detail_pane(
         .items_center();
     if summary.state != RecordState::Interrupted {
         let target = id.clone();
+        let revision = summary.content_revision;
         actions = actions
             .child(
                 ui::button(
@@ -677,8 +747,8 @@ fn detail_pane(
                     "meetings-copy",
                     s.common.copy,
                     false,
-                    false,
-                    move |main: &mut Main| main.meetings_copy(target.clone()),
+                    summary.turns == 0,
+                    move |main: &mut Main| main.meetings_copy(target.clone(), revision),
                 )
                 .label(s.meetings.copy),
             )
@@ -809,6 +879,8 @@ mod tests {
                     .into_iter()
                     .map(|source| Caption {
                         source,
+                        anchor_frame: core_meetings::frame_at(12_000),
+                        updating: source == core_meetings::Source::Microphone,
                         start_frame: core_meetings::frame_at(12_000),
                         raw: RawTranscript {
                             text: "sample".into(),
@@ -840,7 +912,8 @@ mod tests {
             .join("\n");
         let labels = &rt.state.t().meetings;
         assert!(text.contains(labels.preview_title));
-        assert!(text.contains(labels.level_mic) && text.contains(labels.level_mac));
+        assert!(text.contains(labels.preview_updating));
+        assert!(text.contains(labels.mic_source) && text.contains(labels.mac_source));
         assert!(text.contains(&core_meetings::clock(12_000)));
         assert!(rt.find("meetings-copy").is_none());
     }
