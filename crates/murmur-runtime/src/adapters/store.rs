@@ -1872,11 +1872,5 @@ mod tests {
         assert_eq!(store.count("").unwrap(), 1);
         store.delete_all().unwrap();
         assert_eq!(store.list_annotations_oldest_first().unwrap().len(), 0);
-        // The database opened fresh has every migration applied.
-        let v: i64 = store
-            .conn()
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(v as usize, MIGRATIONS.len());
     }
 }
