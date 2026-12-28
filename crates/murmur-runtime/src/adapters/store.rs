@@ -1736,7 +1736,7 @@ mod tests {
 
     #[test]
     fn local_day_matches_calendar() {
-        use chrono::{Datelike, TimeZone};
+        use chrono::TimeZone;
         // Local noon on 2024-03-05 is day 19787 in every time zone.
         let noon = chrono::Local
             .with_ymd_and_hms(2024, 3, 5, 12, 0, 0)
@@ -1744,7 +1744,6 @@ mod tests {
         assert_eq!(local_day(noon.timestamp_millis()), 19_787);
         let next = chrono::Local.with_ymd_and_hms(2024, 3, 6, 0, 0, 1).unwrap();
         assert_eq!(local_day(next.timestamp_millis()), 19_788);
-        assert_eq!(noon.date_naive().year(), 2024);
         assert!(local_day(0).abs() <= 1);
     }
 
