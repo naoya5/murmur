@@ -114,6 +114,9 @@ Enable **Quick history** in **Settings > Privacy** to open a picker of eight rec
 with `Option + Shift + V`. Choose Original or Processed, then Copy and paste yourself. The shortcut
 stays off by default, and does not open the picker when macOS Secure Input is active.
 
+Vocabulary can be moved between Murmur installations through
+[Dictionary → Transfer vocabulary](docs/dictionary-packs.md), with a local preview before adding words.
+
 ## Models
 
 You choose and download models in the app. Each download comes from a pinned revision on Hugging
@@ -213,7 +216,14 @@ The recording opens on **Live transcript**. Showing the pane does not enable cap
 stopping. After **Stop and transcribe**, use **Past recordings** to read the finished transcript
 and generate a local summary with links to its sources. An optional foreground-app
 suggestion may offer to open Meetings for selected calling apps; it never starts capture.
-Saved transcripts can be searched by title, date or utterance.
+Saved recordings can be searched by title, date or utterance. Open a completed recording's
+**Recording tags** to add a local tag, then use **Filter by tag** in the recordings list.
+Tags are not added to exports, CLI/MCP responses or imported audio files.
+
+Already have an authorized local WAV or M4A? Use **Meetings > Audio files > Choose audio…**,
+then **Transcribe locally**. This does not open the mic or start a live recording. Imports
+have a separate library and are not exposed to CLI/MCP.
+See [supported files, limits and retention](docs/meetings-file-import.md).
 
 **Recording controls:** Mic-only mute closes Murmur's meeting microphone, while Mac playback
 continues recording. Once mute is confirmed, ordinary dictation is available; its own output
@@ -277,7 +287,7 @@ Forgetting the folder or disabling Meetings clears the preference, not existing 
 Exported copies can sync with the destination and do not expire with the local transcript.
 
 With Meetings on, a separate **Allow CLI and MCP access** switch lets local tools read all
-saved meeting transcripts. A connected agent may send them off this Mac. See the
+saved captured-meeting transcripts, not imported audio files. A connected agent may send them off this Mac. See the
 [read-only CLI and MCP guide](docs/meetings-cli.md) before enabling it.
 
 To hand off only a relevant part, select a saved meeting and choose **Share excerpt**.
@@ -398,6 +408,3 @@ Murmur is [MIT licensed](LICENSE). It bundles or downloads:
 GGUF conversions of the speech models by [sakasegawa](https://huggingface.co/sakasegawa).
 Parakeet TDT 0.6B v3 is used under CC-BY-4.0; attribution: NVIDIA. The full list is in the app
 under **Settings > About**.
-
-Vocabulary can be moved between Murmur installations through
-[Dictionary → Transfer vocabulary](docs/dictionary-packs.md), with a local preview before adding words.

@@ -1,4 +1,4 @@
-# Imported audio files (draft)
+# Imported audio files
 
 This is a separate local library within Meetings, not a recording mode. The
 user chooses a single local WAV (PCM) or M4A (AAC-LC/ALAC) file, optionally
@@ -80,17 +80,11 @@ both formats produce 88,701 frames and one identical recognized turn
 containing the expected fixture word. No user recording or model
 download is involved.
 
-The separate UI stage must additionally test actual Rune navigation,
-consent/title/selection/cancel, stale UI actions, and detail/deletion
-independent of captured meetings.
-
-
 Run the real synthetic-audio test in a temporary ad-hoc-signed test bundle
 without touching the installed app or a release:
 
 ```sh
 MURMUR_TEST_MODELS="$verified_test_model_dir" bash scripts/test-bundled-import.sh runtime
-# Once the separate Rune import view is integrated:
 MURMUR_TEST_MODELS="$verified_test_model_dir" bash scripts/test-bundled-import.sh rune
 ```
 
@@ -99,6 +93,7 @@ WAV/AAC/ALAC, exact lossless PCM, input preservation and rejection of a
 different signed helper. Protocol tests simulate silence, partial and
 post-terminal stalls, early exits, failed authentication and cancellation,
 and verify the owned PID is reaped on every path.
+
 ## UI
 
 In Meetings, first explicitly reveal the library if arriving from a private
