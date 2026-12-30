@@ -335,6 +335,7 @@ impl Main {
         }
         if self.tab == Tab::Settings {
             self.settings_ui.search.close();
+            self.settings_ui.invalidate_profile_pick();
         }
         self.meeting_records_hidden = false;
         self.tab = tab;
@@ -614,6 +615,15 @@ impl Main {
         self.sync_imports();
     }
 
+    // Used for both the optimistic switch click and the eventual persistence acknowledgement.
+    fn display_settings(&mut self, settings: &Settings) {
+        if self.settings.dictation_profiles_enabled && !settings.dictation_profiles_enabled {
+            self.settings_ui.invalidate_profile_pick();
+        }
+        self.settings.clone_from(settings);
+        self.strings = crate::i18n::for_ui_language(settings.ui_language);
+    }
+
     /// Takes new settings the runtime published (`RuntimeHost::settings_changed`).
     pub fn settings_changed(&mut self, settings: &Settings) {
         if !settings.meetings_enabled {
@@ -625,8 +635,7 @@ impl Main {
         {
             self.close_quick_history();
         }
-        self.settings = settings.clone();
-        self.strings = crate::i18n::for_ui_language(settings.ui_language);
+        self.display_settings(settings);
         self.sync_meeting_edge();
         // Turning the experiment off hides its row: a window showing it returns to a screen that
         // exists rather than an empty one.
@@ -647,8 +656,7 @@ impl Main {
         let mut next = self.settings.clone();
         change(&mut next);
         // The switch moves with the click; a refusal puts the old value back and says why.
-        self.settings = next.clone();
-        self.strings = crate::i18n::for_ui_language(next.ui_language);
+        self.display_settings(&next);
         self.run(
             move || settings_apply::update(&*host, &services, next),
             |main: &mut Main, result: Result<Settings, ApplyError>| match result {
@@ -1902,7 +1910,7 @@ fn content(main: &Main, t: Tokens) -> El {
             &banner,
             |main: &mut Main| {
                 // "What changed" opens the About tab, where the notes are.
-                main.settings_ui.tab = settings::SettingsTab::About;
+                main.settings_ui.select_tab(settings::SettingsTab::About);
                 main.set_tab(Tab::Settings);
             },
             |main: &mut Main| main.install_update(),

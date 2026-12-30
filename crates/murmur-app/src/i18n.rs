@@ -498,6 +498,10 @@ pub struct ProfileText {
     pub enabled: &'static str,
     pub hint: &'static str,
     pub bundle: &'static str,
+    #[cfg(target_os = "macos")]
+    pub choose: &'static str,
+    #[cfg(target_os = "macos")]
+    pub invalid_app: &'static str,
     pub style: &'static str,
     pub styles: [&'static str; 3],
     pub add: &'static str,
@@ -514,6 +518,10 @@ impl Strings {
                 enabled: "Use app profiles",
                 hint: "Matches the app in front when dictation starts, using only its bundle ID. Plain keeps fillers and skips final punctuation; Casual removes fillers; Polished also adds punctuation and follows the Japanese cleanup setting. The dictionary stays shared. If the matched app is not in front at delivery, the result is copied without pasting.",
                 bundle: "App bundle ID",
+                #[cfg(target_os = "macos")]
+                choose: "Choose app…",
+                #[cfg(target_os = "macos")]
+                invalid_app: "This app’s ID couldn’t be read. Choose an installed app or enter its bundle ID.",
                 style: "Dictation style",
                 styles: ["Plain", "Casual", "Polished"],
                 add: "Add profile",
@@ -526,6 +534,10 @@ impl Strings {
                 enabled: "アプリ別プロファイルを使う",
                 hint: "音声入力を始めたときに、前面のアプリのIDだけを照合します。「原文寄り」はつなぎ言葉を残し、文末の句読点を足しません。「会話」はつなぎ言葉を除き、「整形」は句読点を足して日本語の整形設定にも従います。辞書は共通です。貼り付け時に対象アプリが前面にない場合は、貼り付けずにコピーします。",
                 bundle: "アプリのバンドルID",
+                #[cfg(target_os = "macos")]
+                choose: "アプリを選ぶ…",
+                #[cfg(target_os = "macos")]
+                invalid_app: "アプリのIDを読み取れませんでした。別のアプリを選ぶか、バンドルIDを入力してください。",
                 style: "音声入力のスタイル",
                 styles: ["原文寄り", "会話", "整形"],
                 add: "プロファイルを追加",

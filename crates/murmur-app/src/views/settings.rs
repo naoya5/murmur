@@ -94,7 +94,7 @@ pub enum Recorder {
 /// The settings screen's own state: which tab, which dropdown, which recorder, the microphone list.
 pub struct State {
     /// The tab being shown.
-    pub tab: SettingsTab,
+    tab: SettingsTab,
     /// The key of the dropdown that is open, if one is.
     pub open: Option<&'static str>,
     /// The key recorder that is listening, if one is.
@@ -102,6 +102,7 @@ pub struct State {
     /// The days the retention field shows before the setting is switched to "days".
     pub retention_days: u32,
     profile_bundle: rune::TextEdit,
+    profile_pick_generation: u64,
     pub(crate) search: search::Search,
     profile_style: murmur_core::settings::DictationStyle,
     /// The input devices, read on the first look at the Recording tab.
@@ -116,6 +117,7 @@ impl Default for State {
             listening: None,
             retention_days: 30,
             profile_bundle: rune::TextEdit::default(),
+            profile_pick_generation: 0,
             search: search::Search::default(),
             profile_style: Default::default(),
             devices: OnceLock::new(),
@@ -124,6 +126,22 @@ impl Default for State {
 }
 
 impl State {
+    /// A delayed native choice must never replace a newer draft, or one abandoned on navigation.
+    pub(crate) fn invalidate_profile_pick(&mut self) {
+        self.profile_pick_generation = self.profile_pick_generation.wrapping_add(1);
+    }
+
+    pub(crate) fn tab(&self) -> SettingsTab {
+        self.tab
+    }
+
+    pub(crate) fn select_tab(&mut self, tab: SettingsTab) {
+        if self.tab != tab {
+            self.invalidate_profile_pick();
+            self.tab = tab;
+        }
+    }
+
     /// The input devices, enumerated once.
     pub fn devices(&self) -> &[InputDevice] {
         self.devices.get_or_init(audio::input_devices)
@@ -167,8 +185,10 @@ pub fn view(main: &Main, t: Tokens) -> El {
             "settings-tabs",
             s.settings.title,
             &labels,
-            state.tab.index(),
-            |main: &mut Main, index: usize| main.settings_ui.tab = SettingsTab::from_index(index),
+            state.tab().index(),
+            |main: &mut Main, index: usize| {
+                main.settings_ui.select_tab(SettingsTab::from_index(index))
+            },
         ))
         .child(body)
 }

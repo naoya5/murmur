@@ -24,6 +24,8 @@ use crate::i18n;
 use crate::tests::{Scratch, app_on_scratch};
 
 mod desktop;
+#[cfg(target_os = "macos")]
+mod profile_picker;
 
 /// The runtime port, with no shell behind it: every notification and window operation is a no-op.
 struct SilentHost;
@@ -1594,6 +1596,14 @@ fn meetings_require_confirmation_and_a_busy_microphone_never_opens_a_second_stre
         );
         assert!(!screen.services.paths().meetings.exists());
     }
+}
+
+// Headless dialog answers do not exercise Rune's native presenter. Keep its capability
+// linked for the same Mac target whose main window offers Open, Save and Choose Folder.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_shell_has_the_native_file_dialog_backend() {
+    let _dialogs = rune::FileDialogs::native();
 }
 
 #[test]
