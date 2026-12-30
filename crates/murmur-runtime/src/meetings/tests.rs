@@ -2146,7 +2146,16 @@ fn whole_pause_and_muted_dictation_are_mutually_exclusive_in_one_session() {
     owner.lock().session.as_mut().unwrap().mac = Some(mac);
     mic_input.push(&vec![0.25; 16_000], origin);
     mac_input.push(&vec![0.5; 16_000], origin);
-    assert!(owner.set_paused(&id, 0, true));
+    let original = owner.recording_controls().unwrap();
+    assert!(original.pause_ready && original.mic_ready);
+    let stale = ControlStamp {
+        generation: Generation(original.stamp.generation.0.wrapping_add(1)),
+        ..original.stamp
+    };
+    assert!(!owner.set_edge_mic_muted(stale, true));
+    assert!(!owner.set_edge_paused(stale, true));
+    assert!(owner.set_edge_paused(original.stamp, true));
+    assert!(!owner.set_edge_paused(original.stamp, true));
     assert_eq!(owner.snapshot().pause_mode, PauseMode::Pausing);
     mic_input.push(&[-0.75; 160], origin + 1_000_000_000);
     mac_input.push(&[-0.75; 160], origin + 1_000_000_000);
@@ -2165,7 +2174,12 @@ fn whole_pause_and_muted_dictation_are_mutually_exclusive_in_one_session() {
     assert!(!owner.set_mic_muted(&id, true));
     assert!(!owner.set_mic_muted(&id, false));
     assert!(arbiter.try_acquire(Holder::Dictation).is_none());
-    assert!(owner.set_paused(&id, 1, false));
+    let paused = owner.recording_controls().unwrap();
+    assert_eq!(paused.pause, PauseMode::Paused);
+    assert!(paused.pause_ready && !paused.mic_ready);
+    assert!(!owner.set_edge_paused(original.stamp, false));
+    assert!(owner.set_edge_paused(paused.stamp, false));
+    assert!(!owner.set_edge_paused(paused.stamp, false));
     let (tx, rx) = std::sync::mpsc::channel();
     let scratch = owner.scratch.clone();
     let reserved_id = id.clone();
@@ -2209,7 +2223,14 @@ fn whole_pause_and_muted_dictation_are_mutually_exclusive_in_one_session() {
     // A whole-source resume has closed lending. Only a later, explicit mic-only
     // mute may lend; the system source keeps running.
     assert!(arbiter.try_acquire(Holder::Dictation).is_none());
-    assert!(owner.set_mic_muted(&id, true));
+    let resumed = owner.recording_controls().unwrap();
+    assert_eq!(
+        (resumed.mic, resumed.pause),
+        (MicMode::Recording, PauseMode::Live)
+    );
+    assert!(!owner.set_edge_mic_muted(original.stamp, true));
+    assert!(owner.set_edge_mic_muted(resumed.stamp, true));
+    assert!(!owner.set_edge_mic_muted(resumed.stamp, true));
     assert!(!owner.set_paused(&id, 1, true));
     wait_until(|| {
         poll_without_open(&owner, &id).unwrap();
@@ -2219,11 +2240,16 @@ fn whole_pause_and_muted_dictation_are_mutually_exclusive_in_one_session() {
     let dictation = arbiter.try_acquire(Holder::Dictation).unwrap();
     assert!(!owner.set_paused(&id, 1, true));
     assert!(!owner.set_mic_muted(&id, false));
+    let muted = owner.recording_controls().unwrap();
+    assert_eq!(muted.mic, MicMode::Muted);
+    assert!(!muted.mic_ready && !muted.pause_ready);
+    assert!(!owner.set_edge_mic_muted(muted.stamp, false));
     assert!(owner.snapshot().mic_dictation_active);
     mac.push(&vec![0.375; 16_000], origin + 6_000_000_000);
     drop(dictation);
     assert_eq!(owner.snapshot().mic_mode, Some(MicMode::Muted));
-    assert!(owner.set_mic_muted(&id, false));
+    assert!(owner.recording_controls().unwrap().mic_ready);
+    assert!(owner.set_edge_mic_muted(muted.stamp, false));
     assert!(arbiter.try_acquire(Holder::Dictation).is_none());
     let (tx, rx) = std::sync::mpsc::channel();
     owner
@@ -2245,6 +2271,10 @@ fn whole_pause_and_muted_dictation_are_mutually_exclusive_in_one_session() {
         owner.snapshot().mic_mode == Some(MicMode::Recording)
     });
     assert!(owner.snapshot().pause_ready);
+    // Same pause epoch and same live recording again, but a different mic
+    // segment: a click from before the mic mute/resume is not current consent.
+    assert!(!owner.set_edge_mic_muted(resumed.stamp, true));
+    assert!(!owner.set_edge_paused(resumed.stamp, true));
     assert!(owner.set_paused(&id, 1, true));
     wait_until(|| {
         poll().unwrap();

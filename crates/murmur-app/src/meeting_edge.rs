@@ -1,41 +1,37 @@
-//! An unobtrusive return path while a meeting is recording behind another window.
-
-use murmur_core::meetings::{Generation, Source};
-use murmur_runtime::meetings::{Activity, PauseMode};
-use rune::{
-    Align, AppHandle, Cx, DisplayTarget, El, KeyPolicy, OverlayHandle, OverlayInput,
-    OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, col, el, row, text,
-};
+//! A content-free return path and controls for a meeting behind another window.
 
 use crate::i18n::Strings;
 use crate::main_window::Main;
 use crate::theme::{Tokens, radius, space, text as type_};
+use crate::ui;
+use murmur_runtime::meetings::{ControlStamp, MicMode, PauseMode, RecordingControls};
+use rune::{
+    Align, AppHandle, Cx, DisplayTarget, El, KeyPolicy, OverlayHandle, OverlayInput,
+    OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, col, row, text,
+};
 
-const SIZE: (f32, f32) = (47.0, 63.0);
+// Only the two compact buttons accept clicks while folded. The transparent
+// space to their left fits the expanded menu without moving the clock.
+const SIZE: (f32, f32) = (298.0, 126.0);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Live {
-    generation: Generation,
-    secs: u64,
-    lost: Option<Source>,
-    pause: PauseMode,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Command {
+    Open,
+    MuteMic,
+    ResumeMic,
+    Pause,
+    Resume,
+    Stop,
 }
 
-impl Live {
-    fn from_activity(activity: Option<Activity>) -> Option<Self> {
-        match activity? {
-            Activity::Recording {
-                generation,
-                elapsed_secs,
-                lost,
-                pause,
-            } => Some(Self {
-                generation,
-                secs: elapsed_secs,
-                lost,
-                pause,
-            }),
-            Activity::Opening | Activity::Stopping | Activity::Processing => None,
+impl Command {
+    pub(crate) fn available(self, live: RecordingControls) -> bool {
+        match self {
+            Self::Open | Self::Stop => true,
+            Self::MuteMic => live.mic_ready && live.mic == MicMode::Recording,
+            Self::ResumeMic => live.mic_ready && live.mic == MicMode::Muted,
+            Self::Pause => live.pause_ready && live.pause == PauseMode::Live,
+            Self::Resume => live.pause_ready && live.pause == PauseMode::Paused,
         }
     }
 }
@@ -44,11 +40,16 @@ impl Live {
 pub(crate) struct Edge {
     focused: bool,
     panel: Option<OverlayHandle<Card>>,
-    shown: Option<(Live, bool)>,
+    shown: Option<(RecordingControls, bool)>,
     placement: Option<OverlayPlacement>,
 }
 
 impl Edge {
+    pub(crate) fn showing(&self, stamp: ControlStamp) -> bool {
+        self.shown
+            .is_some_and(|(l, _)| l.stamp.generation == stamp.generation)
+    }
+
     pub(crate) fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
     }
@@ -57,11 +58,11 @@ impl Edge {
     pub(crate) fn sync(
         &mut self,
         main: Option<AppHandle<Main>>,
-        activity: Option<Activity>,
+        live: Option<RecordingControls>,
         meetings_tab: bool,
         strings: &'static Strings,
     ) {
-        let Some(live) = Live::from_activity(activity) else {
+        let Some(live) = live else {
             if let Some(panel) = self.panel.take() {
                 panel.close();
             }
@@ -73,6 +74,11 @@ impl Edge {
             if self.shown.take().is_some()
                 && let Some(panel) = &self.panel
             {
+                panel.update(|card, tx| {
+                    tx.cancel_pointer();
+                    card.value = None;
+                    card.expanded = false;
+                });
                 panel.hide();
             }
             return;
@@ -89,8 +95,9 @@ impl Edge {
                     configured(),
                     Card {
                         value: None,
-                        open: Box::new(move |generation| {
-                            main_window.update(move |main, _| main.open_live_meeting(generation));
+                        expanded: false,
+                        send: Box::new(move |stamp, cmd| {
+                            main_window.update(move |main, _| main.edge_meeting_action(stamp, cmd));
                         }),
                     },
                 )
@@ -109,7 +116,7 @@ impl Edge {
             panel.set_placement(placement);
             self.placement = placement;
         }
-        panel.update(move |card, _| card.value = Some((live, strings)));
+        panel.update(move |card, tx| card.apply(live, strings, tx));
         if self.shown.replace(state).is_none() {
             panel.show();
         }
@@ -117,8 +124,41 @@ impl Edge {
 }
 
 struct Card {
-    value: Option<(Live, &'static Strings)>,
-    open: Box<dyn Fn(Generation)>,
+    value: Option<(RecordingControls, &'static Strings)>,
+    expanded: bool,
+    send: Box<dyn Fn(ControlStamp, Command)>,
+}
+
+impl Card {
+    fn apply(&mut self, live: RecordingControls, s: &'static Strings, tx: &mut rune::Tx) {
+        // A held press must not turn from "pause" into "resume" while the
+        // pointer rests over the same coordinates. Ordinary clock ticks are fine.
+        if self.value.is_some_and(|(before, strings)| {
+            let before = RecordingControls {
+                elapsed_secs: live.elapsed_secs,
+                ..before
+            };
+            before != live || strings.locale.tight() != s.locale.tight()
+        }) {
+            tx.cancel_pointer();
+        }
+        if self
+            .value
+            .is_none_or(|(prev, _)| prev.stamp.generation != live.stamp.generation)
+        {
+            self.expanded = false;
+        }
+        self.value = Some((live, s));
+    }
+
+    fn dispatch(&mut self, seen: ControlStamp, cmd: Command) {
+        let Some((live, _)) = self.value else { return };
+        if live.stamp != seen || !cmd.available(live) || (!self.expanded && cmd != Command::Open) {
+            return;
+        }
+        self.expanded = false;
+        (self.send)(seen, cmd);
+    }
 }
 
 fn edge_position([_, _, width, height]: [f64; 4]) -> OverlayPlacement {
@@ -151,158 +191,129 @@ fn configured() -> rune::ConfiguredOverlay<Card> {
 }
 
 fn view(card: &Card, _: &mut Cx<Card>) -> El {
-    let root = el().w_full().h_full().center();
+    let mut root = row()
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_end()
+        .gap(space::S1);
     let Some((live, s)) = card.value else {
         return root;
     };
     let t = Tokens::dark();
-    let clock = format!("{:02}:{:02}", live.secs / 60, live.secs % 60);
-    let label = if live.pause == PauseMode::Live {
-        s.meeting_return_to_live(&clock, live.lost)
-    } else {
-        format!(
-            "{} {clock}",
-            match live.pause {
-                PauseMode::Pausing => s.meetings.pausing_all,
-                PauseMode::Paused => s.meetings.paused_all,
-                _ => s.meetings.resuming_all,
-            }
-        )
-    };
-    let signal = if live.lost.is_some() || live.pause != PauseMode::Live {
+    let stamp = live.stamp;
+    let clock = format!(
+        "{:02}:{:02}",
+        live.elapsed_secs / 60,
+        live.elapsed_secs % 60
+    );
+    let status = s.meeting_edge_status(live);
+    let signal = if live.lost.is_some() {
+        t.red
+    } else if live.pause != PauseMode::Live || live.mic != MicMode::Recording {
         t.yellow
     } else {
         t.green
     };
-    let capture = live.generation;
-    root.child(
-        col()
-            .key("return-to-recording")
-            .size(43.0, 59.0)
-            .center()
+    let symbol = match (live.lost, live.pause, live.mic) {
+        (Some(_), _, _) => "!",
+        (_, PauseMode::Paused, _) => "Ⅱ",
+        (_, PauseMode::Live, MicMode::Recording | MicMode::Muted) => "●",
+        _ => "…",
+    };
+    if card.expanded {
+        let mic = match live.mic {
+            MicMode::Muted | MicMode::Resuming => (Command::ResumeMic, s.meetings.resume_mic),
+            _ => (Command::MuteMic, s.meeting_edge_mute()),
+        };
+        let pause = match live.pause {
+            PauseMode::Paused | PauseMode::Resuming => (Command::Resume, s.meetings.resume_all),
+            _ => (Command::Pause, s.meetings.pause_all),
+        };
+        let mut menu = col()
+            .key("edge-actions")
+            .hit()
+            .w(144.0)
+            .padding(space::S1)
             .gap(space::S1)
             .radius(radius::PANEL)
             .fill(t.glass_solid)
-            .border(1.0, t.glass_edge)
-            .hover_fill(t.fill_hover)
-            .press(t.fill_active)
-            .role("button")
-            .focusable(true)
-            .label(label)
-            .hit()
-            .on_press(move |card: &mut Card| (card.open)(capture))
-            .child(text("↗").font(type_::SMALL).color(t.ink2).a11y_hidden())
-            .child(if live.pause == PauseMode::Live {
-                row().items_center().gap(3.0).a11y_hidden().children(
-                    [5.0, 9.0, 6.0]
-                        .into_iter()
-                        .map(|height| el().size(3.0, height).radius(radius::FULL).fill(signal))
-                        .collect::<Vec<_>>(),
-                )
-            } else {
-                // Distinct from the amber source-loss waveform, even without color.
-                text("Ⅱ").font(type_::SMALL).color(signal).a11y_hidden()
+            .border(1.0, t.glass_edge);
+        for (key, (cmd, label)) in [
+            ("edge-mic", mic),
+            ("edge-pause", pause),
+            ("edge-stop", (Command::Stop, s.meetings.stop)),
+        ] {
+            let enabled = cmd.available(live);
+            let button = ui::button(t, key, label, false, !enabled, move |card: &mut Card| {
+                card.dispatch(stamp, cmd)
             })
+            .w_full();
+            menu = menu.child(if enabled { button.hit() } else { button });
+        }
+        root = root.child(menu);
+    }
+    root.child(
+        row()
+            .key("edge-pill")
+            .items_center()
+            .padding(space::S1)
+            .gap(2.0)
+            .radius(radius::PANEL)
+            .fill(t.glass_solid)
+            .border(1.0, t.glass_edge)
             .child(
-                text(clock)
-                    .key("elapsed")
-                    .font(type_::NUMERIC_SMALL)
-                    .color(t.ink)
-                    .a11y_hidden(),
+                col()
+                    .key("return-to-recording")
+                    .size(102.0, 44.0)
+                    .center()
+                    .gap(1.0)
+                    .radius(radius::CONTROL)
+                    .hover_fill(t.fill_hover)
+                    .press(t.fill_active)
+                    .role("button")
+                    .focusable(true)
+                    .label(s.meeting_edge_open(&clock, status))
+                    .hit()
+                    .on_press(move |card: &mut Card| card.dispatch(stamp, Command::Open))
+                    .child(
+                        text(status)
+                            .key("edge-status")
+                            .font(type_::CAPTION)
+                            .color(signal)
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(space::S1)
+                            .a11y_hidden()
+                            .child(text(symbol).font(type_::CAPTION).color(signal))
+                            .child(text(clock).key("elapsed").font(type_::NUMERIC).color(t.ink))
+                            .child(text("↗").font(type_::CAPTION).color(t.ink2)),
+                    ),
+            )
+            .child(
+                ui::icon_button(
+                    t,
+                    "edge-options",
+                    if card.expanded { "×" } else { "⋯" },
+                    s.meeting_edge_options(card.expanded),
+                    false,
+                    move |card: &mut Card| {
+                        if card
+                            .value
+                            .is_some_and(|(l, _)| l.stamp.generation == stamp.generation)
+                        {
+                            card.expanded = !card.expanded;
+                        }
+                    },
+                )
+                .size(30.0, 44.0)
+                .hit(),
             ),
     )
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::i18n;
-    use rune::{Env, Runtime};
-    use std::{cell::Cell, rc::Rc};
-
-    #[test]
-    fn only_active_capture_maps_to_an_edge_control() {
-        for state in [
-            None,
-            Some(Activity::Opening),
-            Some(Activity::Stopping),
-            Some(Activity::Processing),
-        ] {
-            assert_eq!(Live::from_activity(state), None);
-        }
-        assert_eq!(
-            Live::from_activity(Some(Activity::Recording {
-                generation: Generation(13),
-                elapsed_secs: 65,
-                lost: Some(Source::Microphone),
-                pause: PauseMode::Live,
-            })),
-            Some(Live {
-                generation: Generation(13),
-                secs: 65,
-                lost: Some(Source::Microphone),
-                pause: PauseMode::Live,
-            }),
-        );
-    }
-
-    #[test]
-    fn edge_position_scales_with_resolution_and_ignores_native_origin() {
-        for [x, y, w, h] in [[0., 0., 1440., 900.], [-1440., 500., 2560., 1440.]] {
-            assert_eq!(
-                edge_position([x, y, w, h]),
-                OverlayPlacement::Rect {
-                    x: w as f32 - SIZE.0 - 5.0,
-                    y: (h as f32 - SIZE.1) / 2.0,
-                    width: SIZE.0,
-                    height: SIZE.1,
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn live_control_is_nonactivating_localized_and_clickable() {
-        let options = configured().options;
-        assert_eq!(options.keys, KeyPolicy::None);
-        assert_eq!(options.input, OverlayInput::Regions);
-        assert_eq!(options.display, DisplayTarget::Primary);
-        assert!(!options.follow_pointer && options.exclude_from_capture && !options.prewarm);
-        for strings in [&i18n::EN, &i18n::JA] {
-            let chosen = Rc::new(Cell::new(None));
-            let clicked = chosen.clone();
-            let mut rt = Runtime::new(
-                Card {
-                    value: Some((
-                        Live {
-                            generation: Generation(7),
-                            secs: 65,
-                            lost: None,
-                            pause: PauseMode::Live,
-                        },
-                        strings,
-                    )),
-                    open: Box::new(move |id| clicked.set(Some(id))),
-                },
-                view,
-                SIZE,
-                Env::new(true, 2.0),
-            );
-            rt.frame(0.0);
-            assert!(
-                rt.elements()
-                    .iter()
-                    .any(|e| e.text.as_deref() == Some("01:05"))
-            );
-            assert!(
-                rt.a11y_json()
-                    .contains(&strings.meeting_return_to_live("01:05", None))
-            );
-            let (x, y) = rt.find("return-to-recording").unwrap();
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(0.01);
-            assert_eq!(chosen.get(), Some(Generation(7)));
-        }
-    }
-}
+mod tests;

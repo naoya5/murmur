@@ -1033,21 +1033,73 @@ impl Strings {
         }
     }
 
-    /// Accessible name for the floating return-to-recording control.
-    pub fn meeting_return_to_live(&self, clock: &str, lost: Option<Source>) -> String {
+    /// Keep the state short enough for the folded edge control. A transition or
+    /// source error must never look like a successful mute/pause.
+    pub fn meeting_edge_status(
+        &self,
+        controls: murmur_runtime::meetings::RecordingControls,
+    ) -> &'static str {
+        use murmur_runtime::meetings::{MicMode, PauseMode};
+        let (en, ja) = match (controls.lost, controls.pause, controls.mic) {
+            (Some(Source::Microphone), _, _) => ("Mic lost", "マイク断"),
+            (Some(Source::MacAudio), _, _) => ("Mac audio lost", "Mac音声断"),
+            (_, PauseMode::Pausing, _) => ("Pausing…", "一時停止処理中"),
+            (_, PauseMode::Paused, _) => ("Paused", "一時停止中"),
+            (_, PauseMode::Resuming, _) => ("Checking audio…", "両音源を確認中"),
+            (_, PauseMode::Live, MicMode::Muting) => ("Muting mic…", "マイク停止処理中"),
+            (_, PauseMode::Live, MicMode::Muted) => ("Mac audio only", "Mac音声のみ"),
+            (_, PauseMode::Live, MicMode::Resuming) => ("Opening mic…", "マイク再開中"),
+            (_, PauseMode::Live, MicMode::Recording) => ("Mic + Mac", "マイクとMac音声"),
+        };
+        if self.locale.tight() { ja } else { en }
+    }
+
+    pub fn meeting_edge_mute(&self) -> &'static str {
+        if self.locale.tight() {
+            "マイク録音を停止"
+        } else {
+            "Mute mic in Murmur"
+        }
+    }
+
+    pub fn meeting_edge_options(&self, expanded: bool) -> String {
+        match expanded {
+            true => pick(
+                self.locale.tight(),
+                "Hide recording controls",
+                "録音操作を閉じる",
+            ),
+            false => pick(
+                self.locale.tight(),
+                "Show recording controls",
+                "録音操作を開く",
+            ),
+        }
+    }
+
+    pub fn meeting_edge_open(&self, clock: &str, status: &str) -> String {
         let name = pick(
             self.locale.tight(),
-            "Open ongoing meeting recording",
-            "録音中の会議を開く",
+            "Open current meeting",
+            "今の会議を開く",
         );
-        let name = format!("{name} ({clock})");
-        if let Some(source) = lost {
-            return format!(
-                "{name}. {}",
-                self.meeting_notice(Notice::SourceLost(source))
-            );
-        }
-        name
+        format!("{name}: {status} ({clock})")
+    }
+
+    pub fn meeting_edge_resume_refused(&self) -> String {
+        pick(
+            self.locale.tight(),
+            "Recording did not resume. Check the current meeting and whether dictation is using the microphone.",
+            "録音は再開しませんでした。会議の状態と、音声入力がマイクを使用中でないかを確認してください。",
+        )
+    }
+
+    pub fn meeting_edge_resume_mic_check(&self) -> String {
+        pick(
+            self.locale.tight(),
+            "Record your microphone again? Mac audio is already recording.",
+            "マイクの録音を再開しますか？ Mac音声の録音は継続しています。",
+        )
     }
 
     /// What a coarse notice says, as a toast.

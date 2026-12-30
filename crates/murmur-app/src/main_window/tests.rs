@@ -1962,6 +1962,102 @@ fn meeting_notes_with_models_classify_and_reopen_from_the_japanese_detail() {
     screen.services.refiner().shutdown();
 }
 
+#[test]
+fn edge_decisions_open_only_the_current_meeting_and_require_confirmation() {
+    use murmur_core::meetings::Generation;
+    let stamp = ControlStamp {
+        generation: Generation(53),
+        pause_epoch: 2,
+        mic_segment: 3,
+    };
+    for ja in [true, false] {
+        let mut screen = meetings_screen("edge-consent", true, ja, (720., 480.));
+        let old = seed_meeting(&screen, 2);
+        screen.press("nav-meetings");
+        screen.update(|main| main.meetings().unwrap().select(Some(old)));
+        for (sheet, key, action) in [
+            (
+                EdgeSheet::Mic,
+                "confirm-edge-mic-resume",
+                ConfirmAction::ResumeEdgeMic(stamp),
+            ),
+            (
+                EdgeSheet::Both,
+                "confirm-resume-meeting",
+                ConfirmAction::ResumeEdgeMeeting(stamp),
+            ),
+            (
+                EdgeSheet::Stop,
+                "confirm-stop-meeting",
+                ConfirmAction::StopMeeting(stamp.generation),
+            ),
+        ] {
+            screen.update(|main| main.open_edge_sheet(stamp, sheet));
+            assert!(screen.has(key));
+            assert!(screen.rt.state.meeting_records_hidden);
+            assert!(!screen.text().contains("the local side"));
+            assert_eq!(screen.rt.state.confirm().unwrap().action, action);
+            screen.key(Key::Escape);
+            assert!(!screen.has(key));
+            assert!(
+                screen
+                    .services
+                    .meetings()
+                    .unwrap()
+                    .recording_controls()
+                    .is_none()
+            );
+            // Accepting a stale sheet cannot start or stop a new capture.
+            screen.update(|main| main.open_edge_sheet(stamp, sheet));
+            for _ in 0..4 {
+                if screen
+                    .rt
+                    .elements()
+                    .iter()
+                    .any(|e| e.focused && e.key.as_deref() == Some("sheet-confirm"))
+                {
+                    break;
+                }
+                screen.key(Key::Tab);
+            }
+            assert!(
+                screen
+                    .rt
+                    .elements()
+                    .iter()
+                    .any(|e| e.focused && e.key.as_deref() == Some("sheet-confirm"))
+            );
+            screen.key(Key::Text(" ".into()));
+            screen.rt.key_up(Key::Text(" ".into()).into());
+            screen.settle();
+            assert!(
+                screen.rt.state.confirm().is_none(),
+                "Space released on confirm dismisses the sheet"
+            );
+            if matches!(sheet, EdgeSheet::Mic | EdgeSheet::Both) {
+                let message = screen.rt.state.t().meeting_edge_resume_refused();
+                assert_eq!(
+                    ui::toast_text(screen.rt.state.toasts()),
+                    Some(message.as_str())
+                );
+                assert!(
+                    screen.text().contains(&message),
+                    "the refusal must be visible"
+                );
+            }
+            assert!(!screen.has(key));
+            assert!(
+                screen
+                    .services
+                    .meetings()
+                    .unwrap()
+                    .recording_controls()
+                    .is_none()
+            );
+        }
+    }
+}
+
 // UI-only input: a real Rune view over a fake recording snapshot and an idle coordinator.
 fn fake_recording(screen: &mut Screen, id: &str, elapsed: u64) {
     let id = id.to_owned();

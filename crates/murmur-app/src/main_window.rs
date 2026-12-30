@@ -31,12 +31,14 @@ use rune::{AppHandle, Cx, El, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::i18n::Strings;
+use crate::meeting_edge::Command as EdgeCommand;
 use crate::theme::{Tokens, geometry, radius, space, text as type_};
 use crate::ui::{self, Confirm, Toast};
 use crate::updater;
 use crate::views::{
     self, Snapshot, dictionary, history, home, meetings, models, onboarding, settings,
 };
+use murmur_runtime::meetings::ControlStamp;
 
 /// The window's size in points: room for the sidebar and a content panel.
 pub const SIZE: (f32, f32) = (980.0, 660.0);
@@ -95,6 +97,15 @@ pub struct ConfirmRequest {
     pub action: ConfirmAction,
 }
 
+/// Commands requiring a foreground, keyboard-accessible decision, never a second
+/// click in the edge panel. No audio device is opened by presenting the sheet.
+#[derive(Clone, Copy)]
+enum EdgeSheet {
+    Mic,
+    Both,
+    Stop,
+}
+
 /// What a confirmed sheet does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmAction {
@@ -115,6 +126,8 @@ pub enum ConfirmAction {
     /// End only the recording for which the sheet was opened.
     StopMeeting(murmur_core::meetings::Generation),
     ResumeMeeting(String, u64),
+    ResumeEdgeMic(ControlStamp),
+    ResumeEdgeMeeting(ControlStamp),
     /// Delete one recording and the audio kept for it.
     DeleteMeeting(String),
     DeleteImport(murmur_runtime::adapters::store::ImportId, u64, u64, u64),
@@ -927,15 +940,64 @@ impl Main {
     }
 
     fn sync_meeting_edge(&mut self) {
-        let activity = self
+        let live = self
             .settings
             .meetings_enabled
-            .then(|| self.meetings().and_then(|m| m.activity()))
+            .then(|| self.meetings().and_then(|m| m.recording_controls()))
             .flatten();
         let handle = self.handle();
         let meetings_tab = self.showing_meetings();
         self.meeting_edge
-            .sync(handle, activity, meetings_tab, self.strings);
+            .sync(handle, live, meetings_tab, self.strings);
+    }
+
+    pub(crate) fn edge_meeting_action(&mut self, stamp: ControlStamp, cmd: EdgeCommand) {
+        if !self.settings.meetings_enabled || !self.meeting_edge.showing(stamp) {
+            return;
+        }
+        let Some(meetings) = self.meetings().cloned() else {
+            return;
+        };
+        let Some(live) = meetings.recording_controls() else {
+            return;
+        };
+        if live.stamp != stamp || !cmd.available(live) {
+            return;
+        }
+        match cmd {
+            EdgeCommand::Open => self.open_live_meeting(stamp.generation),
+            EdgeCommand::MuteMic => {
+                meetings.set_edge_mic_muted(stamp, true);
+            }
+            EdgeCommand::Pause => {
+                meetings.set_edge_paused(stamp, true);
+            }
+            EdgeCommand::Resume => self.open_edge_sheet(stamp, EdgeSheet::Both),
+            EdgeCommand::ResumeMic => self.open_edge_sheet(stamp, EdgeSheet::Mic),
+            EdgeCommand::Stop => self.open_edge_sheet(stamp, EdgeSheet::Stop),
+        }
+    }
+
+    fn open_edge_sheet(&mut self, stamp: ControlStamp, sheet: EdgeSheet) {
+        self.open_private_meetings();
+        match sheet {
+            EdgeSheet::Both => self.ask_meeting_resume(ConfirmAction::ResumeEdgeMeeting(stamp)),
+            EdgeSheet::Mic => {
+                let s = self.t();
+                self.ask(
+                    Confirm {
+                        key: "confirm-edge-mic-resume",
+                        title: s.meetings.resume_mic.to_owned(),
+                        body: s.meeting_edge_resume_mic_check(),
+                        confirm_label: s.meetings.resume_mic.to_owned(),
+                        cancel_label: s.common.cancel.to_owned(),
+                        destructive: false,
+                    },
+                    ConfirmAction::ResumeEdgeMic(stamp),
+                );
+            }
+            EdgeSheet::Stop => self.ask_meeting_stop(stamp.generation),
+        }
     }
 
     pub(crate) fn open_live_meeting(&mut self, expected: murmur_core::meetings::Generation) {
@@ -1005,6 +1067,10 @@ impl Main {
         {
             return;
         }
+        self.ask_meeting_resume(ConfirmAction::ResumeMeeting(id.to_owned(), epoch));
+    }
+
+    fn ask_meeting_resume(&mut self, action: ConfirmAction) {
         let s = self.t();
         self.ask(
             Confirm {
@@ -1015,7 +1081,7 @@ impl Main {
                 cancel_label: s.common.cancel.to_owned(),
                 destructive: false,
             },
-            ConfirmAction::ResumeMeeting(id.to_owned(), epoch),
+            action,
         );
     }
 
@@ -1026,6 +1092,10 @@ impl Main {
         else {
             return;
         };
+        self.ask_meeting_stop(generation);
+    }
+
+    fn ask_meeting_stop(&mut self, generation: murmur_core::meetings::Generation) {
         let s = self.t();
         self.ask(
             Confirm {
@@ -1729,6 +1799,21 @@ fn confirm_action(main: &mut Main, action: ConfirmAction) {
         ConfirmAction::StopMeeting(generation) => {
             if let Some(meetings) = main.meetings() {
                 meetings.stop_recording(generation);
+            }
+        }
+        ConfirmAction::ResumeEdgeMic(stamp) | ConfirmAction::ResumeEdgeMeeting(stamp) => {
+            let accepted = main.meetings().is_some_and(|m| {
+                if matches!(action, ConfirmAction::ResumeEdgeMic(_)) {
+                    m.set_edge_mic_muted(stamp, false)
+                } else {
+                    m.set_edge_paused(stamp, false)
+                }
+            });
+            if !accepted {
+                // A different capture, an intervening transition or a dictation
+                // lease may invalidate consent while the sheet is on screen.
+                main.meetings_changed();
+                main.toast(main.t().meeting_edge_resume_refused());
             }
         }
         ConfirmAction::ResumeMeeting(id, epoch) => {
