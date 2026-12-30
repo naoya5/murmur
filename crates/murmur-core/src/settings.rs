@@ -9,6 +9,9 @@
 //!        in `crates/murmur-runtime/src/settings_apply.rs`; the UI edits them in
 //!        `crates/murmur-app/src/views/settings.rs`.
 
+mod dictation_modes;
+pub use dictation_modes::{DictationModes, ModeError, NamedDictationMode};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -268,11 +271,14 @@ pub struct Settings {
     pub dictionary: Vec<DictionaryEntry>,
     pub dictation_profiles_enabled: bool,
     pub dictation_profiles: Vec<AppDictationProfile>,
+    pub dictation_modes: DictationModes,
     pub typing_wpm_en: u32,
     pub typing_cpm_ja: u32,
     pub history_retention: HistoryRetention,
     /// Opt-in shortcut for the local, copy-only history picker.
     pub quick_history_enabled: bool,
+    /// Opt-in, local-only text previews in the History screen.
+    pub history_reformat_enabled: bool,
     pub launch_at_login: bool,
     pub auto_check_updates: bool,
     pub ui_language: UiLanguage,
@@ -341,10 +347,12 @@ impl Default for Settings {
             dictionary: Vec::new(),
             dictation_profiles_enabled: false,
             dictation_profiles: Vec::new(),
+            dictation_modes: DictationModes::default(),
             typing_wpm_en: 40,
             typing_cpm_ja: 80,
             history_retention: HistoryRetention::Forever,
             quick_history_enabled: false,
+            history_reformat_enabled: false,
             launch_at_login: false,
             auto_check_updates: true,
             ui_language: UiLanguage::System,
@@ -384,10 +392,12 @@ pub enum SettingKey {
     Dictionary,
     DictationProfilesEnabled,
     DictationProfiles,
+    DictationModes,
     TypingWpmEn,
     TypingCpmJa,
     HistoryRetention,
     QuickHistoryEnabled,
+    HistoryReformatEnabled,
     LaunchAtLogin,
     AutoCheckUpdates,
     UiLanguage,
@@ -476,10 +486,12 @@ impl Settings {
             dictionary,
             dictation_profiles_enabled,
             dictation_profiles,
+            dictation_modes,
             typing_wpm_en,
             typing_cpm_ja,
             history_retention,
             quick_history_enabled,
+            history_reformat_enabled,
             launch_at_login,
             auto_check_updates,
             ui_language,
@@ -533,6 +545,10 @@ impl Settings {
             *dictation_profiles != new.dictation_profiles,
             SettingKey::DictationProfiles,
         );
+        check(
+            *dictation_modes != new.dictation_modes,
+            SettingKey::DictationModes,
+        );
         check(*typing_wpm_en != new.typing_wpm_en, SettingKey::TypingWpmEn);
         check(*typing_cpm_ja != new.typing_cpm_ja, SettingKey::TypingCpmJa);
         check(
@@ -542,6 +558,10 @@ impl Settings {
         check(
             *quick_history_enabled != new.quick_history_enabled,
             SettingKey::QuickHistoryEnabled,
+        );
+        check(
+            *history_reformat_enabled != new.history_reformat_enabled,
+            SettingKey::HistoryReformatEnabled,
         );
         check(
             *launch_at_login != new.launch_at_login,
@@ -669,6 +689,9 @@ impl Settings {
             if entry.written.trim().is_empty() {
                 return invalid(SettingKey::Dictionary, "written form is empty");
             }
+        }
+        if !self.dictation_modes.valid() {
+            return invalid(SettingKey::DictationModes, "invalid mode list or selection");
         }
         if self.dictation_profiles.len() > MAX_DICTATION_PROFILES {
             return invalid(SettingKey::DictationProfiles, "too many profiles");
@@ -1269,6 +1292,10 @@ mod tests {
                 SettingKey::HistoryRetention,
             ),
             (
+                Box::new(|s| s.history_reformat_enabled = true),
+                SettingKey::HistoryReformatEnabled,
+            ),
+            (
                 Box::new(|s| s.launch_at_login = true),
                 SettingKey::LaunchAtLogin,
             ),
@@ -1334,7 +1361,7 @@ mod tests {
         // Every key is exercised exactly once (keep this list in step with `SettingKey`).
         seen.sort_by_key(|k| format!("{k:?}"));
         seen.dedup();
-        assert_eq!(seen.len(), 27);
+        assert_eq!(seen.len(), 28);
     }
 
     #[test]

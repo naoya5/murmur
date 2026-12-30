@@ -329,6 +329,8 @@ fn home_offers_no_preview_before_the_first_dictation() {
     assert!(!screen.has("home-chart"), "no chart before the first row");
 }
 
+mod reformat;
+
 #[test]
 fn history_pages_searches_and_opens_the_original_text() {
     let mut rows: Vec<TranscriptRow> = (0..25)
@@ -933,6 +935,8 @@ fn settings_renders_in_both_languages_and_a_toggle_saves() {
     );
     assert!(screen.has("settings-refine-lists"), "and its plans appear");
 }
+
+mod named_modes;
 
 #[test]
 fn app_profile_settings_add_validate_toggle_and_remove_through_rune() {

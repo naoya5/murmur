@@ -16,6 +16,9 @@ use crate::app::App;
 use crate::host::RuntimeHost;
 use crate::task;
 
+mod modes;
+pub use modes::{ModeChange, ModeSaveError, edit_dictation_modes};
+
 #[derive(Debug, thiserror::Error, Serialize)]
 #[serde(tag = "kind", content = "message", rename_all = "snake_case")]
 pub enum ApplyError {
@@ -54,11 +57,17 @@ pub fn update(
     }
     requested.validate()?;
     let mut next = requested;
+    // Named modes are edited through the field-scoped transaction, never by a whole
+    // settings snapshot from an unrelated control or the tray. Do not restore stale modes.
+    next.dictation_modes.clone_from(&old.dictation_modes);
     // Re-enabling Meetings must not silently resume foreground-app sampling.
     if !next.meetings_enabled {
         next.meeting_app_suggestions = false;
         next.meetings_export_folder = None;
     }
+    // Only an explicit Privacy toggle can change this consent. A delayed tray/UI save
+    // (even one prepared before the opt-out) must retain the latest committed value.
+    next.history_reformat_enabled = old.history_reformat_enabled;
     next.schema_version = old.schema_version;
     // Re-enabling Meetings must never silently restore agent access.
     next.meetings_agent_access &= old.meetings_enabled && next.meetings_enabled;
@@ -199,6 +208,28 @@ fn save_and_publish(
     }
     publish();
     Ok(())
+}
+
+/// Change only History reformat consent, serialized with all settings writers. The editor
+/// submits one explicit toggle at a time and never hands in an entire settings snapshot.
+pub fn set_history_reformat_enabled(services: &App, enabled: bool) -> Result<(), ApplyError> {
+    let _update = services
+        .settings_update
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let old = services.settings();
+    if old.history_reformat_enabled == enabled {
+        return Ok(());
+    }
+    let mut next = (*old).clone();
+    next.history_reformat_enabled = enabled;
+    next.validate()?;
+    save_and_publish(
+        &services.paths().settings,
+        &next,
+        || services.replace_settings(next.clone()),
+        || {},
+    )
 }
 
 /// A clash between a feature hotkey (annotations, translation; each while its feature is on) and
@@ -459,7 +490,10 @@ fn apply(
         SettingKey::RefineEnabled => Ok(()),
         // Carried by the core RefinePlan from the next hotkey press, including warm-up.
         SettingKey::RefineLists => Ok(()),
-        SettingKey::DictationProfilesEnabled | SettingKey::DictationProfiles => Ok(()),
+        SettingKey::DictationProfilesEnabled
+        | SettingKey::DictationProfiles
+        | SettingKey::DictationModes
+        | SettingKey::HistoryReformatEnabled => Ok(()),
         // The shell starts or drops its focus sampler after the settings are durable.
         SettingKey::MeetingAppSuggestions => Ok(()),
         // Only the next manually opened Save panel uses this preference.

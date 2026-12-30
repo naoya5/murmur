@@ -35,6 +35,8 @@ use crate::meeting_edge::Command as EdgeCommand;
 use crate::theme::{Tokens, geometry, radius, space, text as type_};
 use crate::ui::{self, Confirm, Toast};
 use crate::updater;
+
+mod history_reformat;
 use crate::views::{
     self, Snapshot, dictionary, history, home, meetings, models, onboarding, settings,
 };
@@ -308,6 +310,42 @@ impl Main {
         self.handle.clone()
     }
 
+    /// The mode editor has its own compare-and-apply transaction. Update only its field
+    /// in this window, so a late response never overwrites another control's pending edit.
+    pub(crate) fn write_mode_change(
+        &mut self,
+        expected: murmur_core::settings::DictationModes,
+        change: settings_apply::ModeChange,
+        done: impl FnOnce(&mut Main, bool) + Send + 'static,
+    ) {
+        let Some(services) = self.services.clone() else {
+            done(self, false);
+            return;
+        };
+        self.run(
+            move || {
+                let result = settings_apply::edit_dictation_modes(&services, &expected, change);
+                (services, result)
+            },
+            move |main, (services, result)| {
+                main.settings
+                    .dictation_modes
+                    .clone_from(&services.settings().dictation_modes);
+                if let Err(error) = &result {
+                    use settings_apply::ModeSaveError;
+                    let words = main.t().modes();
+                    let error = match error {
+                        ModeSaveError::Changed => words.changed,
+                        ModeSaveError::Invalid => main.t().settings.apply_invalid,
+                        ModeSaveError::Apply(_) => main.t().settings.apply_save,
+                    };
+                    main.toast(error);
+                }
+                done(main, result.is_ok());
+            },
+        );
+    }
+
     /// The kit `rune-kit`'s text fields paint with, in Murmur's colours.
     pub fn kit(&self) -> Kit {
         ui::kit(self.tokens())
@@ -339,6 +377,7 @@ impl Main {
         if self.tab == tab {
             return;
         }
+        self.history.reformat.close();
         if self.tab == Tab::Meetings {
             self.library.clear();
             self.close_imports();
@@ -612,6 +651,9 @@ impl Main {
         }
         // A page the total no longer covers (rows deleted, a search that matches less) slides back
         // to the last page that exists, and the next read asks for it.
+        self.history
+            .reformat
+            .reconcile(snapshot.history.as_ref(), &self.settings);
         if let Some(page) = &snapshot.history {
             let clamped = views::clamp_offset(self.history.offset, page.total);
             if clamped != self.history.offset {
@@ -647,6 +689,19 @@ impl Main {
         }
         self.display_settings(settings);
         self.sync_meeting_edge();
+        // Out-of-order notifications must not paint a stale mode list or re-enable a
+        // disabled preview. Reconcile the draft against the same committed snapshot.
+        let committed = self.services.as_ref().map(|s| s.settings());
+        if let Some(current) = &committed {
+            self.settings
+                .dictation_modes
+                .clone_from(&current.dictation_modes);
+            self.settings.history_reformat_enabled = current.history_reformat_enabled;
+        }
+        self.history.reformat.reconcile(
+            self.snapshot.as_ref().and_then(|s| s.history.as_ref()),
+            committed.as_deref().unwrap_or(&self.settings),
+        );
         // Turning the experiment off hides its row: a window showing it returns to a screen that
         // exists rather than an empty one.
         self.keep_tab_reachable();

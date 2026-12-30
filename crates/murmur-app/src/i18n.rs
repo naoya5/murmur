@@ -509,6 +509,119 @@ pub struct NotesText {
     pub storage: &'static str,
 }
 
+pub struct ModeText {
+    pub title: &'static str,
+    pub active: &'static str,
+    pub automatic: &'static str,
+    pub hint: &'static str,
+    pub new: &'static str,
+    pub name: &'static str,
+    pub example: &'static str,
+    pub preview: &'static str,
+    pub sample: &'static str,
+    pub invalid_name: &'static str,
+    pub duplicate: &'static str,
+    pub limit: &'static str,
+    pub missing: &'static str,
+    pub confirm_remove: &'static str,
+    pub changed: &'static str,
+    pub saving: &'static str,
+}
+
+impl Strings {
+    pub fn modes(&self) -> ModeText {
+        match self.locale {
+            Locale::En => ModeText {
+                title: "Custom dictation modes",
+                active: "Active mode",
+                automatic: "Automatic",
+                hint: "Choose a mode for your next dictation, in any app. Automatic uses your app profiles and general settings. Named modes use local text rules, not AI cleanup.",
+                new: "New mode",
+                name: "Mode name",
+                example: "e.g. Development",
+                preview: "Example",
+                sample: "um, check the build",
+                invalid_name: "Use 1 to 48 characters on a single line.",
+                duplicate: "A mode with that name already exists.",
+                limit: "Remove a mode before adding another.",
+                missing: "This mode is no longer available.",
+                confirm_remove: "Delete this mode?",
+                changed: "The modes changed. Review the current list before retrying.",
+                saving: "Saving mode…",
+            },
+            Locale::Ja => ModeText {
+                title: "カスタム音声入力モード",
+                active: "使用するモード",
+                automatic: "自動",
+                hint: "次の音声入力から、どのアプリでも選んだモードを使います。「自動」はアプリ別・全体の設定に従います。登録したモードはローカルの整形ルールだけを使い、AI整形は行いません。",
+                new: "モードを作成",
+                name: "モード名",
+                example: "例：開発用",
+                preview: "整形例",
+                sample: "えっと、ビルドを確認します",
+                invalid_name: "改行のない1〜48文字の名前を入力してください。",
+                duplicate: "同じ名前のモードがあります。",
+                limit: "新しく追加するには、既存のモードを削除してください。",
+                missing: "このモードはすでに削除されています。",
+                confirm_remove: "このモードを削除しますか？",
+                changed: "モードが更新されています。現在の一覧を確認してから再試行してください。",
+                saving: "モードを保存中…",
+            },
+        }
+    }
+}
+
+/// History reformatting only applies local text rules, never the optional cleanup model.
+pub(crate) struct HistoryReformatText {
+    pub secure: &'static str,
+    pub clipboard: &'static str,
+    pub enabled: &'static str,
+    pub open: &'static str,
+    pub hint: &'static str,
+    pub raw: &'static str,
+    pub pre_refine: &'static str,
+    pub delivered: &'static str,
+    pub result: &'static str,
+    pub copy: &'static str,
+    pub empty: &'static str,
+    pub unavailable: &'static str,
+}
+
+impl Strings {
+    pub(crate) fn history_reformat(&self) -> HistoryReformatText {
+        match self.locale {
+            Locale::En => HistoryReformatText {
+                secure: "Copy is unavailable while Secure Input is active. Leave the protected field and try again.",
+                clipboard: "Could not write to the clipboard. Try copying the preview again.",
+                enabled: "History reformat previews",
+                open: "Reformat…",
+                hint: "Compare local text styles. Your saved dictation and active mode stay unchanged. No audio or AI model is used.",
+                raw: "Source · recognizer output",
+                pre_refine: "Source · saved text before cleanup or translation",
+                delivered: "Source · saved result (original unavailable)",
+                result: "Reformatted preview",
+                copy: "Copy full reformatted text",
+                empty: "This style leaves no text to copy.",
+                unavailable: "This preview is no longer available. Reopen a retained dictation to try again.",
+            },
+            Locale::Ja => HistoryReformatText {
+                secure: "セキュア入力中はコピーできません。保護された入力欄を離れてから、もう一度お試しください。",
+                clipboard: "クリップボードに書き込めませんでした。もう一度コピーしてください。",
+                enabled: "履歴の再整形プレビュー",
+                open: "再整形する…",
+                hint: "端末内の整形ルールで比較します。履歴や使用中のモードは変わりません。音声やAIモデルは使いません。",
+                raw: "元の文 · 音声認識の出力",
+                pre_refine: "元の文 · AI整形・翻訳前の保存文",
+                delivered: "元の文 · 当時の保存結果（認識原文なし）",
+                result: "再整形のプレビュー",
+                copy: "再整形した全文をコピー",
+                empty: "このモードではコピーできる文字が残りません。",
+                unavailable: "このプレビューは使えなくなりました。保存されている履歴を開き直してください。",
+            },
+        }
+    }
+}
+
 pub struct ProfileText {
     pub title: &'static str,
     pub enabled: &'static str,

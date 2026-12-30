@@ -31,6 +31,7 @@ use crate::theme::{Tokens, space, text as type_};
 use crate::ui::{self, Confirm, Recorded};
 use crate::updater;
 
+mod modes;
 mod profiles;
 pub(crate) mod search;
 
@@ -107,6 +108,7 @@ pub struct State {
     profile_style: murmur_core::settings::DictationStyle,
     /// The input devices, read on the first look at the Recording tab.
     devices: OnceLock<Vec<InputDevice>>,
+    modes: modes::Editor,
 }
 
 impl Default for State {
@@ -121,6 +123,7 @@ impl Default for State {
             search: search::Search::default(),
             profile_style: Default::default(),
             devices: OnceLock::new(),
+            modes: Default::default(),
         }
     }
 }
@@ -1132,6 +1135,7 @@ fn output(main: &Main, t: Tokens) -> El {
         .scroll(rune::ScrollSpec::default())
         .child(ui::group(t, Some(s.settings.text), rows))
         .child(profiles::panel(main, t))
+        .child(modes::panel(main, t))
 }
 
 /// The Privacy tab: how long the history is kept, the permissions, the data folder.
@@ -1204,6 +1208,20 @@ fn privacy(main: &Main, t: Tokens) -> El {
         Some(s.history.quick_history_hint),
         settings.quick_history_enabled,
         |settings, enabled| settings.quick_history_enabled = enabled,
+    ));
+    let reformat = s.history_reformat();
+    let on = settings.history_reformat_enabled;
+    retention.push(ui::setting_row_with_icon(
+        t,
+        Some(ui::Icon::Clock),
+        "settings-history-reformat",
+        reformat.enabled,
+        Some(reformat.hint.to_owned()),
+        None,
+        Some(on),
+        ui::toggle(t, on),
+        (!main.history.reformat_saving)
+            .then_some(move |m: &mut Main| m.write_history_reformat_consent(!on)),
     ));
     let microphone = main
         .snapshot()
