@@ -60,7 +60,7 @@ mod mic_control;
 pub use mic_control::MicMode;
 use mic_control::{MicControl, MicJob, MicResult, record_mic_stop, track_info, trim_gaps};
 mod imported;
-pub use imported::{ImportError, ImportSelection, ImportStatus, ImportView};
+pub use imported::{IMPORT_PAGE_SIZE, ImportError, ImportSelection, ImportStatus, ImportView};
 mod preview;
 pub use preview::{Caption, PreviewSnapshot};
 

@@ -11,6 +11,8 @@
 
 mod active;
 pub(crate) use active::Active;
+mod imports;
+pub(crate) use imports::Imports;
 mod library;
 pub use library::Library;
 mod markers;
@@ -89,6 +91,9 @@ pub fn view(main: &Main, t: Tokens) -> El {
             Some(s.meetings.unsupported_body),
         )));
     }
+    if main.imports.active && !main.meeting_records_hidden && snapshot.state.accepts_start() {
+        return imports::view(main, t, snapshot);
+    }
     screen = screen.child(notice_card(main, t));
     screen = screen.child(live_card(main, t, snapshot));
     if !snapshot.warnings.is_empty() {
@@ -103,6 +108,16 @@ fn header(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
     let state = snapshot.state;
     let mut trailing = row().key("meetings-actions").gap(space::S2).items_center();
     if snapshot.enabled && snapshot.supported {
+        if state.accepts_start() && !main.meeting_records_hidden {
+            trailing = trailing.child(ui::button(
+                t,
+                "meetings-audio-files",
+                crate::i18n::import_strings(s.locale.tight()).nav,
+                false,
+                false,
+                Main::open_imports,
+            ));
+        }
         trailing = match state {
             State::Off => trailing,
             State::Idle | State::Interrupted => trailing.child(ui::button(
@@ -110,7 +125,7 @@ fn header(main: &Main, t: Tokens, snapshot: &Snapshot) -> El {
                 "meetings-start",
                 s.meetings.start,
                 true,
-                false,
+                main.meetings().is_some_and(|m| m.import_state().1.busy()),
                 |main: &mut Main| main.meetings_start(),
             )),
             State::Starting => trailing.child(ui::button(

@@ -117,6 +117,7 @@ pub enum ConfirmAction {
     ResumeMeeting(String, u64),
     /// Delete one recording and the audio kept for it.
     DeleteMeeting(String),
+    DeleteImport(murmur_runtime::adapters::store::ImportId, u64, u64, u64),
     RemoveMeetingTurns(String, u32, Vec<murmur_core::meetings::TurnId>),
     /// Turn the Meetings experiment off after the sheet named the outcome.
     DisableMeetings,
@@ -143,6 +144,7 @@ pub struct Main {
     pub(crate) quick_history: views::quick_history::Picker,
     main_window_focused: bool,
     pub library: meetings::Library,
+    pub(crate) imports: meetings::Imports,
     pub(crate) pending_meeting_removal: bool,
     pub(crate) active_meeting: meetings::Active,
     /// The dictionary screen's draft entry.
@@ -224,6 +226,7 @@ impl Main {
             quick_history: Default::default(),
             main_window_focused: false,
             library: meetings::Library::default(),
+            imports: meetings::Imports::default(),
             pending_meeting_removal: false,
             active_meeting: Default::default(),
             dictionary: dictionary::State::default(),
@@ -328,6 +331,7 @@ impl Main {
         }
         if self.tab == Tab::Meetings {
             self.library.clear();
+            self.close_imports();
         }
         if self.tab == Tab::Settings {
             self.settings_ui.search.close();
@@ -607,6 +611,7 @@ impl Main {
             }
         }
         self.snapshot = Some(snapshot);
+        self.sync_imports();
     }
 
     /// Takes new settings the runtime published (`RuntimeHost::settings_changed`).
@@ -626,6 +631,7 @@ impl Main {
         // Turning the experiment off hides its row: a window showing it returns to a screen that
         // exists rather than an empty one.
         self.keep_tab_reachable();
+        self.sync_imports();
     }
 
     /// Saves a change through `settings_apply`, which validates it, applies its side effects and
@@ -726,6 +732,7 @@ impl Main {
         {
             return;
         }
+        self.close_imports();
         self.confirm = None;
         self.toasts.clear();
         let ticket = self.quick_history.begin();
@@ -877,6 +884,7 @@ impl Main {
         }
         // A sidebar row that disappeared under the selection returns to Home.
         self.keep_tab_reachable();
+        self.sync_imports();
     }
 
     /// Whether the Meetings row belongs in the sidebar: the experiment is on.
@@ -888,6 +896,7 @@ impl Main {
     pub fn keep_tab_reachable(&mut self) {
         if self.tab() == Tab::Meetings && !self.shows_meetings_tab() {
             self.meeting_records_hidden = false;
+            self.close_imports();
             self.tab = Tab::Home;
         }
     }
@@ -932,6 +941,7 @@ impl Main {
 
     /// A tray action can run during screen sharing, even with suggestions switched off.
     pub(crate) fn open_private_meetings(&mut self) {
+        self.close_imports();
         if !self.settings.meetings_enabled {
             return;
         }
@@ -951,6 +961,9 @@ impl Main {
 
     /// Opening the screen or dismissing this sheet never opens a device.
     pub fn meetings_start(&mut self) {
+        if self.meetings().is_some_and(|m| m.import_state().1.busy()) {
+            return;
+        }
         self.library.clear_private_forms();
         let strings = self.t();
         let overlay = Confirm {
@@ -1677,6 +1690,16 @@ fn copy_saved_quick_history(
 
 /// Runs a confirmed action.
 fn confirm_action(main: &mut Main, action: ConfirmAction) {
+    // A late click from a cancelled/import-delete sheet must neither perform
+    // the destructive action nor dismiss a newer sheet for the same record.
+    if matches!(action, ConfirmAction::DeleteImport(..))
+        && !main
+            .confirm
+            .as_ref()
+            .is_some_and(|request| request.action == action)
+    {
+        return;
+    }
     let clip = matches!(action, ConfirmAction::EnrollHaasVoice)
         .then(|| main.pending_haas_clip.take())
         .flatten();
@@ -1706,6 +1729,9 @@ fn confirm_action(main: &mut Main, action: ConfirmAction) {
             }
         }
         ConfirmAction::DeleteMeeting(id) => main.meetings_delete(id),
+        ConfirmAction::DeleteImport(id, epoch, ticket, _nonce) => {
+            main.delete_import_record(id, epoch, ticket)
+        }
         ConfirmAction::RemoveMeetingTurns(id, rev, ids) => main.meetings_remove_turns(id, rev, ids),
         ConfirmAction::DisableMeetings => main.save(|settings| settings.meetings_enabled = false),
         ConfirmAction::EnrollHaasVoice => {
