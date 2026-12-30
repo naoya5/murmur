@@ -36,7 +36,7 @@ fn recording_tags_edit_filter_and_remain_hidden_on_private_reopen() {
                 if suggestion {
                     let mut settings = main.settings().clone();
                     settings.meeting_app_suggestions = true;
-                    main.settings_changed(&settings);
+                    main.apply_published_settings(&settings);
                     main.open_meeting_suggestion(tx);
                 } else {
                     main.open_private_meetings(tx);

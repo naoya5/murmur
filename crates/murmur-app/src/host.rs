@@ -346,12 +346,11 @@ impl RuntimeHost for RuneHost {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
             self.suggestions.sync(&self.services, &main);
-            let settings = settings.clone();
             // The window takes the new settings (its strings move with the UI language) and
             // re-reads what they change: the dictionary hint, the model choice, the refiner's
             // status. The read runs on the blocking pool.
             main.update(move |main: &mut Main, _tx| {
-                main.settings_changed(&settings);
+                main.settings_changed();
                 main.refresh();
             });
         }

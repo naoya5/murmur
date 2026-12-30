@@ -124,7 +124,10 @@ fn settings_mode_failed_save_retains_draft_and_a_stale_notification_cannot_erase
     let mut stale = initial.clone();
     stale.auto_paste = !stale.auto_paste;
     let host = SilentHost;
-    settings_apply::update(&host, &screen.services, stale).unwrap();
+    settings_apply::edit(&host, &screen.services, None, |s| {
+        s.auto_paste = stale.auto_paste
+    })
+    .unwrap();
     assert_eq!(
         screen.services.settings().dictation_modes,
         committed.dictation_modes
@@ -132,7 +135,7 @@ fn settings_mode_failed_save_retains_draft_and_a_stale_notification_cannot_erase
     assert_ne!(screen.services.settings().auto_paste, initial.auto_paste);
 
     // The UI must not offer an old catalog when a previous worker notification arrives late.
-    screen.rt.state.settings_changed(&initial);
+    screen.rt.state.settings_changed();
     assert_eq!(
         screen.rt.state.settings().dictation_modes,
         committed.dictation_modes

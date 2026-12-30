@@ -306,9 +306,9 @@ fn on_tray_action(action: TrayAction, host: &Arc<RuneHost>, services: &Arc<App>)
         TrayAction::SetLanguage(language) => {
             let (host, services) = (Arc::clone(host), Arc::clone(services));
             let _job = murmur_runtime::task::spawn_blocking(move || {
-                let mut settings = (*services.settings()).clone();
-                settings.language = language;
-                if let Err(error) = settings_apply::update(&*host, &services, settings) {
+                if let Err(error) = settings_apply::edit(&*host, &services, None, |settings| {
+                    settings.language = language;
+                }) {
                     tracing::warn!(%error, "the language change from the tray failed");
                 }
             });

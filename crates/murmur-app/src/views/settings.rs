@@ -911,9 +911,9 @@ fn meetings_group(main: &Main, t: Tokens) -> El {
             None,
             Some(suggest),
             ui::toggle(t, suggest),
-            Some(|main: &mut Main| {
-                main.save(|settings| {
-                    settings.meeting_app_suggestions = !settings.meeting_app_suggestions;
+            Some(move |main: &mut Main| {
+                main.save(move |settings| {
+                    settings.meeting_app_suggestions = !suggest;
                 })
             }),
         ));

@@ -1053,7 +1053,7 @@ fn the_banner_offers_a_release_and_can_be_put_away() {
         ..Settings::default()
     };
     let mut screen = Screen::open("updates-banner", &[]);
-    screen.rt.state.settings_changed(&settings);
+    screen.rt.state.apply_published_settings(&settings);
     // Deliver the scheduler result through the real Rune host (even before a window attaches),
     // then run the very same inbox dispatch closure that its attached AppHandle schedules.
     let host = crate::host::RuneHost::new(Arc::clone(&screen.services), false);
@@ -1418,7 +1418,7 @@ fn meeting_handoff_reviews_one_time_slice_and_never_copies_a_changed_excerpt() {
         screen.update_tx(|main, tx| {
             let mut settings = main.settings().clone();
             settings.meeting_app_suggestions = true;
-            main.settings_changed(&settings);
+            main.apply_published_settings(&settings);
             main.open_meeting_suggestion(tx);
         });
         assert!(!screen.has("meetings-handoff-open"));
@@ -1596,6 +1596,58 @@ fn cli_access_is_separate_and_disabling_meetings_revokes_it() {
 }
 
 #[test]
+fn delayed_window_saves_cannot_restore_meeting_consent_suggestions_or_folder() {
+    use murmur_runtime::adapters::settings_file;
+    let mut screen = meetings_screen("meeting-delayed-settings", true, true, (980., 1600.));
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::JA.settings.recording));
+    screen.press("settings-meetings-agent-access");
+    screen.press("settings-meeting-suggestions");
+    screen.update(|m| m.save(|s| s.meetings_export_folder = Some("/synthetic/old".into())));
+    let before = screen.services.settings();
+    assert!(before.meetings_agent_access && before.meeting_app_suggestions);
+    // An unrelated UI edit is formed while all three fields are set. Hold it until
+    // after the user has turned off access, stopped suggestions and cleared the folder.
+    screen.rt.state.save_active = true;
+    screen.update(|m| m.save(|s| s.sounds = true));
+    settings_apply::edit(&SilentHost, &screen.services, None, |s| {
+        s.meetings_agent_access = false;
+        s.meeting_app_suggestions = false;
+        s.meetings_export_folder = None;
+    })
+    .unwrap();
+    screen.rt.state.save_active = false;
+    screen.update(Main::start_next_save);
+    // Simulate an old notification being handled after that write has completed.
+    screen.update(|m| {
+        m.display_settings(&before);
+        m.settings_changed();
+    });
+    let disk = settings_file::load(&screen.services.paths().settings);
+    for current in [
+        screen.rt.state.settings(),
+        &*screen.services.settings(),
+        &disk.settings,
+    ] {
+        assert!(current.meetings_enabled && current.sounds);
+        assert!(!current.meetings_agent_access && !current.meeting_app_suggestions);
+        assert!(current.meetings_export_folder.is_none());
+    }
+    // Even two explicit rapid clicks cannot land in the opposite order.
+    screen.rt.state.save_active = true;
+    screen.press("settings-meetings-agent-access");
+    screen.press("settings-meetings-agent-access");
+    assert_eq!(screen.rt.state.queued_saves.len(), 2);
+    screen.rt.state.save_active = false;
+    screen.update(Main::start_next_save);
+    assert!(
+        !settings_file::load(&screen.services.paths().settings)
+            .settings
+            .meetings_agent_access
+    );
+}
+
+#[test]
 fn deleting_a_meeting_asks_first_and_then_removes_it() {
     let mut screen = meetings_screen("meetings-delete", true, false, (980.0, 900.0));
     let id = seed_meeting(&screen, 3);
@@ -1657,7 +1709,7 @@ fn turning_it_off_returns_to_home_and_keeps_the_records() {
     screen.update(|main: &mut Main| {
         main.settings.meetings_enabled = true;
         main.tab = Tab::Meetings;
-        main.settings_changed(&Settings {
+        main.apply_published_settings(&Settings {
             meetings_enabled: false,
             ..Settings::default()
         });
@@ -2873,7 +2925,7 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
         ..settings.clone()
     };
     screen.services.replace_settings(enabled.clone());
-    screen.update(|main| main.settings_changed(&enabled));
+    screen.update(|main| main.apply_published_settings(&enabled));
     let mut pill = screen.services.pill_state();
     let idle = pill.clone();
     pill.view = murmur_core::session::PillView::Delivering;
@@ -2901,7 +2953,7 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
     assert!(!screen.has("quick-history-picker"));
     screen.update(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
-    screen.update(|main| main.settings_changed(&settings));
+    screen.update(|main| main.apply_published_settings(&settings));
     assert!(!screen.has("quick-history-picker"));
 }
 
@@ -2961,7 +3013,7 @@ fn private_meeting_return_supersedes_the_quick_history_picker() {
     let mut settings = screen.services.settings().as_ref().clone();
     settings.quick_history_enabled = true;
     screen.services.replace_settings(settings.clone());
-    screen.update(|main| main.settings_changed(&settings));
+    screen.update(|main| main.apply_published_settings(&settings));
     screen.press("nav-meetings");
     assert!(screen.rt.state.showing_meetings());
     screen.update(Main::load_quick_history);
@@ -3495,7 +3547,7 @@ fn real_import_rune_wav_m4a_consent_error_cancellation_and_delete() {
                 if from_suggestion {
                     let mut settings = main.settings.clone();
                     settings.meeting_app_suggestions = true;
-                    main.settings_changed(&settings);
+                    main.apply_published_settings(&settings);
                     main.open_meeting_suggestion(tx);
                 } else {
                     main.open_private_meetings(tx);
@@ -3528,7 +3580,7 @@ fn real_import_rune_wav_m4a_consent_error_cancellation_and_delete() {
         settings.quick_history_enabled = true;
         screen.services.replace_settings(settings.clone());
         screen.update(|main| {
-            main.settings_changed(&settings);
+            main.apply_published_settings(&settings);
             main.load_quick_history();
         });
         screen.settle();

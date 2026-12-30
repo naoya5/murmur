@@ -18,6 +18,7 @@
 //! The window is a plain `AppSpec` window in the pill's ember palette. Murmur pins it to the dark
 //! appearance, so there is one set of tokens and `Cx::system_dark` is not consulted.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -140,6 +141,8 @@ pub enum ConfirmAction {
     ForgetHaasVoice,
 }
 
+type SaveJob = Box<dyn FnOnce() -> Result<Settings, ApplyError> + Send>;
+
 /// The main window's state.
 pub struct Main {
     /// The services it reads. `None` only for the placeholder `AppSpec::init` target.
@@ -151,6 +154,8 @@ pub struct Main {
     tab: Tab,
     /// The settings last published by the runtime.
     settings: Settings,
+    queued_saves: VecDeque<SaveJob>,
+    save_active: bool,
     /// The strings for `settings.ui_language`, resolved once per settings change.
     strings: &'static Strings,
     snapshot: Option<Snapshot>,
@@ -234,6 +239,8 @@ impl Main {
             tab: Tab::Home,
             strings: crate::i18n::for_ui_language(settings.ui_language),
             settings,
+            queued_saves: VecDeque::new(),
+            save_active: false,
             snapshot: None,
             history: history::State::default(),
             quick_history: Default::default(),
@@ -682,8 +689,16 @@ impl Main {
         self.strings = crate::i18n::for_ui_language(settings.ui_language);
     }
 
-    /// Takes new settings the runtime published (`RuntimeHost::settings_changed`).
-    pub fn settings_changed(&mut self, settings: &Settings) {
+    /// A queued notification or save completion may refer to a superseded commit.
+    /// Read the published state when handling it, before applying any visibility decisions.
+    pub fn settings_changed(&mut self) {
+        let Some(current) = self.services.as_ref().map(|s| s.settings()) else {
+            return;
+        };
+        self.apply_published_settings(&current);
+    }
+
+    fn apply_published_settings(&mut self, settings: &Settings) {
         if !settings.meetings_enabled {
             self.library.clear();
             self.active_meeting = Default::default();
@@ -695,18 +710,9 @@ impl Main {
         }
         self.display_settings(settings);
         self.sync_meeting_edge();
-        // Out-of-order notifications must not paint a stale mode list or re-enable a
-        // disabled preview. Reconcile the draft against the same committed snapshot.
-        let committed = self.services.as_ref().map(|s| s.settings());
-        if let Some(current) = &committed {
-            self.settings
-                .dictation_modes
-                .clone_from(&current.dictation_modes);
-            self.settings.history_reformat_enabled = current.history_reformat_enabled;
-        }
         self.history.reformat.reconcile(
             self.snapshot.as_ref().and_then(|s| s.history.as_ref()),
-            committed.as_deref().unwrap_or(&self.settings),
+            settings,
         );
         // Turning the experiment off hides its row: a window showing it returns to a screen that
         // exists rather than an empty one.
@@ -717,46 +723,47 @@ impl Main {
     /// Saves a change through `settings_apply`, which validates it, applies its side effects and
     /// writes the file. The answer arrives through the window handle, so the UI thread never waits
     /// on the hotkey registration or the file write.
-    pub fn save(&mut self, change: impl FnOnce(&mut Settings) + Send + 'static) {
+    pub fn save(&mut self, change: impl FnOnce(&mut Settings) + Clone + Send + 'static) {
         let Some(services) = self.services.clone() else {
             return;
         };
         let Some(host) = self.host() else {
             return;
         };
-        let base_dictionary = self.settings.dictionary.clone();
         let mut next = self.settings.clone();
-        change(&mut next);
+        // Edits only assign settings. Preview once, then apply the same intent to the
+        // current settings under the lock; never persist this optimistic snapshot.
+        change.clone()(&mut next);
+        let base_dictionary =
+            (next.dictionary != self.settings.dictionary).then(|| self.settings.dictionary.clone());
         // The switch moves with the click; a refusal puts the old value back and says why.
         self.display_settings(&next);
-        self.run(
-            move || {
-                settings_apply::update_from_dictionary_base(
-                    &*host,
-                    &services,
-                    &base_dictionary,
-                    next,
-                )
-            },
-            |main: &mut Main, result: Result<Settings, ApplyError>| match result {
-                Ok(settings) => {
-                    main.settings_changed(&settings);
-                    // With a window handle, `RuneHost::settings_changed` already schedules
-                    // `refresh()`. Without one (headless tests with `SilentHost`), refresh inline
-                    // here.
-                    if main.handle().is_none() {
-                        main.refresh();
-                    }
-                }
-                Err(error) => {
-                    if let Some(services) = main.services.clone() {
-                        main.settings_changed(&services.settings());
-                    }
-                    let sentence = apply_error_text(&error, main.strings);
-                    main.toast(sentence);
-                }
-            },
-        );
+        self.queued_saves.push_back(Box::new(move || {
+            settings_apply::edit(&*host, &services, base_dictionary.as_deref(), change)
+        }));
+        self.start_next_save();
+    }
+
+    // Pool scheduling isn't FIFO. An explicit grant followed by a revocation must commit
+    // in click order even when another settings write occupies the worker.
+    fn start_next_save(&mut self) {
+        if self.save_active {
+            return;
+        }
+        let Some(job) = self.queued_saves.pop_front() else {
+            return;
+        };
+        self.save_active = true;
+        self.run(job, |main, result| {
+            main.save_active = false;
+            main.settings_changed();
+            if let Err(error) = result {
+                main.toast(apply_error_text(&error, main.strings));
+            } else if main.handle().is_none() {
+                main.refresh();
+            }
+            main.start_next_save();
+        });
     }
 
     /// Runs `job` off the UI thread and applies its result. Without a window handle (a headless

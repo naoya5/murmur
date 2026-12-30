@@ -42,35 +42,25 @@ impl From<SettingsError> for ApplyError {
     }
 }
 
-/// Validates, applies and saves ordinary settings, retaining the committed dictionary.
-/// A key whose side effect fails keeps its old value; the other keys still apply.
-pub fn update(
+/// Apply the requested edit to the *committed* settings, under the update lock. Never
+/// accept a window or tray snapshot: an unrelated late write could otherwise restore
+/// consent after the user revoked it. Only a reviewed dictionary edit may change words.
+pub fn edit(
     host: &dyn RuntimeHost,
     services: &Arc<App>,
-    mut requested: Settings,
+    dictionary_base: Option<&[DictionaryEntry]>,
+    change: impl FnOnce(&mut Settings),
 ) -> Result<Settings, ApplyError> {
     update_with(host, services, |old| {
-        requested.dictionary.clone_from(&old.dictionary);
-        Ok(requested)
-    })
-}
-
-/// A UI save may also edit the dictionary. If so, require the original dictionary to match
-/// the committed one, just as an explicit pack apply does.
-pub fn update_from_dictionary_base(
-    host: &dyn RuntimeHost,
-    services: &Arc<App>,
-    base_dictionary: &[DictionaryEntry],
-    mut requested: Settings,
-) -> Result<Settings, ApplyError> {
-    update_with(host, services, |old| {
-        // A tray change or an earlier UI task must not restore an obsolete dictionary.
-        if requested.dictionary == base_dictionary {
-            requested.dictionary.clone_from(&old.dictionary);
-        } else if old.dictionary != base_dictionary {
+        if dictionary_base.is_some_and(|expected| expected != old.dictionary) {
             return Err(ApplyError::DictionaryChanged);
         }
-        Ok(requested)
+        let mut next = old.clone();
+        change(&mut next);
+        if dictionary_base.is_none() && next.dictionary != old.dictionary {
+            return Err(ApplyError::DictionaryChanged);
+        }
+        Ok(next)
     })
 }
 

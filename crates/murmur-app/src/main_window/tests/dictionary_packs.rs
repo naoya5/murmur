@@ -186,7 +186,7 @@ fn a_save_panel_cannot_export_stale_or_uncommitted_words() {
     s.update(|m| {
         let mut optimistic = m.settings().clone();
         optimistic.dictionary.push(old.clone());
-        m.settings_changed(&optimistic);
+        m.display_settings(&optimistic);
     });
     s.press("pack-export");
     let unsaved = s._scratch.path().join("unsaved.murmurwords");
@@ -210,7 +210,7 @@ fn a_save_panel_cannot_export_stale_or_uncommitted_words() {
         vec![kept.clone(), added.clone()],
     )
     .unwrap();
-    s.update(|m| m.settings_changed(&updated));
+    s.update(|m| m.apply_published_settings(&updated));
     let changed = s._scratch.path().join("changed.murmurwords");
     s.rt.resolve_file_dialog(Some(changed.clone())).unwrap();
     s.settle();
@@ -239,7 +239,10 @@ fn an_ordinary_late_settings_save_cannot_restore_removed_dictionary_entries() {
         .unwrap();
     let mut unrelated = cached.clone();
     unrelated.add_final_punctuation = !unrelated.add_final_punctuation;
-    let saved = settings_apply::update(&*s._host, &s.services, unrelated.clone()).unwrap();
+    let saved = settings_apply::edit(&*s._host, &s.services, None, |s| {
+        s.add_final_punctuation = unrelated.add_final_punctuation
+    })
+    .unwrap();
     assert!(saved.dictionary.is_empty());
     assert_eq!(saved.add_final_punctuation, unrelated.add_final_punctuation);
     let mut attempted = cached.clone();
@@ -247,12 +250,9 @@ fn an_ordinary_late_settings_save_cannot_restore_removed_dictionary_entries() {
         .dictionary
         .push(entry("late-add", "New", DictionaryScope::Both));
     assert!(matches!(
-        settings_apply::update_from_dictionary_base(
-            &*s._host,
-            &s.services,
-            &cached.dictionary,
-            attempted
-        ),
+        settings_apply::edit(&*s._host, &s.services, Some(&cached.dictionary), |s| s
+            .dictionary =
+            attempted.dictionary),
         Err(settings_apply::ApplyError::DictionaryChanged)
     ));
     assert!(s.services.settings().dictionary.is_empty());

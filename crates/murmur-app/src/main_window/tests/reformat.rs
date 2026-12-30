@@ -315,10 +315,10 @@ fn delayed_notifications_do_not_close_a_current_preview_or_redisplay_a_revoked_o
     );
     screen.press("nav-history");
     screen.press("hist-reformat");
-    screen.update(|main| main.settings_changed(&disabled));
+    screen.update(Main::settings_changed);
     assert!(screen.has("hist-reformat-panel"));
     screen.services.replace_settings(disabled);
-    screen.update(|main| main.settings_changed(&settings));
+    screen.update(Main::settings_changed);
     assert!(!screen.has("hist-reformat"));
     assert!(screen.rt.state.history.reformat.preview.is_none());
 }
@@ -338,7 +338,8 @@ fn delayed_general_settings_writes_cannot_restore_revoked_consent_on_disk_or_in_
     let mut stale = (*services.settings()).clone();
     settings_apply::set_history_reformat_enabled(services, false).unwrap();
     stale.sounds = !stale.sounds;
-    let saved = settings_apply::update(&SilentHost, services, stale.clone()).unwrap();
+    let saved =
+        settings_apply::edit(&SilentHost, services, None, |s| s.sounds = stale.sounds).unwrap();
     assert!(!saved.history_reformat_enabled && !services.settings().history_reformat_enabled);
     assert_eq!(saved.sounds, stale.sounds);
     let loaded = settings_file::load(&services.paths().settings);
@@ -346,7 +347,7 @@ fn delayed_general_settings_writes_cannot_restore_revoked_consent_on_disk_or_in_
     assert_eq!(loaded.settings.sounds, stale.sounds);
     // Conversely an explicit opt-in cannot be lost when another writer carries an old off bit.
     settings_apply::set_history_reformat_enabled(services, true).unwrap();
-    settings_apply::update(&SilentHost, services, saved).unwrap();
+    settings_apply::edit(&SilentHost, services, None, |s| s.sounds = saved.sounds).unwrap();
     assert!(services.settings().history_reformat_enabled);
     assert!(
         settings_file::load(&services.paths().settings)
