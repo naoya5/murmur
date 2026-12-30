@@ -162,11 +162,18 @@ impl RuneHost {
     }
 
     /// Quits the app: the event loop ends and [`crate::shutdown`] unloads the models.
-    pub fn quit(&self) {
+    pub fn quit(&self) -> bool {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
+            if !self.services.settings_exit.try_quit() {
+                main.update(|main, _| main.notify_quit_deferred());
+                return false;
+            }
             crate::updater::request_explicit_quit();
             main.quit();
+            true
+        } else {
+            false
         }
     }
 

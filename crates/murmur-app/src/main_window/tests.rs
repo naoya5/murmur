@@ -1602,7 +1602,7 @@ fn delayed_window_saves_cannot_restore_meeting_consent_suggestions_or_folder() {
     screen.press("nav-settings");
     screen.press(&format!("tab-{}", i18n::JA.settings.recording));
     screen.press("settings-meetings-agent-access");
-    screen.press("settings-meeting-suggestions");
+    screen.update(|m| m.save(|s| s.meeting_app_suggestions = true));
     screen.update(|m| m.save(|s| s.meetings_export_folder = Some("/synthetic/old".into())));
     let before = screen.services.settings();
     assert!(before.meetings_agent_access && before.meeting_app_suggestions);
@@ -1633,17 +1633,53 @@ fn delayed_window_saves_cannot_restore_meeting_consent_suggestions_or_folder() {
         assert!(!current.meetings_agent_access && !current.meeting_app_suggestions);
         assert!(current.meetings_export_folder.is_none());
     }
-    // Even two explicit rapid clicks cannot land in the opposite order.
+}
+
+#[test]
+fn quit_while_a_meeting_revocation_is_waiting_keeps_the_app_and_consent_ui_honest() {
+    use murmur_runtime::adapters::settings_file;
+    let mut screen = meetings_screen("meeting-consent-quit", true, false, (980., 1600.));
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("settings-meetings-agent-access");
+    let path = screen.services.paths().settings.clone();
+    assert!(settings_file::load(&path).settings.meetings_agent_access);
+    let host = crate::host::RuneHost::new(Arc::clone(&screen.services), false);
+    let window = rune::App::new(super::spec());
+    host.attach_main(window.handle());
+
+    // Hold the worker. The actual click queues a revoke behind a second settings write.
     screen.rt.state.save_active = true;
+    screen.update(|m| m.save(|s| s.sounds = true));
     screen.press("settings-meetings-agent-access");
-    screen.press("settings-meetings-agent-access");
+    assert!(screen.has("settings-meetings-saving"));
+    assert!(screen.rt.state.settings().meetings_agent_access);
     assert_eq!(screen.rt.state.queued_saves.len(), 2);
+    assert!(
+        !host.quit(),
+        "explicit Quit must not close the updater gate or the window"
+    );
+    assert_eq!(screen.rt.state.os_quit_request(), rune::QuitResponse::Defer);
+
+    // A genuine persistence failure must not paint a successful revocation or trigger exit.
+    let blocker = path.with_file_name("settings.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
     screen.rt.state.save_active = false;
     screen.update(Main::start_next_save);
+    assert!(!screen.has("settings-meetings-saving"));
+    assert!(screen.rt.state.settings().meetings_agent_access);
+    assert!(settings_file::load(&path).settings.meetings_agent_access);
+    std::fs::remove_dir(blocker).unwrap();
+
+    // User retries. The new settings are committed by the time we accept the second Quit.
+    screen.press("settings-meetings-agent-access");
+    assert!(!screen.rt.state.settings().meetings_agent_access);
+    assert!(!settings_file::load(&path).settings.meetings_agent_access);
+    assert_eq!(screen.rt.state.os_quit_request(), rune::QuitResponse::Quit);
+    screen.update(|m| m.save(|s| s.meetings_agent_access = true));
     assert!(
-        !settings_file::load(&screen.services.paths().settings)
-            .settings
-            .meetings_agent_access
+        !settings_file::load(&path).settings.meetings_agent_access,
+        "no saves accepted after quit"
     );
 }
 

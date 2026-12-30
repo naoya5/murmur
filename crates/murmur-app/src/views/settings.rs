@@ -935,6 +935,13 @@ fn meetings_group(main: &Main, t: Tokens) -> El {
             |settings, allow| settings.meetings_agent_access = allow,
         ));
     }
+    if main.meeting_privacy_saving {
+        rows.push(ui::note_row(
+            t,
+            "settings-meetings-saving",
+            s.settings.saving_preferences,
+        ));
+    }
     ui::group_keyed(
         t,
         "group-meetings",
@@ -947,6 +954,7 @@ fn meetings_group(main: &Main, t: Tokens) -> El {
         )),
         rows,
     )
+    .disabled(main.meeting_privacy_saving)
 }
 
 /// Whether the cleanup model is on this Mac, and why its sidecar did not start.

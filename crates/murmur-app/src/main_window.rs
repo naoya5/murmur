@@ -141,7 +141,11 @@ pub enum ConfirmAction {
     ForgetHaasVoice,
 }
 
-type SaveJob = Box<dyn FnOnce() -> Result<Settings, ApplyError> + Send>;
+struct SaveJob {
+    run: Box<dyn FnOnce() -> Result<Settings, ApplyError> + Send>,
+    permit: settings_apply::PendingWrite,
+    meeting_privacy: bool,
+}
 
 /// The main window's state.
 pub struct Main {
@@ -156,6 +160,7 @@ pub struct Main {
     settings: Settings,
     queued_saves: VecDeque<SaveJob>,
     save_active: bool,
+    pub(crate) meeting_privacy_saving: bool,
     /// The strings for `settings.ui_language`, resolved once per settings change.
     strings: &'static Strings,
     snapshot: Option<Snapshot>,
@@ -241,6 +246,7 @@ impl Main {
             settings,
             queued_saves: VecDeque::new(),
             save_active: false,
+            meeting_privacy_saving: false,
             snapshot: None,
             history: history::State::default(),
             quick_history: Default::default(),
@@ -329,7 +335,7 @@ impl Main {
             done(self, false);
             return;
         };
-        self.run(
+        self.run_settings(
             move || {
                 let result = settings_apply::edit_dictation_modes(&services, &expected, change);
                 (services, result)
@@ -736,11 +742,29 @@ impl Main {
         change.clone()(&mut next);
         let base_dictionary =
             (next.dictionary != self.settings.dictionary).then(|| self.settings.dictionary.clone());
-        // The switch moves with the click; a refusal puts the old value back and says why.
-        self.display_settings(&next);
-        self.queued_saves.push_back(Box::new(move || {
-            settings_apply::edit(&*host, &services, base_dictionary.as_deref(), change)
-        }));
+        let meeting_privacy = next.meetings_enabled != self.settings.meetings_enabled
+            || next.meetings_agent_access != self.settings.meetings_agent_access
+            || next.meeting_app_suggestions != self.settings.meeting_app_suggestions
+            || next.meetings_export_folder != self.settings.meetings_export_folder;
+        if meeting_privacy && self.meeting_privacy_saving {
+            return;
+        }
+        let Some(permit) = services.settings_exit.begin() else {
+            return;
+        };
+        if meeting_privacy {
+            // Never show a grant or a revocation as durable while the disk write is queued.
+            self.meeting_privacy_saving = true;
+        } else {
+            self.display_settings(&next);
+        }
+        self.queued_saves.push_back(SaveJob {
+            run: Box::new(move || {
+                settings_apply::edit(&*host, &services, base_dictionary.as_deref(), change)
+            }),
+            permit,
+            meeting_privacy,
+        });
         self.start_next_save();
     }
 
@@ -754,7 +778,11 @@ impl Main {
             return;
         };
         self.save_active = true;
-        self.run(job, |main, result| {
+        self.run(job.run, move |main, result| {
+            let _permit = job.permit;
+            if job.meeting_privacy {
+                main.meeting_privacy_saving = false;
+            }
             main.save_active = false;
             main.settings_changed();
             if let Err(error) = result {
@@ -763,6 +791,37 @@ impl Main {
                 main.refresh();
             }
             main.start_next_save();
+        });
+    }
+
+    pub(crate) fn os_quit_request(&mut self) -> rune::QuitResponse {
+        if self
+            .services
+            .as_ref()
+            .is_none_or(|s| s.settings_exit.try_quit())
+        {
+            rune::QuitResponse::Quit
+        } else {
+            self.notify_quit_deferred();
+            rune::QuitResponse::Defer
+        }
+    }
+
+    pub(crate) fn notify_quit_deferred(&mut self) {
+        self.toast(self.t().settings.quit_after_save);
+    }
+
+    fn run_settings<R: Send + 'static>(
+        &mut self,
+        job: impl FnOnce() -> R + Send + 'static,
+        apply: impl FnOnce(&mut Main, R) + Send + 'static,
+    ) {
+        let Some(permit) = self.services.as_ref().and_then(|s| s.settings_exit.begin()) else {
+            return;
+        };
+        self.run(job, move |main, result| {
+            let _permit = permit;
+            apply(main, result);
         });
     }
 
@@ -1673,7 +1732,7 @@ impl Main {
             done(self, false);
             return;
         };
-        self.run(
+        self.run_settings(
             move || {
                 let result = settings_apply::replace_dictionary(&*host, &services, &expected, next);
                 (services, result)

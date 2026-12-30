@@ -21,7 +21,7 @@ impl Main {
             // Don't keep an existing comparison while its explicit opt-out is saving.
             self.history.reformat.close();
         }
-        self.run(
+        self.run_settings(
             move || {
                 let result = murmur_runtime::settings_apply::set_history_reformat_enabled(
                     &services, enabled,

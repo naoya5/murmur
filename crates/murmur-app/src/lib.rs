@@ -148,6 +148,7 @@ pub fn run() {
                 main.meeting_window_focus(focused, tx);
                 main.quick_history_focus(focused, tx);
             })
+            .on_quit_request(|main, _| main.os_quit_request())
             .args(Vec::new())
             .titlebar(rune::Titlebar::new(30.0))
             // Murmur lives in the menu bar: closing the main window leaves the app (the hotkey,
@@ -304,8 +305,12 @@ fn on_tray_action(action: TrayAction, host: &Arc<RuneHost>, services: &Arc<App>)
             }
         }
         TrayAction::SetLanguage(language) => {
+            let Some(permit) = services.settings_exit.begin() else {
+                return;
+            };
             let (host, services) = (Arc::clone(host), Arc::clone(services));
             let _job = murmur_runtime::task::spawn_blocking(move || {
+                let _permit = permit;
                 if let Err(error) = settings_apply::edit(&*host, &services, None, |settings| {
                     settings.language = language;
                 }) {
@@ -341,7 +346,9 @@ fn on_tray_action(action: TrayAction, host: &Arc<RuneHost>, services: &Arc<App>)
                 }
             });
         }
-        TrayAction::Quit => host.quit(),
+        TrayAction::Quit => {
+            host.quit();
+        }
         TrayAction::CheckUpdates => host.open_updates(),
     }
 }

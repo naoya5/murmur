@@ -92,8 +92,10 @@ async fn listen(host: Host, services: Arc<App>, controller: ControllerHandle) {
             }
             Some(()) = esc.recv() => controller.event(Event::Esc),
             Some(()) = toggle.recv() => {
+                let Some(permit) = services.settings_exit.begin() else { continue; };
                 let (host, services) = (host.clone(), services.clone());
                 let _job = murmur_runtime::task::spawn_blocking(move || {
+                    let _permit = permit;
                     match murmur_runtime::settings_apply::edit(&*host, &services, None, |s| {
                         s.annotations_enabled = !s.annotations_enabled;
                     }) {

@@ -18,7 +18,9 @@ use crate::app::App;
 use crate::host::RuntimeHost;
 use crate::task;
 
+mod exit;
 mod modes;
+pub use exit::{PendingWrite, SettingsExitGate};
 pub use modes::{ModeChange, ModeSaveError, edit_dictation_modes};
 
 #[derive(Debug, thiserror::Error, Serialize)]
