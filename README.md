@@ -398,3 +398,6 @@ Murmur is [MIT licensed](LICENSE). It bundles or downloads:
 GGUF conversions of the speech models by [sakasegawa](https://huggingface.co/sakasegawa).
 Parakeet TDT 0.6B v3 is used under CC-BY-4.0; attribution: NVIDIA. The full list is in the app
 under **Settings > About**.
+
+Vocabulary can be moved between Murmur installations through
+[Dictionary → Transfer vocabulary](docs/dictionary-packs.md), with a local preview before adding words.
