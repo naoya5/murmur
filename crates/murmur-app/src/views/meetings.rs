@@ -15,6 +15,7 @@ mod library;
 pub use library::Library;
 mod markers;
 mod notes;
+mod removal;
 
 mod handoff;
 
@@ -603,7 +604,7 @@ fn detail_pane(
             |main: &mut Main| main.library.full = !main.library.full,
         ));
     }
-    for (index, turn) in detail.turns.iter().enumerate() {
+    for turn in &detail.turns {
         if !main.library.full
             && query
                 .as_ref()
@@ -613,7 +614,7 @@ fn detail_pane(
         }
         turns = turns.child(
             col()
-                .key(format!("meetings-turn-{index}"))
+                .key(format!("meetings-turn-{}", turn.ordinal.0))
                 .w_full()
                 .gap(2.0)
                 .child(
@@ -637,7 +638,8 @@ fn detail_pane(
                             .key("meetings-turn-source")
                             .font(type_::CAPTION)
                             .color(t.ink2),
-                        ),
+                        )
+                        .child(removal::toggle(main, t, detail, turn)),
                 )
                 .child(
                     text(turn.text.clone())
@@ -653,6 +655,8 @@ fn detail_pane(
         turns = turns.child(
             text(if summary.state == RecordState::Interrupted {
                 s.meeting_status(summary.state)
+            } else if detail.summary.content_revision > 0 {
+                s.meetings.no_turns_removed
             } else {
                 s.meetings.no_turns
             })
@@ -662,6 +666,10 @@ fn detail_pane(
             .wrap(),
         );
     }
+    let mut turns = col()
+        .gap(space::S2)
+        .child(removal::toolbar(main, t, detail))
+        .child(turns);
     let mut actions = row()
         .key("meetings-detail-actions")
         .w_full()
@@ -670,6 +678,7 @@ fn detail_pane(
         .items_center();
     if summary.state != RecordState::Interrupted {
         let target = id.clone();
+        let revision = summary.content_revision;
         actions = actions
             .child(
                 ui::button(
@@ -677,8 +686,8 @@ fn detail_pane(
                     "meetings-copy",
                     s.common.copy,
                     false,
-                    false,
-                    move |main: &mut Main| main.meetings_copy(target.clone()),
+                    summary.turns == 0,
+                    move |main: &mut Main| main.meetings_copy(target.clone(), revision),
                 )
                 .label(s.meetings.copy),
             )

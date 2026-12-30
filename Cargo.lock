@@ -2376,6 +2376,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "murmur-import-codec"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "murmur-core",
+ "objc2-core-audio-types",
+]
+
+[[package]]
 name = "murmur-runtime"
 version = "0.4.0"
 dependencies = [
@@ -2389,6 +2398,7 @@ dependencies = [
  "hound",
  "libc",
  "murmur-core",
+ "murmur-import-codec",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-av-foundation",
