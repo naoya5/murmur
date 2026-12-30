@@ -242,6 +242,12 @@ const ENTRIES: &[Entry] = &[
         label: |s| s.profiles().title,
         aliases: "app profile per app application アプリ別 プロファイル",
     },
+    Entry {
+        tab: Output,
+        key: "settings-modes",
+        label: |s| s.modes().title,
+        aliases: "custom named mode preset dictation カスタム モード 音声入力",
+    },
     entry!(
         Privacy,
         "settings-retention",
@@ -259,6 +265,12 @@ const ENTRIES: &[Entry] = &[
         key: "settings-quick-history",
         label: |s| s.history.quick_history,
         aliases: "paste last quick history 履歴",
+    },
+    Entry {
+        tab: Privacy,
+        key: "settings-history-reformat",
+        label: |s| s.history_reformat().enabled,
+        aliases: "history rewrite style preview 履歴 書き直し 再整形",
     },
     entry!(
         Privacy,
@@ -383,7 +395,7 @@ fn destination(main: &Main, entry: Entry) -> &'static str {
 fn jump(main: &mut Main, tx: &mut Tx, entry: Entry) {
     let key = destination(main, entry);
     main.settings_ui.search.close();
-    main.settings_ui.tab = entry.tab;
+    main.settings_ui.select_tab(entry.tab);
     tx.scroll_into_view_in("settings-tab-panel", key);
     tx.focus(
         if key == "settings-meetings-export-folder" {

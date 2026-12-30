@@ -96,6 +96,17 @@ the per-track frame counts, trim, first and last host timestamps, measured drift
 the transport recorded. Only a meeting ID names a folder, and the folder is removed when its record
 commits, is deleted or its audio expires.
 
+### Private recording tags
+
+From a saved meeting, open **Recording tags**, enter a project name, and choose **Add**.
+Use **Filter by tag** in Past recordings to select an existing label, or **Clear filter**
+to return to recent recordings. Removing a tag only removes it from this recording.
+Each ready or partial capture can have eight single-line tags of up to 32 characters.
+Tag comparisons fold ASCII case; other characters match literally. Tags belong to the
+parent capture and expire or are deleted with it. They are not bookmarks, transcript
+search terms, agent-access fields, notes, exported text, or labels on imported files.
+The recording suggestion/tray shield hides the picker and drops open tag forms.
+
 ### Meeting app suggestions (experimental, separate opt-in)
 
 Under **Settings → Recording**, enable Meetings, then **Suggest recording in meeting apps**.
@@ -146,6 +157,14 @@ pasted. After the text rules, a text with a filler or self-correction marker (up
 cleaned by Qwen3.5-2B, then LFM2-350M-ENJP-MT translates it. A failed cleanup is silent: the rule text is
 translated instead. A failed translation pastes nothing: the Japanese goes to the clipboard and the pill says so.
 The history keeps the Japanese.
+
+History > Reformat is a separate, explicitly opened, in-memory comparison, off by default.
+Settings > Privacy opts in without starting any work. The source is the
+first nonblank recognizer output, pre-refine text, or delivered result, in that order. Only
+the existing deterministic text rules run (no ASR, model, dictionary mutation, paste or DB
+write). A delivered-only translation uses its output language. A named mode is resolved by
+stable ID; the selection does not set the live input mode. Copy rechecks the stored source,
+retention, selected style and Secure Input, then writes the complete preview on explicit action.
 
 New parts:
 
@@ -276,9 +295,14 @@ Quit or disable -> seal what was captured, keep it as an interrupted recording
 ```
 
 During recording, **Show live captions** starts a per-capture preview
-(`murmur-runtime/src/meetings/preview.rs`). It reads only complete two-second windows
-flushed to the existing tracks, from activation onward, and displays at most twelve recent
-utterances tagged by source on the shared clock. One preview request may be queued or running
+(`murmur-runtime/src/meetings/preview.rs`). It checks complete two-second hops
+flushed to the existing tracks, from activation onward. Each source has its own open passage:
+in the absence of a trailing speech pause the next hop re-recognizes the same bounded audio
+prefix and replaces the provisional text in place. A trailing VAD gap, a sentence ending
+with a shorter gap, or the eight-second cap closes the passage. The shell shows at most
+twelve recent passages tagged by source on the shared clock. No inferred punctuation or
+word-level overlap matching is applied. After an empty result, only the most recent
+unpublished, non-silent hop can be retried with the next contiguous hop. One preview request may be queued or running
 across activations. Slow readers skip older windows; silence, clipped words and incomplete tails
 can leave gaps. Hiding captions cancels the reader, not the recording. Stop, quit and disable
 also discard the preview. No captions go to storage, export or the final pass: the sealed

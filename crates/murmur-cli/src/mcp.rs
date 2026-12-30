@@ -113,6 +113,11 @@ fn handle(state: &mut State, request: Value) -> Option<Value> {
                     // Encode inside JSON, not a Markdown transcript. Escape link, image,
                     // HTML and code delimiters for clients that render tool text inline.
                     let raw = serde_json::to_string(&page).ok()?;
+                    if let Err(message) = store::validate_page(&query, &page) {
+                        return Some(
+                            json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":message}],"isError":true}}),
+                        );
+                    }
                     (
                         false,
                         raw.replace("![", "!\\u005b")

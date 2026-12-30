@@ -52,12 +52,15 @@ fn run() -> Result<(), &'static str> {
             let (tool, options, json) = parse(action, rest).ok_or(INVALID)?;
             let q = Query::parse(tool, &options).ok_or(INVALID)?;
             let page = store::read(&q)?;
+            let mut bytes = Vec::new();
             if json {
-                serde_json::to_writer(&mut out, &page).map_err(|_| OUTPUT)?;
-                writeln!(out)
+                serde_json::to_writer(&mut bytes, &page).map_err(|_| OUTPUT)?;
+                writeln!(bytes).map_err(|_| OUTPUT)?;
             } else {
-                markdown(out, page)
+                markdown(&mut bytes, &page).map_err(|_| OUTPUT)?;
             }
+            store::validate_page(&q, &page)?;
+            out.write_all(&bytes)
         }
         _ => return Err(INVALID),
     }
@@ -118,12 +121,12 @@ fn display(text: &str) -> String {
     output
 }
 
-fn markdown(mut out: impl Write, page: store::Page) -> io::Result<()> {
+fn markdown(mut out: impl Write, page: &store::Page) -> io::Result<()> {
     if page.items.is_empty() {
         return writeln!(out, "No matching meetings or turns.");
     }
     let mut previous = String::new();
-    for item in page.items {
+    for item in &page.items {
         if previous != item.id {
             let when = DateTime::from_timestamp_millis(item.started_at_ms)
                 .map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
@@ -137,9 +140,9 @@ fn markdown(mut out: impl Write, page: store::Page) -> io::Result<()> {
                 display(&item.state),
                 display(&item.id)
             )?;
-            previous = item.id;
+            previous = item.id.clone();
         }
-        if let Some(turn) = item.turn {
+        if let Some(turn) = &item.turn {
             writeln!(
                 out,
                 "- [{} - {}] **{}**: {}",

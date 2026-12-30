@@ -3,6 +3,7 @@
 //! adapters never call each other's internals.
 
 pub mod audio;
+pub mod dictionary_pack;
 pub mod draw;
 pub mod engine;
 pub mod frontmost;
@@ -15,9 +16,13 @@ pub mod haas_model;
 pub mod haas_profile;
 pub mod hotkeys;
 pub mod image;
+#[cfg(target_os = "macos")]
+pub(crate) use murmur_import_codec as import_audio;
 pub mod models;
 pub mod output;
 pub mod pointer;
+#[cfg(target_os = "macos")]
+pub mod profile_bundle;
 pub mod refiner;
 pub mod screen;
 pub mod settings_file;

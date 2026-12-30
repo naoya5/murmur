@@ -84,6 +84,10 @@ depends on the chosen model, device, recording and whether the model is already 
    and Silero VAD only after you click Download. Choose the legacy Japanese model instead if
    desired. Existing settings, installed models and selections are not changed on update.
 
+**Updating an existing Mac:** Settings > About can check for updates manually. Prepare the update outside recording or transcription. The banner shows download, signature verification, and preparation. When it says **Update ready**, finish your work and choose **Quit Murmur** from the menu bar to install and open the new version. You can cancel a prepared update in Settings > About. An update never stops a meeting just because its download finished.
+
+If an older build shows an update but its button does nothing, quit after recording ends and drag the new Murmur.app from the [official release DMG](https://github.com/naoya5/murmur/releases/latest) over the old app in Applications. Replace only the app, not its data folder. Confirm the version in Settings > About.
+
 Murmur asks only for the permissions it uses, right before it uses them:
 
 | Permission | Why | When |
@@ -101,6 +105,7 @@ Murmur asks only for the permissions it uses, right before it uses them:
 | Cancel | `Esc` while recording or transcribing. `Esc` again within 3 s undoes the cancel. |
 | Switch language | Menu bar icon > Language, or Settings. You can also set a second hotkey that records in the other language. |
 | Copy a past result | Menu bar icon > Recent, or the History window |
+| Reformat a saved dictation | Enable Settings > Privacy > History reformat previews, then History > Reformat… > choose a style or named mode, compare and copy; the history entry does not change |
 
 If a text field does not accept the paste (password fields and other secure input), Murmur copies
 the text and tells you to press `Cmd + V`.
@@ -108,6 +113,9 @@ the text and tells you to press `Cmd + V`.
 Enable **Quick history** in **Settings > Privacy** to open a picker of eight recent dictations
 with `Option + Shift + V`. Choose Original or Processed, then Copy and paste yourself. The shortcut
 stays off by default, and does not open the picker when macOS Secure Input is active.
+
+Vocabulary can be moved between Murmur installations through
+[Dictionary → Transfer vocabulary](docs/dictionary-packs.md), with a local preview before adding words.
 
 ## Models
 
@@ -153,12 +161,25 @@ English and alternate-language routing remain independent. See the
 
 ## Experimental features
 
+### Custom dictation modes
+
+In **Settings → Output → Custom dictation modes**, choose **New mode**, name it (for example
+"Development" or "Mail"), pick Plain, Casual or Polished and compare the example. Saving does
+not activate it. Choose the name under **Active mode** to use it starting with the next
+dictation. Edit or delete it here; deleting the selected mode returns to **Automatic**.
+
+A named mode overrides app profiles and uses deterministic text rules on the recognized text,
+without AI cleanup or a new model. The recognizer can already have omitted words. Translation,
+screen annotations and Meetings are unchanged. The foreground PID at recording start is used
+only to guard pasting; if the target is unknown or no longer in front, Murmur copies instead.
+Choose **Automatic** (the default) to restore the app-specific and general settings.
+
 ### App dictation profiles
 
-In **Settings → Output → App dictation profiles**, enable profiles and enter an app's exact
-macOS bundle ID (for example, `com.apple.TextEdit`). For other apps, replace the path in
-`mdls -raw -name kMDItemCFBundleIdentifier "/Applications/YourApp.app"` with the installed app's
-path. Add a profile and select a style:
+Enable **Settings → Output → App dictation profiles** and click **Choose app…**. Select an
+installed `.app` in the Mac file picker, check its bundle ID, select a style, and click
+**Add profile**. Picking an app only fills the draft; cancel leaves it unchanged. Only the ID
+and style are saved, not the app's path. You can still enter the exact ID manually.
 
 - **Plain:** keeps fillers and does not add final punctuation.
 - **Casual:** removes fillers without adding final punctuation.
@@ -189,12 +210,20 @@ sound checks playback capture before the microphone opens. Use headphones: all M
 including notifications, is recorded separately from the microphone. If the check fails, allow
 system audio recording under **System Settings > Privacy & Security**, then try again.
 
-The live meeting canvas has Summary, Memo and Transcript tabs, optional provisional live
-captions, source meters and a compact/expanded layout. Captions are opt-in per recording and
-the final transcript reconciles them after Stop. Memos are editable for the active meeting;
-saved local-model summaries cite original transcript passages. An optional foreground-app
+The recording opens on **Live transcript**. Showing the pane does not enable captions: choose
+**Show live captions** if you want provisional text. **Memo** is for your own draft; choose
+**Show both** to keep text and notes side by side. **Back to edge** hides the window without
+stopping. After **Stop and transcribe**, use **Past recordings** to read the finished transcript
+and generate a local summary with links to its sources. An optional foreground-app
 suggestion may offer to open Meetings for selected calling apps; it never starts capture.
-Saved transcripts can be searched by title, date or utterance.
+Saved recordings can be searched by title, date or utterance. Open a completed recording's
+**Recording tags** to add a local tag, then use **Filter by tag** in the recordings list.
+Tags are not added to exports, CLI/MCP responses or imported audio files.
+
+Already have an authorized local WAV or M4A? Use **Meetings > Audio files > Choose audio…**,
+then **Transcribe locally**. This does not open the mic or start a live recording. Imports
+have a separate library and are not exposed to CLI/MCP.
+See [supported files, limits and retention](docs/meetings-file-import.md).
 
 **Recording controls:** Mic-only mute closes Murmur's meeting microphone, while Mac playback
 continues recording. Once mute is confirmed, ordinary dictation is available; its own output
@@ -210,19 +239,34 @@ behavior may vary; real-device acceptance remains pending. Meetings still requir
 legacy recognition model for the chosen language (Haas-ja v1.0 for Japanese), even with v1.5
 dictation enabled.
 
-While a meeting records and its window isn't in focus, a small button on the primary
-display's right edge shows the time. Click it to re-open the live meeting without showing
-previous recordings. It is gone when recording stops.
+When the meeting window is in the background, the right edge of the primary display
+shows the elapsed time and what is being captured: **Mic + Mac**, **Mac audio only**, or
+**Paused**. Click the clock to return to this meeting without revealing earlier ones.
+Click **⋯** to mute just the microphone, pause both sources, or end the recording.
+Resuming or ending from the edge opens the meeting for explicit confirmation.
+Unavailable actions stay disabled. Keyboard users can reach the same controls in Meetings.
+The indicator disappears when recording ends.
 
 While recording, the menu bar shows a dot and the elapsed time. A warning replaces
 the dot if a source drops out. Open the menu to see which source stopped or choose
 **Stop meeting and transcribe** without switching windows. **Open Meetings** hides prior
 recordings until you reveal them or leave the tab.
 
-While recording, use **Mark moment** to bookmark an important point (up to 32 per meeting).
-After transcription, select its time under **Marked moments** to jump to a nearby utterance.
-A marker in a gap without nearby speech shows only its time. Markers stay on this Mac, expire
-with their meeting and are not included in transcript exports or CLI/MCP results.
+While recording, use **Bookmark time** to bookmark an important point (up to 32 per meeting).
+After transcription, **Bookmarks** preserves each bookmark's capture-clock time (including milliseconds).
+Choose **Rename** to add or clear a short private label, or jump to the utterance at that time.
+A nearby utterance is explicitly labelled as such; a moment in distant silence shows only its time.
+Markers and names stay on this Mac, expire with their meeting and are not included in transcript
+exports, AI summaries or CLI/MCP results.
+
+To remove sensitive speech from a saved meeting, choose **Select utterances**, select whole
+turns and confirm **Delete selected utterances**. The retained transcript, search, future
+exports and read-only agent results use the remaining turns; existing generated notes are
+cleared and can be generated again. The action cannot be undone. A copy or export already
+in progress must finish before you can delete those utterances; try again if it is busy.
+This does not revoke previous exports, copied text, agent responses already in flight or sent,
+handwritten notes, marker names, or backups. It is logical deletion from the app's store,
+not a guarantee of erasing all traces in SQLite/WAL or residual audio.
 
 Choose **Stop and transcribe** within an hour. Successful transcription removes the audio.
 After an interruption, re-open Meetings and retry from the audio that made it to disk. Cleanup
@@ -243,7 +287,7 @@ Forgetting the folder or disabling Meetings clears the preference, not existing 
 Exported copies can sync with the destination and do not expire with the local transcript.
 
 With Meetings on, a separate **Allow CLI and MCP access** switch lets local tools read all
-saved meeting transcripts. A connected agent may send them off this Mac. See the
+saved captured-meeting transcripts, not imported audio files. A connected agent may send them off this Mac. See the
 [read-only CLI and MCP guide](docs/meetings-cli.md) before enabling it.
 
 To hand off only a relevant part, select a saved meeting and choose **Share excerpt**.

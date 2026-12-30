@@ -16,11 +16,17 @@ use crate::ui;
 
 #[derive(Default)]
 pub struct Library {
-    query: TextEdit,
+    pub(super) query: TextEdit,
+    pub(super) tags: super::tags::Forms,
+    /// Present only while this exact tag query is pending or has an accepted result.
+    filter: Option<(murmur_core::meetings::MeetingTag, u64)>,
     generation: u64,
     results: Results,
     pub full: bool,
+    pub(super) show_capture_details: bool,
     pub(super) handoff: super::handoff::Handoff,
+    pub(super) marker_editor: super::markers::Editor,
+    pub(super) removal: super::removal::Selection,
 }
 
 #[derive(Default)]
@@ -41,10 +47,18 @@ impl Library {
         self.handoff.clear();
     }
 
-    fn invalidate(&mut self) {
+    pub fn clear_private_forms(&mut self) {
         self.clear_handoff();
+        self.marker_editor.clear();
+        self.removal = Default::default();
+        self.tags.clear();
+    }
+
+    pub fn invalidate(&mut self) {
+        self.clear_private_forms();
         self.generation = self.generation.wrapping_add(1);
         self.results = Results::Recent;
+        self.filter = None;
         self.full = false;
     }
 
@@ -56,13 +70,45 @@ impl Library {
     fn accept(&mut self, generation: u64, result: Result<Vec<SearchHit>, ()>) {
         if self.generation == generation {
             self.results = match result {
+                Ok(hits) if self.filter.is_some() && hits.is_empty() => {
+                    self.filter = None;
+                    Results::Recent
+                }
                 Ok(hits) => Results::Matches(hits),
                 Err(()) => Results::Failed,
             };
         }
     }
 
-    pub fn rows<'a>(&'a self, snapshot: &'a Snapshot) -> Vec<(&'a Summary, Option<u64>)> {
+    pub(crate) fn tag_needs_refresh(&self, epoch: Option<u64>) -> bool {
+        self.filter.as_ref().is_some_and(|(_, e)| Some(*e) != epoch)
+    }
+
+    pub(super) fn active_tag_label(&self, epoch: Option<u64>, now: i64) -> Option<&str> {
+        let (tag, stamped) = self.filter.as_ref()?;
+        let Results::Matches(hits) = &self.results else {
+            return None;
+        };
+        (Some(*stamped) == epoch
+            && hits.iter().any(|h| {
+                murmur_runtime::meetings::recording_retained_at(h.record.started_at_ms, now)
+            }))
+        .then(|| tag.as_str())
+    }
+
+    pub(super) fn has_tag_filter(&self) -> bool {
+        self.filter.is_some()
+    }
+
+    pub fn rows<'a>(
+        &'a self,
+        snapshot: &'a Snapshot,
+        epoch: Option<u64>,
+        now: i64,
+    ) -> Vec<(&'a Summary, Option<u64>)> {
+        if self.tag_needs_refresh(epoch) {
+            return vec![];
+        }
         match &self.results {
             Results::Recent => snapshot
                 .records
@@ -71,6 +117,9 @@ impl Library {
                 .collect(),
             Results::Matches(hits) => hits
                 .iter()
+                .filter(|hit| {
+                    murmur_runtime::meetings::recording_retained_at(hit.record.started_at_ms, now)
+                })
                 .map(|hit| (&hit.record, hit.first_frame))
                 .collect(),
             _ => Vec::new(),
@@ -95,6 +144,7 @@ impl Library {
             Results::Recent => (s.meetings.empty_title, Some(s.meetings.empty_body)),
             Results::Pending => (s.common.loading, None),
             Results::Failed => (s.meetings.search_error, None),
+            Results::Matches(_) if self.filter.is_some() => (s.meetings.no_matches, None),
             Results::Matches(_) => (s.meetings.no_matches, Some(s.meetings.search_help)),
         };
         ui::padded_panel(t).child(ui::empty_state(t, title.to_owned(), body))
@@ -103,9 +153,21 @@ impl Library {
 
 impl Main {
     pub fn search_meetings(&mut self) {
+        let filter = self.library.filter.as_ref().map(|(tag, _)| tag.clone());
+        self.find_meetings_with_tag(filter);
+    }
+
+    pub(super) fn find_meetings_with_tag(
+        &mut self,
+        filter: Option<murmur_core::meetings::MeetingTag>,
+    ) {
         self.library.invalidate();
         let query = self.library.query.text.trim().to_owned();
-        if query.is_empty() || !self.shows_meetings_tab() {
+        if (query.is_empty() && filter.is_none())
+            || !self.shows_meetings_tab()
+            || self.meeting_records_hidden
+            || self.pending_meeting_removal
+        {
             return;
         }
         let Some(meetings) = self.meetings().cloned() else {
@@ -113,9 +175,23 @@ impl Main {
         };
         let generation = self.library.generation;
         self.library.results = Results::Pending;
+        let epoch = meetings.content_epoch();
+        self.library.filter = filter.as_ref().map(|tag| (tag.clone(), epoch));
         self.run(
-            move || meetings.search(&query).map_err(|_| ()),
-            move |main, result| main.library.accept(generation, result),
+            move || {
+                match filter {
+                    Some(tag) => meetings.filter_recording_tag(&tag),
+                    None => meetings.search(&query),
+                }
+                .map_err(|_| ())
+            },
+            move |main, result| {
+                if !main.pending_meeting_removal
+                    && main.meetings().is_some_and(|m| m.content_epoch() == epoch)
+                {
+                    main.library.accept(generation, result);
+                }
+            },
         );
     }
 }
@@ -182,6 +258,7 @@ fn export_button(main: &Main, t: Tokens, summary: &Summary, format: ExportFormat
     let accessible_label = title.clone();
     let extension = format.extension();
     let id = summary.id.clone();
+    let revision = summary.content_revision;
     let stamp = local_time(summary.started_at_ms, "%Y-%m-%d-%H%M%S");
     ui::button_tx(
         t,
@@ -216,7 +293,15 @@ fn export_button(main: &Main, t: Tokens, summary: &Summary, format: ExportFormat
                     return;
                 };
                 main.run(
-                    move || meetings.export_transcript(&id, s.locale.tight(), format, &path),
+                    move || {
+                        meetings.export_selected_revision(
+                            &id,
+                            revision,
+                            s.locale.tight(),
+                            format,
+                            &path,
+                        )
+                    },
                     move |main, result| {
                         main.toast(match result {
                             Ok(()) => s.common.saved,
@@ -237,6 +322,50 @@ fn export_button(main: &Main, t: Tokens, summary: &Summary, format: ExportFormat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_filter_requires_live_hits_and_its_own_request_generation() {
+        use murmur_core::{
+            Language,
+            meetings::{MeetingTag, RecordState, TRANSCRIPT_RETENTION_MS},
+        };
+        let mut library = Library::default();
+        let tag = MeetingTag::parse("private").unwrap();
+        let hit = SearchHit {
+            record: Summary {
+                id: "x".into(),
+                started_at_ms: 20,
+                ended_at_ms: 30,
+                duration_ms: 10,
+                title: None,
+                state: RecordState::Ready,
+                language: Language::Ja,
+                model_id: "test".into(),
+                turns: 0,
+                content_revision: 0,
+                warnings: vec![],
+                error: None,
+            },
+            first_frame: None,
+        };
+        let stale = library.generation;
+        library.invalidate();
+        library.filter = Some((tag.clone(), 3));
+        library.accept(library.generation, Ok(vec![hit]));
+        library.accept(stale, Ok(vec![]));
+        assert_eq!(library.active_tag_label(Some(3), 21), Some(tag.as_str()));
+        assert!(library.active_tag_label(Some(4), 21).is_none());
+        assert!(
+            library
+                .active_tag_label(Some(3), 21 + TRANSCRIPT_RETENTION_MS as i64)
+                .is_none()
+        );
+        library.accept(library.generation, Ok(vec![]));
+        assert!(!library.active() && !library.has_tag_filter());
+        library.filter = Some((tag, 4));
+        library.invalidate();
+        assert!(!library.active() && !library.has_tag_filter());
+    }
 
     #[test]
     fn a_late_search_response_cannot_replace_the_next_result_or_revive_a_cleared_search() {

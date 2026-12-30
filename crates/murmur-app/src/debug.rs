@@ -92,13 +92,14 @@ async fn listen(host: Host, services: Arc<App>, controller: ControllerHandle) {
             }
             Some(()) = esc.recv() => controller.event(Event::Esc),
             Some(()) = toggle.recv() => {
+                let Some(permit) = services.settings_exit.begin() else { continue; };
                 let (host, services) = (host.clone(), services.clone());
                 let _job = murmur_runtime::task::spawn_blocking(move || {
-                    let mut settings = (*services.settings()).clone();
-                    settings.annotations_enabled = !settings.annotations_enabled;
-                    let enabled = settings.annotations_enabled;
-                    match murmur_runtime::settings_apply::update(&*host, &services, settings) {
-                        Ok(_) => tracing::info!(enabled, "debug: annotations switch flipped"),
+                    let _permit = permit;
+                    match murmur_runtime::settings_apply::edit(&*host, &services, None, |s| {
+                        s.annotations_enabled = !s.annotations_enabled;
+                    }) {
+                        Ok(s) => tracing::info!(enabled = s.annotations_enabled, "debug: annotations switch flipped"),
                         Err(error) => tracing::warn!(%error, "debug: annotations switch failed"),
                     }
                 });
