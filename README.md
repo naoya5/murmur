@@ -271,7 +271,7 @@ not a guarantee of erasing all traces in SQLite/WAL or residual audio.
 Choose **Stop and transcribe** within an hour. Successful transcription removes the audio.
 After an interruption, re-open Meetings and retry from the audio that made it to disk. Cleanup
 runs when you enable Meetings or launch with it on: unfinished audio older than 24 hours and
-completed transcripts past the selected period are removed. In **Settings → Recording**, choose 1, 3, 7 (default), or 30 days from capture start. Review the additional meetings that would expire before saving. Extending cannot restore expired transcripts. Imports remain at 7 days and exported files are not removed. Turning Meetings off pauses cleanup; it does not
+completed transcripts past the selected period are removed. In **Settings → Recording**, choose 1, 3, 7 (default), or 30 days from capture start. Review the additional meetings that would expire before saving. Extending cannot restore expired transcripts. Imports remain at 7 days and exported files are not removed. Use the CLI/MCP helper from this version: older helpers return no meetings after migration. Turning Meetings off pauses cleanup; it does not
 erase your recordings.
 
 Open a finished meeting to save the full transcript as Markdown, SRT or WebVTT, even when

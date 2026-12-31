@@ -248,6 +248,17 @@ mod tests {
         drop(old);
         let db = Store::open(&path).unwrap();
         assert!(exists(&db, "expired"), "migration alone does not delete");
+        // This is the actual v0.4.0 CLI/MCP visibility predicate, including its fixed 7-day window.
+        // Neither already-migrated rows nor a subsequently inserted capture are visible to that helper.
+        let old_reader_count = || {
+            db.conn().query_row(
+            "SELECT count(*) FROM meetings WHERE state IN ('ready','partial') AND started_at_ms>=?1 AND schema_version=?2",
+            params![NOW-7*DAY,1], |r|r.get::<_,usize>(0)).unwrap()
+        };
+        assert_eq!(old_reader_count(), 0);
+        add(&db, "late", "ready", NOW - DAY);
+        assert_eq!(old_reader_count(), 0);
+        assert_eq!(db.meeting("late").unwrap().unwrap().schema_version, 2);
         let p = db
             .preview_retention(CompletedRetention::Thirty, NOW)
             .unwrap();

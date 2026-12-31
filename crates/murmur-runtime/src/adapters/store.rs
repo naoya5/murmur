@@ -162,7 +162,12 @@ const MIGRATIONS: &[&str] = &[
       days INTEGER NOT NULL CHECK(days IN (1,3,7,30)),
       generation INTEGER NOT NULL CHECK(generation>=0));
      INSERT INTO capture_retention VALUES(1,7,0);
-     CREATE TABLE retired_capture_scratch (id TEXT PRIMARY KEY) WITHOUT ROWID;",
+     CREATE TABLE retired_capture_scratch (id TEXT PRIMARY KEY) WITHOUT ROWID;
+     UPDATE meetings SET schema_version=2 WHERE schema_version=1;
+     CREATE TRIGGER migrate_legacy_capture_insert AFTER INSERT ON meetings
+       WHEN NEW.schema_version=1 BEGIN
+       UPDATE meetings SET schema_version=2 WHERE id=NEW.id;
+     END;",
 ];
 
 macro_rules! annotation_columns {

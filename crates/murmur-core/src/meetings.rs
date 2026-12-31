@@ -70,8 +70,10 @@ pub const WINDOW_MAX_MS: Millis = 15_000;
 pub const FRAME_HZ: u64 = crate::SAMPLE_RATE_HZ as u64;
 /// Bytes one frame takes on disk (signed 16-bit little endian).
 pub const BYTES_PER_FRAME: u64 = 2;
-/// Version of the scratch manifest and of the stored row shape.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Format/access contract of a captured database row (independent of scratch manifests).
+/// A v1 CLI/MCP helper only accepts row version 1 and cannot honor selectable retention.
+pub const SCHEMA_VERSION: u32 = 2;
+pub const LEGACY_CAPTURE_VERSION: u32 = 1;
 
 /// A persisted utterance ordinal, scoped to the selected meeting. Never a vector index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

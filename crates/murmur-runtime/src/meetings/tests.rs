@@ -2656,3 +2656,76 @@ fn retry_admission_rejects_a_draft_deleted_during_scratch_read() {
     assert!(store.meeting(&row.id).unwrap().is_none());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn changing_completed_policy_revokes_pending_outputs_but_never_an_existing_file() {
+    use meetings::CompletedRetention;
+    let root = temp_root("retention-publication");
+    let (m, store) = coordinator(&root, true);
+    m.set_enabled(true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let capture = manifest(&id, wall_now_ms() - 2 * 86_400_000, 160_000);
+    let turn = turn(Source::Microphone, 0, 16000, "retention fixture");
+    store
+        .insert_meeting_with_markers(&finished_row_for(&capture), &[turn], &[10])
+        .unwrap();
+    m.reload();
+    m.select(Some(id.clone()));
+    let p = m
+        .preview_completed_retention(CompletedRetention::One)
+        .unwrap();
+    assert_eq!(p.count(), 1);
+    let earlier = root.join("already-exported.md");
+    m.export_markdown(&id, true, &earlier).unwrap();
+    let earlier_bytes = std::fs::read(&earlier).unwrap();
+    let epoch = m.content_epoch();
+    assert!(m.apply_completed_retention(&p).unwrap());
+    assert_ne!(m.content_epoch(), epoch);
+    assert!(m.detail(&id).unwrap().is_none());
+    assert!(m.search("fixture").unwrap().is_empty());
+    let mut published = false;
+    assert!(
+        m.publish(&id, 0, false, || published = true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!published);
+    assert_eq!(
+        m.export_selected_revision(&id, 0, true, ExportFormat::Markdown, &root.join("stale.md")),
+        Err(ExportError::Unavailable)
+    );
+    assert!(!root.join("stale.md").exists());
+    assert_eq!(std::fs::read(&earlier).unwrap(), earlier_bytes);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn crash_after_retention_commit_does_not_resurrect_completed_scratch_as_interrupted() {
+    use meetings::CompletedRetention;
+    let root = temp_root("retention-scratch-fence");
+    let (_, store) = coordinator(&root, true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let now = wall_now_ms();
+    let id = uuid::Uuid::new_v4().to_string();
+    // The capture started >1 day ago but ended <24h ago, so its orphan draft would be retryable.
+    let capture = draft(&scratch, &id, now - 86_400_001, 160_000);
+    store
+        .insert_meeting(
+            &finished_row_for(&capture),
+            &[turn(Source::Microphone, 0, 16000, "fixture")],
+        )
+        .unwrap();
+    let p = store
+        .preview_retention(CompletedRetention::One, now)
+        .unwrap();
+    assert!(store.apply_retention(&p, now).unwrap());
+    assert!(
+        scratch.read(&id).is_ok(),
+        "simulate death between SQLite commit and filesystem cleanup"
+    );
+    scan_drafts(&store, &scratch, now);
+    assert!(store.meeting(&id).unwrap().is_none());
+    assert!(scratch.read(&id).is_err());
+    assert!(!store.meeting_ids().unwrap().contains(&id));
+    std::fs::remove_dir_all(root).unwrap();
+}

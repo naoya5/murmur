@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use murmur_core::BUNDLE_ID;
-use murmur_core::meetings::{CompletedRetention, SCHEMA_VERSION, Source, frame_at, ms_at_frame};
+use murmur_core::meetings::{
+    CompletedRetention, LEGACY_CAPTURE_VERSION, SCHEMA_VERSION, Source, frame_at, ms_at_frame,
+};
 use murmur_core::settings::{self, Settings};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OpenFlags, params};
@@ -200,7 +202,11 @@ fn snapshot(path: &Path, q: &Query<'_>) -> rusqlite::Result<Page> {
     let mut rows = stmt.query(params![
         now.saturating_sub(q.since_ms as i64)
             .max(policy.cutoff(now)),
-        SCHEMA_VERSION,
+        if version >= 11 {
+            SCHEMA_VERSION
+        } else {
+            LEGACY_CAPTURE_VERSION
+        },
         q.meeting,
         frame_at(q.from_ms) as i64,
         frame_at(q.to_ms) as i64,
@@ -275,7 +281,7 @@ mod tests {
         let now = Utc::now().timestamp_millis();
         for (id, days) in [("new", 0), ("old", 9)] {
             db.execute(
-                "INSERT INTO meetings VALUES (?1,1,?2,3000,'ready',NULL,0)",
+                "INSERT INTO meetings VALUES (?1,2,?2,3000,'ready',NULL,0)",
                 params![id, now - days * 86_400_000_i64],
             )
             .unwrap();
