@@ -216,8 +216,13 @@ The recording opens on **Live transcript**. Showing the pane does not enable cap
 stopping. After **Stop and transcribe**, use **Past recordings** to read the finished transcript
 and generate a local summary with links to its sources. An optional foreground-app
 suggestion may offer to open Meetings for selected calling apps; it never starts capture.
-Saved recordings can be searched by title, date or utterance. Open a completed recording's
-**Recording tags** to add a local tag, then use **Filter by tag** in the recordings list.
+Search completed recordings by title, local date or utterance. For example, **API ガイド**
+also finds **ＡＰＩ がいど** or **ｶﾞｲﾄﾞ for API** in a single turn. Original phrases rank
+first; the list shows the best match's time. Open the result to read the original words
+with their time and source first, or choose **Show full transcript** for chronological order.
+Separate up to 8 terms with spaces (256 characters total). No search index or history is saved.
+CLI/MCP search remains literal; its opt-in and file scope do not change. Open a completed recording's
+**Recording tags** to add a local tag, then use **Filter by tag** on its own or alongside text in the recordings list.
 Tags are not added to exports, CLI/MCP responses or imported audio files.
 
 Already have an authorized local WAV or M4A? Use **Meetings > Audio files > Choose audio…**,

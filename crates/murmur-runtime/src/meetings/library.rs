@@ -19,9 +19,11 @@ pub fn recording_retained_at(started_at_ms: i64, now_ms: i64) -> bool {
     started_at_ms >= cutoff(now_ms)
 }
 
+pub use crate::adapters::store::MatchLocation;
+
 pub struct SearchHit {
     pub record: Summary,
-    pub first_frame: Option<u64>,
+    pub location: MatchLocation,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,15 +52,25 @@ pub enum ExportError {
 
 impl Meetings {
     pub fn search(&self, query: &str) -> Result<Vec<SearchHit>, StoreError> {
+        self.search_in_tag(query, None)
+    }
+
+    pub fn search_in_tag(
+        &self,
+        query: &str,
+        tag: Option<&murmur_core::meetings::MeetingTag>,
+    ) -> Result<Vec<SearchHit>, StoreError> {
         if !self.lock().enabled {
             return Ok(Vec::new());
         }
-        let rows = self.store.search_meetings(query, cutoff(wall_now_ms()))?;
+        let rows = self
+            .store
+            .search_meetings_in_tag(query, cutoff(wall_now_ms()), tag)?;
         Ok(rows
             .into_iter()
-            .map(|(row, first_frame)| SearchHit {
+            .map(|(row, location)| SearchHit {
                 record: summary(&row),
-                first_frame,
+                location,
             })
             .collect())
     }

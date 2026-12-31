@@ -680,7 +680,7 @@ impl Main {
             }
         }
         self.snapshot = Some(snapshot);
-        if self.library.tag_needs_refresh(epoch) {
+        if self.library.needs_refresh(epoch) {
             self.search_meetings();
         }
         self.sync_imports();
@@ -1023,7 +1023,7 @@ impl Main {
             // No snapshot yet: read everything, which builds one.
             None => self.refresh(),
         }
-        if refresh_search || self.library.tag_needs_refresh(epoch) {
+        if refresh_search || self.library.needs_refresh(epoch) {
             self.search_meetings();
         }
         // A new notice becomes a toast once; the runtime drops it so the next push is silent.

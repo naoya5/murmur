@@ -31,7 +31,7 @@ impl Meetings {
             .into_iter()
             .map(|row| SearchHit {
                 record: summary(&row),
-                first_frame: None,
+                location: Default::default(),
             })
             .collect())
     }

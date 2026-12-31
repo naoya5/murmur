@@ -1633,6 +1633,100 @@ fn toggling_the_experiment_fences_delayed_permission_and_notice_delivery() {
 }
 
 #[test]
+fn japanese_search_ranks_originals_and_anchors_only_visible_retained_turns() {
+    use murmur_core::meetings::{MeetingTag, TurnId};
+    let root = temp_root("ja-search");
+    let (meetings, store) = coordinator(&root, true);
+    meetings.set_enabled(true);
+    let now = wall_now_ms();
+    let tag = MeetingTag::parse("demo").unwrap();
+    let cutoff = library::cutoff(now);
+    let rows = [
+        (
+            "literal",
+            now - 3000,
+            RecordState::Partial,
+            vec!["ｶﾞｲﾄﾞをapiに", "API ガイドです。"],
+        ),
+        (
+            "folded",
+            now - 2000,
+            RecordState::Ready,
+            vec!["ＡＰＩ　がいど"],
+        ),
+        ("words", now, RecordState::Ready, vec!["ｶﾞｲﾄﾞのAPI。"]),
+        ("split", now, RecordState::Ready, vec!["ガイド", "API"]),
+        (
+            "expired",
+            cutoff - 1,
+            RecordState::Ready,
+            vec!["API ガイド"],
+        ),
+        (
+            "unfinished",
+            now,
+            RecordState::Interrupted,
+            vec!["API ガイド"],
+        ),
+    ];
+    for (id, at, state, words) in rows {
+        let mut row = finished_row_for(&manifest(&uuid::Uuid::new_v4().to_string(), at, 160_000));
+        row.id = id.to_owned();
+        row.state = state;
+        let turns: Vec<_> = words
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| TurnRow {
+                ordinal: TurnId(i as u32),
+                ..turn(
+                    Source::MacAudio,
+                    i as u64 * 16000,
+                    (i as u64 + 1) * 16000,
+                    text,
+                )
+            })
+            .collect();
+        store.insert_meeting(&row, &turns).unwrap();
+    }
+    let query = "API ガイド";
+    let hits = meetings.search(query).unwrap();
+    let ids: Vec<_> = hits.iter().map(|h| h.record.id.as_str()).collect();
+    assert_eq!(ids, ["literal", "folded", "words"]);
+    let best = &hits[0];
+    assert_eq!(best.location.first(), Some((TurnId(1), 16000)));
+    assert!(best.location.includes(TurnId(0)) && best.location.includes(TurnId(1)));
+    let original = meetings.detail("literal").unwrap().unwrap().turns;
+    assert_eq!(original[0].text, "ｶﾞｲﾄﾞをapiに");
+    assert_eq!(original[1].source, Source::MacAudio);
+    assert!(
+        store
+            .change_recording_tag("words", 0, &[], &tag, true, cutoff)
+            .unwrap()
+    );
+    let tagged = meetings.search_in_tag(query, Some(&tag)).unwrap();
+    assert_eq!(tagged.len(), 1);
+    assert_eq!(tagged[0].record.id, "words");
+    assert!(
+        store
+            .remove_meeting_turns_under_gate("literal", 0, &[TurnId(1)], cutoff)
+            .unwrap()
+    );
+    let next = meetings.search(query).unwrap();
+    let changed = next.iter().find(|h| h.record.id == "literal").unwrap();
+    assert!(changed.record.content_revision > best.record.content_revision);
+    assert!(!changed.location.includes(TurnId(1)));
+    assert_eq!(changed.location.first(), Some((TurnId(0), 0)));
+    assert!(store.delete_meeting("words").unwrap());
+    assert!(
+        meetings
+            .search_in_tag(query, Some(&tag))
+            .unwrap()
+            .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn meetings_search_is_literal_and_finds_matches_older_than_the_recent_list() {
     let root = temp_root("library");
     let (meetings, store) = coordinator(&root, true);
@@ -1667,9 +1761,24 @@ fn meetings_search_is_literal_and_finds_matches_older_than_the_recent_list() {
     assert!(meetings.snapshot().records.iter().all(|r| r.id != row.id));
     let hits = meetings.search(" 公開日 ").unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].first_frame, Some(16_000));
-    assert_eq!(meetings.search("%_").unwrap()[0].first_frame, Some(64_000));
-    assert_eq!(meetings.search("REVIEW").unwrap()[0].first_frame, None);
+    assert_eq!(
+        hits[0].location.first().map(|(_, frame)| frame),
+        Some(16_000)
+    );
+    assert_eq!(
+        meetings.search("%_").unwrap()[0]
+            .location
+            .first()
+            .map(|(_, frame)| frame),
+        Some(64_000)
+    );
+    assert_eq!(
+        meetings.search("REVIEW").unwrap()[0]
+            .location
+            .first()
+            .map(|(_, frame)| frame),
+        None
+    );
     let date = local_datetime(oldest.started_at_ms);
     assert!(
         meetings

@@ -644,7 +644,10 @@ fn detail_pane(
     };
     let Some((summary, detail)) = selected
         .zip(view.detail.as_ref())
-        .filter(|(summary, detail)| summary.id == detail.summary.id)
+        .filter(|(summary, detail)| {
+            summary.id == detail.summary.id
+                && summary.content_revision == detail.summary.content_revision
+        })
     else {
         return col()
             .key("meetings-detail")
@@ -656,8 +659,8 @@ fn detail_pane(
     let snapshot = &view.snapshot;
     let id = summary.id.clone();
     let mut turns = col().key("meetings-turns").w_full().gap(space::S2);
-    let query = main.library.turn_query(&id);
-    if query.is_some() {
+    let matches = main.library.turn_matches(&id, summary.content_revision);
+    if matches.is_some() {
         turns = turns.child(ui::button(
             t,
             "meetings-toggle-matches",
@@ -671,14 +674,17 @@ fn detail_pane(
             |main: &mut Main| main.library.full = !main.library.full,
         ));
     }
-    for turn in &detail.turns {
-        if !main.library.full
-            && query
-                .as_ref()
-                .is_some_and(|q| !turn.text.to_ascii_lowercase().contains(q))
-        {
-            continue;
-        }
+    // On selection the best match is the first visible turn (not the first
+    // chronological approximate hit). Full text always restores original order.
+    let filtered = matches.filter(|_| !main.library.full);
+    let first = filtered.and_then(|m| m.first()).map(|(id, _)| id);
+    let best = first.and_then(|id| detail.turns.iter().find(|t| t.ordinal == id));
+    for turn in best.into_iter().chain(
+        detail
+            .turns
+            .iter()
+            .filter(|t| Some(t.ordinal) != first && filtered.is_none_or(|m| m.includes(t.ordinal))),
+    ) {
         turns = turns.child(
             col()
                 .key(format!("meetings-turn-{}", turn.ordinal.0))
@@ -815,8 +821,22 @@ fn detail_pane(
             main.ask(overlay, ConfirmAction::DeleteMeeting(delete_target.clone()));
         },
     ));
+    let controls = col()
+        .child(handoff::panel(main, t, summary, snapshot.state))
+        .child(tags::editor(main, t, summary))
+        .child(actions)
+        .child(active::review_memo(main, t, &id))
+        .child(markers::review(main, t, detail));
+    let notes = notes::panel(main, t, detail, view.snapshot.state);
+    let sections = if first.is_some() {
+        [turns, controls, notes]
+    } else if main.library.active() {
+        [controls, turns, notes]
+    } else {
+        [controls, notes, turns]
+    };
     col()
-        .key("meetings-detail")
+        .key(format!("meetings-detail-{id}-{:?}", first.map(|i| i.0)))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -853,20 +873,7 @@ fn detail_pane(
                             },
                         )),
                 )
-                .child(handoff::panel(main, t, summary, snapshot.state))
-                .child(tags::editor(main, t, summary))
-                .child(actions)
-                .child(active::review_memo(main, t, &id))
-                .child(markers::review(main, t, detail))
-                .child(if main.library.active() {
-                    col()
-                        .child(turns)
-                        .child(notes::panel(main, t, detail, view.snapshot.state))
-                } else {
-                    col()
-                        .child(notes::panel(main, t, detail, view.snapshot.state))
-                        .child(turns)
-                }),
+                .children(sections),
         )
 }
 

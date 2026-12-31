@@ -21,7 +21,7 @@
 
 mod library;
 pub use crate::meeting_scratch::MAX_MARKERS;
-pub use library::{ExportError, ExportFormat, SearchHit, recording_retained_at};
+pub use library::{ExportError, ExportFormat, MatchLocation, SearchHit, recording_retained_at};
 pub mod notes;
 
 use std::ops::Range;

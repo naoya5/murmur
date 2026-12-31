@@ -186,7 +186,6 @@ pub(super) fn filter(main: &Main, t: Tokens) -> El {
                                 })
                         })
                     {
-                        main.library.query = TextEdit::default();
                         main.find_meetings_with_tag(Some(value.clone()));
                     }
                 },
