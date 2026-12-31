@@ -647,6 +647,15 @@ impl Main {
         });
     }
 
+    fn meeting_view_is_current(&self, view: &views::MeetingView) -> bool {
+        self.meetings().is_some_and(|m| {
+            m.is_current_view(
+                view.snapshot.content_epoch,
+                view.snapshot.selected.as_deref(),
+            )
+        })
+    }
+
     /// Takes a snapshot the runtime just produced.
     pub fn apply(&mut self, mut snapshot: Snapshot) {
         let epoch = self.meetings().map(|m| m.content_epoch());
@@ -654,7 +663,7 @@ impl Main {
             || snapshot
                 .meetings
                 .as_ref()
-                .is_some_and(|view| Some(view.snapshot.content_epoch) != epoch)
+                .is_some_and(|view| !self.meeting_view_is_current(view))
         {
             // Full refreshes can precede deletion. Only an epoch-current previous view is
             // eligible; the pending deletion path has already cleared its detail.
@@ -662,7 +671,7 @@ impl Main {
                 .snapshot
                 .as_ref()
                 .and_then(|s| s.meetings.as_ref())
-                .filter(|view| Some(view.snapshot.content_epoch) == epoch)
+                .filter(|view| self.meeting_view_is_current(view))
                 .cloned();
         }
         // A page the total no longer covers (rows deleted, a search that matches less) slides back
@@ -999,16 +1008,20 @@ impl Main {
         let epoch = self.meetings().map(|m| m.content_epoch());
         if view
             .as_ref()
-            .is_some_and(|view| Some(view.snapshot.content_epoch) != epoch)
+            .is_some_and(|view| !self.meeting_view_is_current(view))
         {
-            if let Some(snapshot) = self.snapshot.as_mut()
-                && snapshot
-                    .meetings
-                    .as_ref()
-                    .is_some_and(|old| Some(old.snapshot.content_epoch) != epoch)
+            if self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.meetings.as_ref())
+                .is_some_and(|old| !self.meeting_view_is_current(old))
             {
-                snapshot.meetings = None;
-                self.library.invalidate();
+                if let Some(snapshot) = self.snapshot.as_mut() {
+                    snapshot.meetings = None;
+                }
+                if self.library.needs_refresh(epoch) {
+                    self.search_meetings();
+                }
             }
             return;
         }

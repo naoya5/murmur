@@ -602,6 +602,13 @@ impl Meetings {
         }
     }
 
+    /// A slow detail read must still describe the current selection, even if no
+    /// recording was edited and both reads therefore share a content epoch.
+    pub fn is_current_view(&self, epoch: u64, selected: Option<&str>) -> bool {
+        let inner = self.lock();
+        self.content_epoch() == epoch && inner.selected.as_deref() == selected
+    }
+
     /// Only consume the notice the screen actually saw. A stale refresh must not erase
     /// a newer error, and two identical refused starts must each explain themselves.
     pub fn take_notice_if(&self, shown: Notice) -> bool {

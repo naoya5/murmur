@@ -1891,6 +1891,47 @@ fn meetings_save_folder_is_only_a_hint_and_can_be_forgotten() {
 }
 
 #[test]
+fn delayed_detail_and_full_refresh_cannot_restore_a_previous_selection() {
+    let mut screen = meetings_screen("stale-search-jump", true, true, SIZE);
+    let a = seed_meeting(&screen, 5);
+    let b = seed_meeting(&screen, 3);
+    screen.press("nav-meetings");
+    screen.update(|main| main.meetings_select(Some(a.clone())));
+    let stale = screen.rt.state.snapshot().unwrap().clone();
+    screen.update(|main| main.meetings_select(Some(b.clone())));
+    let current = |m: &Main| {
+        m.snapshot()
+            .unwrap()
+            .meetings
+            .as_ref()
+            .unwrap()
+            .detail
+            .as_ref()
+            .unwrap()
+            .summary
+            .id
+            .clone()
+    };
+    let recent = screen
+        .rt
+        .state
+        .snapshot()
+        .unwrap()
+        .meetings
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        stale.meetings.as_ref().unwrap().snapshot.content_epoch,
+        recent.snapshot.content_epoch
+    );
+    assert_eq!(current(&screen.rt.state), b);
+    screen.update(|main| main.apply_meetings(stale.meetings.clone()));
+    assert_eq!(current(&screen.rt.state), b);
+    screen.update(|main| main.apply(stale));
+    assert_eq!(current(&screen.rt.state), b);
+}
+
+#[test]
 fn word_search_opens_its_best_original_turn_in_the_detail_scroller() {
     let mut screen = meetings_screen("search-anchor", true, true, SIZE);
     let id = seed_meeting(&screen, 5);
