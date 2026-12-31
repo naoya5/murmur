@@ -18,6 +18,7 @@ use crate::{
 pub(super) struct Editor {
     draft: Option<Draft>,
     name_input: TextEdit,
+    shortcut_input: TextEdit,
     confirm_remove: Option<u64>,
     busy: bool,
 }
@@ -26,6 +27,8 @@ pub(super) struct Editor {
 struct Draft {
     id: Option<u64>,
     style: DictationStyle,
+    expected: murmur_core::settings::DictationModes,
+    development_prompt: bool,
 }
 
 const STYLES: [DictationStyle; 3] = [
@@ -38,16 +41,23 @@ fn begin(main: &mut Main, mode: Option<&NamedDictationMode>) {
     if main.settings_ui.modes.busy {
         return;
     }
-    let mut draft = Draft::default();
+    let mut draft = Draft {
+        expected: main.settings().dictation_modes.clone(),
+        ..Draft::default()
+    };
+    let mut shortcut_input = TextEdit::default();
     let mut name_input = TextEdit::default();
     if let Some(mode) = mode {
         draft.id = Some(mode.id);
         name_input.replace_text(&mode.name);
         draft.style = mode.style;
+        shortcut_input.replace_text(mode.shortcut.as_deref().unwrap_or_default());
+        draft.development_prompt = mode.development_prompt;
     }
     main.settings_ui.modes = Editor {
         draft: Some(draft),
         name_input,
+        shortcut_input,
         confirm_remove: None,
         busy: false,
     };
@@ -62,7 +72,16 @@ fn submit(main: &mut Main, change: ModeChange) {
     main.settings_ui.open = None;
     main.settings_ui.modes.busy = true;
     let reset_editor = !matches!(&change, ModeChange::Select(_));
-    let expected = main.settings().dictation_modes.clone();
+    let expected = if matches!(change, ModeChange::Save { .. }) {
+        main.settings_ui
+            .modes
+            .draft
+            .as_ref()
+            .map(|d| d.expected.clone())
+    } else {
+        None
+    }
+    .unwrap_or_else(|| main.settings().dictation_modes.clone());
     main.write_mode_change(expected, change, move |main, saved| {
         main.settings_ui.modes.busy = false;
         if saved && reset_editor {
@@ -93,7 +112,19 @@ fn save(main: &mut Main) {
         });
         return;
     }
-    submit(main, ModeChange::Save { id, name, style });
+    let value = main.settings_ui.modes.shortcut_input.text.trim();
+    let shortcut = (!value.is_empty()).then(|| value.to_owned());
+    let development_prompt = draft.development_prompt;
+    submit(
+        main,
+        ModeChange::Save {
+            id,
+            name,
+            style,
+            shortcut,
+            development_prompt,
+        },
+    );
 }
 
 fn form(main: &Main, t: Tokens, draft: &Draft) -> El {
@@ -132,25 +163,58 @@ fn form(main: &Main, t: Tokens, draft: &Draft) -> El {
         .gap(space::S2)
         .child(text(words.name).font(type_::SMALL).color(t.ink2))
         .child(name)
+        .child(text(words.shortcut).font(type_::SMALL).color(t.ink2))
+        .child(
+            TextInput::new(&main.settings_ui.modes.shortcut_input)
+                .label(words.shortcut)
+                .placeholder("Ctrl+Shift+D")
+                .width(None)
+                .disabled(busy)
+                .on_edit(|m: &mut Main| &mut m.settings_ui.modes.shortcut_input)
+                .build(&main.kit())
+                .key("settings-mode-shortcut"),
+        )
+        .child(ui::hint(t, words.shortcut_hint))
         .child(ui::segmented(
             t,
-            "settings-mode-style",
-            profile.style,
-            &profile.styles,
-            draft.style as usize,
+            "settings-mode-output",
+            words.output,
+            &words.outputs,
+            usize::from(draft.development_prompt),
             busy,
             |m: &mut Main, i| {
                 if !m.settings_ui.modes.busy
-                    && let (Some(d), Some(style)) = (&mut m.settings_ui.modes.draft, STYLES.get(i))
+                    && let Some(d) = &mut m.settings_ui.modes.draft
                 {
-                    d.style = *style;
+                    d.development_prompt = i == 1;
                 }
             },
         ))
-        .child(ui::hint(
-            t,
-            format!("{}: {} → {}", words.preview, words.sample, sample),
-        ))
+        .child(if draft.development_prompt {
+            ui::hint(t, words.prompt_hint)
+        } else {
+            col()
+                .child(ui::segmented(
+                    t,
+                    "settings-mode-style",
+                    profile.style,
+                    &profile.styles,
+                    draft.style as usize,
+                    busy,
+                    |m: &mut Main, i| {
+                        if !m.settings_ui.modes.busy
+                            && let (Some(d), Some(style)) =
+                                (&mut m.settings_ui.modes.draft, STYLES.get(i))
+                        {
+                            d.style = *style;
+                        }
+                    },
+                ))
+                .child(ui::hint(
+                    t,
+                    format!("{}: {} → {}", words.preview, words.sample, sample),
+                ))
+        })
         .child(
             row()
                 .gap(space::S2)
@@ -307,7 +371,24 @@ pub(super) fn panel(main: &Main, t: Tokens) -> El {
             t,
             format!("mode-row-{id}"),
             mode.name.clone(),
-            Some(styles[mode.style as usize].to_owned()),
+            Some(
+                [
+                    if mode.development_prompt {
+                        words.outputs[1]
+                    } else {
+                        styles[mode.style as usize]
+                    }
+                    .to_owned(),
+                    mode.shortcut
+                        .as_deref()
+                        .map(crate::hotkey::display_accelerator)
+                        .unwrap_or_default(),
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · "),
+            ),
             None,
             None,
             buttons,

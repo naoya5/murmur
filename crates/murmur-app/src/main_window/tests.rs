@@ -3824,3 +3824,87 @@ fn import_library_pages_allow_older_record_read_and_delete() {
         50
     );
 }
+
+#[test]
+fn development_prompt_ui_preserves_original_and_requires_explicit_copy() {
+    use murmur_core::{Language, settings::UiLanguage};
+    for (ui_language, language, original, purpose, expected) in [
+        (
+            UiLanguage::Ja,
+            Language::Ja,
+            "foo::bar を確認する。\n--dry-run",
+            "正確性",
+            "## 目的\n正確性\n\n## 発話原文（変更なし）\nfoo::bar を確認する。\n--dry-run",
+        ),
+        (
+            UiLanguage::En,
+            Language::En,
+            "Check foo::bar.\n--dry-run",
+            "Correctness",
+            "## Purpose\nCorrectness\n\n## Original dictation (unchanged)\nCheck foo::bar.\n--dry-run",
+        ),
+    ] {
+        let mut screen = Screen::sized(
+            "development-prompt",
+            Settings {
+                onboarding_completed: true,
+                ui_language,
+                ..Settings::default()
+            },
+            &[],
+            (720.0, 560.0),
+        );
+        screen.update_tx(|main, tx| {
+            assert!(!main.load_development_prompt(original.to_owned(), language, tx, true))
+        });
+        assert!(!screen.has("development-prompt-picker"));
+        screen.update_tx(|main, tx| {
+            assert!(main.load_development_prompt(original.to_owned(), language, tx, false))
+        });
+        assert!(screen.has("development-prompt-picker"));
+        assert!(screen.has("development-prompt-copy"));
+        assert!(!screen.has("nav-history"));
+        assert!(screen.text().contains("foo::bar"));
+        screen.press("development-prompt-field-0");
+        if language == Language::Ja {
+            screen.rt.ime(Ime::Commit(purpose.to_owned()));
+            screen.rt.frame(0.0);
+        } else {
+            for ch in purpose.chars() {
+                screen.key(Key::Text(ch.to_string()));
+            }
+        }
+        assert_eq!(screen.rt.state.development_prompt_field(0).text, purpose);
+        screen.update_tx(|main, tx| {
+            assert!(!main.load_development_prompt("another recording".into(), language, tx, false))
+        });
+        screen.update(|main| {
+            main.copy_development_prompt_with(|| true, |_| panic!("secure input must block copy"))
+        });
+        assert!(screen.has("development-prompt-picker"));
+        screen.update(|main| {
+            main.copy_development_prompt_with(
+                || false,
+                |body| {
+                    assert_eq!(body, expected);
+                    Ok(())
+                },
+            )
+        });
+        assert!(!screen.has("development-prompt-picker"));
+        screen.update_tx(|main, tx| {
+            assert!(main.load_development_prompt(original.to_owned(), language, tx, false))
+        });
+        screen.press("development-prompt-close");
+        screen.settle();
+        assert!(!screen.has("development-prompt-picker"));
+        screen.update_tx(|main, tx| {
+            assert!(main.load_development_prompt(original.to_owned(), language, tx, false))
+        });
+        screen.update_tx(|main, tx| main.quick_history_focus(false, tx));
+        assert!(!screen.has("development-prompt-picker"));
+        screen.update(|main| {
+            main.copy_development_prompt_with(|| false, |_| panic!("closed preview must not copy"))
+        });
+    }
+}

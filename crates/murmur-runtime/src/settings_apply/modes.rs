@@ -1,5 +1,5 @@
 //! Field-scoped, compare-and-apply transactions for the named mode editor.
-//! These settings have no host side effects: the controller reads them on the next hotkey.
+//! Per-mode global shortcuts are prepared and committed with the same durable edit.
 
 use std::sync::Arc;
 
@@ -13,6 +13,8 @@ pub enum ModeChange {
         id: Option<u64>,
         name: String,
         style: DictationStyle,
+        shortcut: Option<String>,
+        development_prompt: bool,
     },
     Select(Option<u64>),
     Remove(u64),
@@ -22,10 +24,18 @@ pub enum ModeChange {
 pub enum ModeSaveError {
     #[error("the modes changed since they were displayed")]
     Changed,
+    #[error("invalid or unavailable mode shortcut")]
+    Shortcut,
     #[error("invalid mode edit")]
     Invalid,
     #[error(transparent)]
     Apply(#[from] ApplyError),
+}
+
+impl From<crate::adapters::hotkeys::HotkeyError> for ModeSaveError {
+    fn from(_: crate::adapters::hotkeys::HotkeyError) -> Self {
+        Self::Shortcut
+    }
 }
 
 /// Mutate the latest durable settings under the same lock as other settings writes.
@@ -42,14 +52,34 @@ pub fn edit_dictation_modes(
     };
     let old = services.settings();
     let next = apply_edit(&old, expected, change)?;
-    next.validate().map_err(ApplyError::from)?;
-    // No hotkeys, model, history, other settings, or host state is changed.
-    save_and_publish(
-        &services.paths().settings,
-        &next,
-        || services.replace_settings(next.clone()),
-        || {},
-    )?;
+    next.validate().map_err(|error| match error {
+        murmur_core::settings::SettingsError::Invalid {
+            key: murmur_core::settings::SettingKey::DictationModes,
+            ..
+        } => ModeSaveError::Shortcut,
+        other => ModeSaveError::Apply(ApplyError::from(other)),
+    })?;
+    let persist = || {
+        save_and_publish(
+            &services.paths().settings,
+            &next,
+            || services.replace_settings(next.clone()),
+            || {},
+        )
+        .map_err(ModeSaveError::Apply)
+    };
+    if let Some(keys) = services.hotkeys() {
+        keys.commit_modes(&next.dictation_modes, persist)?;
+    } else if next
+        .dictation_modes
+        .entries
+        .iter()
+        .any(|m| m.shortcut.is_some())
+    {
+        return Err(ModeSaveError::Shortcut);
+    } else {
+        persist()?;
+    }
     Ok(())
 }
 
@@ -64,10 +94,23 @@ fn apply_edit(
     let mut next = old.clone();
     let modes = &mut next.dictation_modes;
     match change {
-        ModeChange::Save { id, name, style } => {
-            modes
+        ModeChange::Save {
+            id,
+            name,
+            style,
+            shortcut,
+            development_prompt,
+        } => {
+            let id = modes
                 .save_mode(id, &name, style)
                 .map_err(|_| ModeSaveError::Invalid)?;
+            let entry = modes
+                .entries
+                .iter_mut()
+                .find(|m| m.id == id)
+                .ok_or(ModeSaveError::Changed)?;
+            entry.shortcut = shortcut;
+            entry.development_prompt = development_prompt;
         }
         ModeChange::Select(id) => {
             if id.is_some_and(|id| !modes.entries.iter().any(|entry| entry.id == id)) {
@@ -94,6 +137,8 @@ mod tests {
             id: None,
             name: name.to_owned(),
             style: DictationStyle::Polished,
+            shortcut: None,
+            development_prompt: false,
         }
     }
 
@@ -124,6 +169,8 @@ mod tests {
             id: Some(id),
             name: "Work".into(),
             style: DictationStyle::Plain,
+            shortcut: None,
+            development_prompt: false,
         };
         assert!(matches!(
             apply_edit(&removed, &selected.dictation_modes, stale),

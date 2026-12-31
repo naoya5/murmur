@@ -167,6 +167,8 @@ pub struct Main {
     /// The history screen's own state: its search field, its page and its expanded rows.
     pub history: history::State,
     pub(crate) quick_history: views::quick_history::Picker,
+    development_prompt: Option<views::development_prompt::Draft>,
+    closed_prompt_edit: rune::TextEdit,
     main_window_focused: bool,
     pub library: meetings::Library,
     pub(crate) imports: meetings::Imports,
@@ -250,6 +252,8 @@ impl Main {
             snapshot: None,
             history: history::State::default(),
             quick_history: Default::default(),
+            development_prompt: None,
+            closed_prompt_edit: Default::default(),
             main_window_focused: false,
             library: meetings::Library::default(),
             imports: meetings::Imports::default(),
@@ -349,6 +353,7 @@ impl Main {
                     let words = main.t().modes();
                     let error = match error {
                         ModeSaveError::Changed => words.changed,
+                        ModeSaveError::Shortcut => words.shortcut_error,
                         ModeSaveError::Invalid => main.t().settings.apply_invalid,
                         ModeSaveError::Apply(_) => main.t().settings.apply_save,
                     };
@@ -843,6 +848,97 @@ impl Main {
         apply(self, value);
     }
 
+    pub(crate) fn open_development_prompt(
+        &mut self,
+        original: String,
+        language: murmur_core::Language,
+        tx: &mut rune::Tx,
+    ) -> bool {
+        self.load_development_prompt(
+            original,
+            language,
+            tx,
+            murmur_runtime::platform::macos::secure_input_enabled(),
+        )
+    }
+
+    fn load_development_prompt(
+        &mut self,
+        original: String,
+        language: murmur_core::Language,
+        tx: &mut rune::Tx,
+        secure: bool,
+    ) -> bool {
+        // Do not replace a draft that the user has been editing.
+        if secure
+            || self.development_prompt.is_some()
+            || self.quick_history.open
+            || !self.settings().onboarding_completed
+            || original.trim().is_empty()
+        {
+            return false;
+        }
+        self.close_imports();
+        self.confirm = None;
+        self.toasts.clear();
+        tx.settle();
+        self.development_prompt = Some(views::development_prompt::Draft::new(
+            original,
+            language,
+            !self.main_window_focused,
+        ));
+        self.sync_meeting_edge();
+        if let Some(handle) = self.handle() {
+            handle.open();
+        }
+        true
+    }
+
+    pub(crate) fn development_prompt_field(&mut self, index: usize) -> &mut rune::TextEdit {
+        // A late toolkit event after dismiss cannot re-create the draft.
+        self.development_prompt
+            .as_mut()
+            .and_then(|draft| draft.fields.get_mut(index))
+            .unwrap_or(&mut self.closed_prompt_edit)
+    }
+
+    pub(crate) fn close_development_prompt(&mut self) {
+        if let Some(draft) = self.development_prompt.take() {
+            self.closed_prompt_edit = Default::default();
+            if draft.return_to_other_app
+                && let Some(handle) = self.handle()
+            {
+                self.meeting_edge.set_focused(false);
+                handle.hide();
+            }
+            self.sync_meeting_edge();
+        }
+    }
+
+    pub(crate) fn copy_development_prompt(&mut self) {
+        self.copy_development_prompt_with(
+            murmur_runtime::platform::macos::secure_input_enabled,
+            |body| murmur_runtime::adapters::output::copy_text(body).map_err(|_| ()),
+        );
+    }
+
+    fn copy_development_prompt_with(
+        &mut self,
+        secure: impl FnOnce() -> bool,
+        copy: impl FnOnce(&str) -> Result<(), ()>,
+    ) {
+        let Some(draft) = &mut self.development_prompt else {
+            return;
+        };
+        // This explicit click is the only clipboard writer for the editor. No paste API is used.
+        if secure() || copy(&draft.prompt()).is_err() {
+            draft.copy_failed = true;
+            return;
+        }
+        self.close_development_prompt();
+        self.toast(self.t().common.copied);
+    }
+
     pub(crate) fn close_quick_history(&mut self) {
         if !self.quick_history.open {
             return;
@@ -856,9 +952,13 @@ impl Main {
         self.sync_meeting_edge();
     }
 
-    pub(crate) fn quick_history_focus(&mut self, focused: bool, _: &mut rune::Tx) {
+    pub(crate) fn quick_history_focus(&mut self, focused: bool, tx: &mut rune::Tx) {
         self.main_window_focused = focused;
         if !focused {
+            if self.development_prompt.is_some() {
+                tx.settle();
+                self.close_development_prompt();
+            }
             self.close_quick_history();
         }
     }
@@ -876,7 +976,8 @@ impl Main {
         };
         let settings = services.settings();
         use murmur_core::session::PillView;
-        if !settings.quick_history_enabled
+        if self.development_prompt.is_some()
+            || !settings.quick_history_enabled
             || !settings.onboarding_completed
             || !matches!(
                 services.pill_state().view,
@@ -1068,7 +1169,7 @@ impl Main {
     }
 
     fn showing_meetings(&self) -> bool {
-        self.tab() == Tab::Meetings && !self.quick_history.open
+        self.tab() == Tab::Meetings && !self.quick_history.open && self.development_prompt.is_none()
     }
 
     fn sync_meeting_edge(&mut self) {
@@ -1163,6 +1264,8 @@ impl Main {
         // A deliberate live-meeting return takes precedence over this transient picker.
         // Unlike Escape, this replaces the contents without hiding the window.
         self.quick_history.close();
+        self.development_prompt = None;
+        self.closed_prompt_edit = Default::default();
         self.dismiss();
         self.toasts.clear();
         self.set_tab(Tab::Meetings);
@@ -1938,6 +2041,9 @@ pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
                 .font(type_::LEAD)
                 .color(t.ink2),
         );
+    }
+    if let Some(draft) = &main.development_prompt {
+        return root.child(views::development_prompt::view(main, t, draft));
     }
     if main.quick_history.open && main.settings().quick_history_enabled {
         return root.child(views::quick_history::view(main, t));

@@ -174,6 +174,10 @@ screen annotations and Meetings are unchanged. The foreground PID at recording s
 only to guard pasting; if the target is unknown or no longer in front, Murmur copies instead.
 Choose **Automatic** (the default) to restore the app-specific and general settings.
 
+To give a mode its own global shortcut, **type** a combination such as `Ctrl+Shift+D` in its optional shortcut field and save. Conflicts are rejected. Clear the field and save to remove it. Using that shortcut overrides the active mode only for that recording; release the same key for push-to-talk, or press it again for toggle.
+
+Choose **After recording → Development prompt** to open a review instead of pasting. The recognized original is kept verbatim. Add your own purpose, constraints, checks and questions, then explicitly copy the draft if wanted. No inferred instructions, command execution, automatic clipboard write or sending.
+
 ### App dictation profiles
 
 Enable **Settings → Output → App dictation profiles** and click **Choose app…**. Select an

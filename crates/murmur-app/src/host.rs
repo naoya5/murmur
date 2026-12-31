@@ -400,6 +400,25 @@ impl RuntimeHost for RuneHost {
         }
     }
 
+    fn show_development_prompt(&self, original: String, language: murmur_core::Language) -> bool {
+        if murmur_runtime::platform::macos::secure_input_enabled() {
+            return false;
+        }
+        let Some(main) = self.main.lock().ok().and_then(|slot| slot.clone()) else {
+            return false;
+        };
+        let budget = Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + budget;
+        let (tx, rx) = mpsc::channel();
+        main.update(move |state, transaction| {
+            // A delayed shell update must not unexpectedly open a private transcript.
+            let accepted = std::time::Instant::now() < deadline
+                && state.open_development_prompt(original, language, transaction);
+            let _ = tx.send(accepted);
+        });
+        rx.recv_timeout(budget).unwrap_or(false)
+    }
+
     fn create_overlay(&self) -> Result<(), String> {
         self.overlay_wanted.store(true, Ordering::SeqCst);
         self.build_overlay()

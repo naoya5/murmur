@@ -32,7 +32,15 @@ pub enum HotkeyEvent {
     TranslateDown,
     TranslateUp,
     QuickHistory,
+    ModeDown(ModeChord),
+    ModeUp(ModeChord),
     Esc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModeChord {
+    pub mode: u64,
+    pub physical: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +60,25 @@ type Callback = Arc<dyn Fn(HotkeyEvent) + Send + Sync>;
 struct Bindings {
     down: HotkeyEvent,
     up: Option<HotkeyEvent>,
+    held: bool,
+}
+
+impl Bindings {
+    fn event(&mut self, state: HotKeyState) -> Option<HotkeyEvent> {
+        if matches!(self.down, HotkeyEvent::ModeDown(_)) {
+            let pressed = state == HotKeyState::Pressed;
+            // Autorepeat must not stop a toggle recording; a release without a matching
+            // registered press must never end another recording.
+            if self.held == pressed {
+                return None;
+            }
+            self.held = pressed;
+        }
+        match state {
+            HotKeyState::Pressed => Some(self.down),
+            HotKeyState::Released => self.up,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -61,6 +88,7 @@ struct State {
     annotations: Option<HotKey>,
     translate: Option<HotKey>,
     quick_history: Option<HotKey>,
+    modes: BTreeMap<u32, (u64, HotKey)>,
     esc: bool,
     /// While suspended, nothing is registered with the system; `resume` restores it all.
     suspended: bool,
@@ -90,22 +118,14 @@ fn install_handler(on_event: Callback) {
         return;
     }
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        let bindings = {
-            let table = routes()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            table.get(&event.id()).copied()
+        let action = {
+            let mut table = routes().lock().unwrap_or_else(|p| p.into_inner());
+            table
+                .get_mut(&event.id())
+                .and_then(|b| b.event(event.state()))
         };
-        let Some(bindings) = bindings else {
-            return;
-        };
-        match event.state() {
-            HotKeyState::Pressed => on_event(bindings.down),
-            HotKeyState::Released => {
-                if let Some(up) = bindings.up {
-                    on_event(up);
-                }
-            }
+        if let Some(action) = action {
+            on_event(action);
         }
     }));
 }
@@ -202,7 +222,14 @@ impl Hotkeys {
         let mut table = routes()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        table.insert(hotkey.id(), Bindings { down, up });
+        table.insert(
+            hotkey.id(),
+            Bindings {
+                down,
+                up,
+                held: false,
+            },
+        );
         Ok(())
     }
 
@@ -218,13 +245,14 @@ impl Hotkeys {
     pub fn set_main(&self, accelerator: &str) -> Result<(), HotkeyError> {
         let new = parse_accelerator(accelerator)?;
         let mut state = self.lock();
-        if [
-            state.alternate,
-            state.annotations,
-            state.translate,
-            state.quick_history,
-        ]
-        .contains(&Some(new))
+        if state.modes.contains_key(&new.id())
+            || [
+                state.alternate,
+                state.annotations,
+                state.translate,
+                state.quick_history,
+            ]
+            .contains(&Some(new))
         {
             return Err(HotkeyError::Conflict);
         }
@@ -245,14 +273,15 @@ impl Hotkeys {
     pub fn set_alternate(&self, accelerator: Option<&str>) -> Result<(), HotkeyError> {
         let new = accelerator.map(parse_accelerator).transpose()?;
         let mut state = self.lock();
-        if new.is_some()
-            && [
-                state.main,
-                state.annotations,
-                state.translate,
-                state.quick_history,
-            ]
-            .contains(&new)
+        if new.is_some_and(|k| state.modes.contains_key(&k.id()))
+            || new.is_some()
+                && [
+                    state.main,
+                    state.annotations,
+                    state.translate,
+                    state.quick_history,
+                ]
+                .contains(&new)
         {
             return Err(HotkeyError::Conflict);
         }
@@ -280,14 +309,15 @@ impl Hotkeys {
     pub fn set_annotations(&self, accelerator: Option<&str>) -> Result<(), HotkeyError> {
         let new = accelerator.map(parse_accelerator).transpose()?;
         let mut state = self.lock();
-        if new.is_some()
-            && [
-                state.main,
-                state.alternate,
-                state.translate,
-                state.quick_history,
-            ]
-            .contains(&new)
+        if new.is_some_and(|k| state.modes.contains_key(&k.id()))
+            || new.is_some()
+                && [
+                    state.main,
+                    state.alternate,
+                    state.translate,
+                    state.quick_history,
+                ]
+                .contains(&new)
         {
             return Err(HotkeyError::Conflict);
         }
@@ -311,14 +341,15 @@ impl Hotkeys {
     pub fn set_translate(&self, accelerator: Option<&str>) -> Result<(), HotkeyError> {
         let new = accelerator.map(parse_accelerator).transpose()?;
         let mut state = self.lock();
-        if new.is_some()
-            && [
-                state.main,
-                state.alternate,
-                state.annotations,
-                state.quick_history,
-            ]
-            .contains(&new)
+        if new.is_some_and(|k| state.modes.contains_key(&k.id()))
+            || new.is_some()
+                && [
+                    state.main,
+                    state.alternate,
+                    state.annotations,
+                    state.quick_history,
+                ]
+                .contains(&new)
         {
             return Err(HotkeyError::Conflict);
         }
@@ -348,14 +379,15 @@ impl Hotkeys {
         if state.quick_history.is_some() == on {
             return Ok(());
         }
-        if on
-            && [
-                state.main,
-                state.alternate,
-                state.annotations,
-                state.translate,
-            ]
-            .contains(&Some(key))
+        if on && state.modes.contains_key(&key.id())
+            || on
+                && [
+                    state.main,
+                    state.alternate,
+                    state.annotations,
+                    state.translate,
+                ]
+                .contains(&Some(key))
         {
             return Err(HotkeyError::Conflict);
         }
@@ -367,6 +399,57 @@ impl Hotkeys {
             }
         }
         state.quick_history = on.then_some(key);
+        Ok(())
+    }
+
+    /// Reserve new system keys first, but keep their routes invisible until persistence
+    /// succeeds. A failed OS registration or disk write leaves the old routes intact.
+    pub fn commit_modes<E: From<HotkeyError>>(
+        &self,
+        modes: &murmur_core::settings::DictationModes,
+        persist: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut desired = BTreeMap::new();
+        for entry in &modes.entries {
+            if let Some(text) = &entry.shortcut {
+                let key = parse_accelerator(text)?;
+                if desired.insert(key.id(), (entry.id, key)).is_some() {
+                    return Err(HotkeyError::Conflict.into());
+                }
+            }
+        }
+        let mut state = self.lock();
+        if desired == state.modes {
+            return persist();
+        }
+        if state.suspended {
+            return Err(HotkeyError::Register(
+                "finish recording the shortcut before saving".into(),
+            )
+            .into());
+        }
+        if [
+            state.main,
+            state.alternate,
+            state.annotations,
+            state.translate,
+            state.quick_history,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|key| desired.contains_key(&key.id()))
+        {
+            return Err(HotkeyError::Conflict.into());
+        }
+        commit_mode_routes(
+            &state.modes,
+            &desired,
+            routes(),
+            |key| self.on_main_thread(key, true),
+            |key| self.unregister(key),
+            persist,
+        )?;
+        state.modes = desired;
         Ok(())
     }
 
@@ -394,6 +477,16 @@ impl Hotkeys {
         if state.suspended {
             return Ok(());
         }
+        if routes()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .any(|b| b.held)
+        {
+            return Err(HotkeyError::Register(
+                "release the mode shortcut first".into(),
+            ));
+        }
         for hotkey in [
             state.main,
             state.alternate,
@@ -405,6 +498,9 @@ impl Hotkeys {
         .flatten()
         {
             self.unregister(hotkey);
+        }
+        for (_, key) in state.modes.values() {
+            self.unregister(*key);
         }
         if state.esc {
             self.unregister(esc_hotkey());
@@ -450,6 +546,14 @@ impl Hotkeys {
         if let Some(history) = state.quick_history {
             note(self.register(history, HotkeyEvent::QuickHistory, None));
         }
+        for (&physical, &(mode, key)) in &state.modes {
+            let chord = ModeChord { mode, physical };
+            note(self.register(
+                key,
+                HotkeyEvent::ModeDown(chord),
+                Some(HotkeyEvent::ModeUp(chord)),
+            ));
+        }
         if state.esc {
             note(self.register(esc_hotkey(), HotkeyEvent::Esc, None));
         }
@@ -457,9 +561,155 @@ impl Hotkeys {
     }
 }
 
+type ModeKeys = BTreeMap<u32, (u64, HotKey)>;
+
+fn commit_mode_routes<E: From<HotkeyError>>(
+    old: &ModeKeys,
+    desired: &ModeKeys,
+    routes: &Mutex<BTreeMap<u32, Bindings>>,
+    mut reserve: impl FnMut(HotKey) -> Result<(), HotkeyError>,
+    mut remove: impl FnMut(HotKey),
+    persist: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    let mut fresh = Vec::new();
+    for (id, (_, key)) in desired {
+        if !old.contains_key(id) {
+            if let Err(error) = reserve(*key) {
+                for key in fresh {
+                    remove(key);
+                }
+                return Err(error.into());
+            }
+            fresh.push(*key);
+        }
+    }
+    let result = {
+        let mut table = routes.lock().unwrap_or_else(|p| p.into_inner());
+        let retired = old.iter().filter(|(id, old)| desired.get(id) != Some(*old));
+        // Do not strand a held push-to-talk key by removing its release notification.
+        if retired
+            .clone()
+            .any(|(id, _)| table.get(id).is_some_and(|b| b.held))
+        {
+            Err(HotkeyError::Register("release the mode shortcut before changing it".into()).into())
+        } else {
+            persist().map(|()| {
+                for (id, _) in retired {
+                    table.remove(id);
+                }
+                for (&id, &(mode, _)) in desired {
+                    table.entry(id).or_insert_with(|| {
+                        let chord = ModeChord { mode, physical: id };
+                        Bindings {
+                            down: HotkeyEvent::ModeDown(chord),
+                            up: Some(HotkeyEvent::ModeUp(chord)),
+                            held: false,
+                        }
+                    });
+                }
+            })
+        }
+    };
+    if let Err(error) = result {
+        for key in fresh {
+            remove(key);
+        }
+        return Err(error);
+    }
+    for (id, (_, key)) in old {
+        if !desired.contains_key(id) {
+            remove(*key);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_routes_keep_old_release_on_key_or_disk_failure_and_ignore_repeats() {
+        let f1 = parse_accelerator("Ctrl+F1").unwrap();
+        let f2 = parse_accelerator("Ctrl+F2").unwrap();
+        let old = BTreeMap::from([(f1.id(), (1, f1))]);
+        let desired = BTreeMap::from([(f2.id(), (2, f2))]);
+        let routes = Mutex::new(BTreeMap::new());
+        let ok = || Ok::<(), HotkeyError>(());
+        commit_mode_routes(&ModeKeys::new(), &old, &routes, |_| Ok(()), |_| {}, ok).unwrap();
+        let send = |key: HotKey, state| {
+            routes
+                .lock()
+                .unwrap()
+                .get_mut(&key.id())
+                .and_then(|b| b.event(state))
+        };
+        let chord = ModeChord {
+            mode: 1,
+            physical: f1.id(),
+        };
+        assert_eq!(send(f1, HotKeyState::Released), None);
+        assert_eq!(
+            send(f1, HotKeyState::Pressed),
+            Some(HotkeyEvent::ModeDown(chord))
+        );
+        assert_eq!(send(f1, HotKeyState::Pressed), None);
+        let mut released = vec![];
+        assert!(
+            commit_mode_routes(
+                &old,
+                &desired,
+                &routes,
+                |_| Ok(()),
+                |k| released.push(k),
+                || -> Result<(), HotkeyError> { panic!("held key") }
+            )
+            .is_err()
+        );
+        assert_eq!(released, [f2]);
+        assert_eq!(
+            send(f1, HotKeyState::Released),
+            Some(HotkeyEvent::ModeUp(chord))
+        );
+        assert!(
+            commit_mode_routes(
+                &old,
+                &desired,
+                &routes,
+                |_| Err(HotkeyError::Conflict),
+                |_| panic!("no fresh keys"),
+                || -> Result<(), HotkeyError> { panic!("unavailable key") }
+            )
+            .is_err()
+        );
+        assert!(
+            commit_mode_routes(
+                &old,
+                &desired,
+                &routes,
+                |_| Ok(()),
+                |k| assert_eq!(k, f2),
+                || Err(HotkeyError::Register("disk".into()))
+            )
+            .is_err()
+        );
+        assert!(routes.lock().unwrap().contains_key(&f1.id()));
+        assert!(!routes.lock().unwrap().contains_key(&f2.id()));
+        commit_mode_routes(
+            &old,
+            &desired,
+            &routes,
+            |_| Ok(()),
+            |k| assert_eq!(k, f1),
+            ok,
+        )
+        .unwrap();
+        assert!(send(f1, HotKeyState::Pressed).is_none());
+        assert!(matches!(
+            send(f2, HotKeyState::Pressed),
+            Some(HotkeyEvent::ModeDown(ModeChord { mode: 2, .. }))
+        ));
+    }
 
     #[test]
     fn accepts_modifier_combos_and_function_keys() {

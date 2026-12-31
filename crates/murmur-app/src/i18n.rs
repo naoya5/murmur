@@ -538,6 +538,12 @@ pub struct NotesText {
 }
 
 pub struct ModeText {
+    pub shortcut: &'static str,
+    pub shortcut_hint: &'static str,
+    pub shortcut_error: &'static str,
+    pub output: &'static str,
+    pub outputs: [&'static str; 2],
+    pub prompt_hint: &'static str,
     pub title: &'static str,
     pub active: &'static str,
     pub automatic: &'static str,
@@ -560,6 +566,12 @@ impl Strings {
     pub fn modes(&self) -> ModeText {
         match self.locale {
             Locale::En => ModeText {
+                shortcut: "Optional shortcut",
+                shortcut_hint: "Type a combination such as Ctrl+Shift+D, or leave empty for manual selection.",
+                shortcut_error: "Couldn't save this shortcut. Release the keys or choose an unused combination.",
+                output: "After recording",
+                outputs: ["Formatted text", "Development prompt"],
+                prompt_hint: "Review the original and add instructions yourself. Nothing is pasted or sent.",
                 title: "Custom dictation modes",
                 active: "Active mode",
                 automatic: "Automatic",
@@ -578,6 +590,12 @@ impl Strings {
                 saving: "Saving mode…",
             },
             Locale::Ja => ModeText {
+                shortcut: "専用ショートカット（任意）",
+                shortcut_hint: "Ctrl+Shift+D のように文字で入力します。手動で選ぶ場合は空欄のままにします。",
+                shortcut_error: "キーを設定できません。押しているキーを離すか、使用していない組み合わせを選んでください。",
+                output: "録音後の出力",
+                outputs: ["整形テキスト", "開発プロンプト"],
+                prompt_hint: "原文を確認し、指示を自分で追記します。自動貼り付けや送信はしません。",
                 title: "カスタム音声入力モード",
                 active: "使用するモード",
                 automatic: "自動",
@@ -595,6 +613,42 @@ impl Strings {
                 changed: "モードが更新されています。現在の一覧を確認してから再試行してください。",
                 saving: "モードを保存中…",
             },
+        }
+    }
+}
+
+pub(crate) struct PromptText {
+    pub title: &'static str,
+    pub help: &'static str,
+    pub original: &'static str,
+    pub fields: [&'static str; 4],
+    pub empty: &'static str,
+    pub copy: &'static str,
+    pub error: &'static str,
+}
+
+impl PromptText {
+    pub fn for_language(ja: bool) -> Self {
+        if ja {
+            Self {
+                title: "開発プロンプト",
+                help: "空欄には指示を補わず、発話原文をそのまま残します。コピーするまで他のアプリには送りません。",
+                original: "発話原文（変更なし）",
+                fields: ["目的", "制約", "確認項目", "質問"],
+                empty: "任意：自分で記入",
+                copy: "プロンプトをコピー",
+                error: "コピーできませんでした。セキュア入力やクリップボードの状態を確認してください。",
+            }
+        } else {
+            Self {
+                title: "Development prompt",
+                help: "Nothing is inferred from blank fields. Your original transcript is preserved. Nothing is sent to another app.",
+                original: "Original dictation (unchanged)",
+                fields: ["Purpose", "Constraints", "Checks", "Questions"],
+                empty: "Optional: enter your own text",
+                copy: "Copy prompt",
+                error: "Could not copy. Check secure input or clipboard availability.",
+            }
         }
     }
 }

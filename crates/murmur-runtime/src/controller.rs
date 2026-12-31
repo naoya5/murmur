@@ -30,6 +30,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::adapters::audio::{self, AudioConfig, AudioError, AudioEvent, CapturedAudio, Recorder};
 use crate::adapters::frontmost::{self, FrontApp};
+use crate::adapters::hotkeys::{ModeChord, parse_accelerator};
 use crate::adapters::output::{self, DeliverOptions};
 use crate::adapters::pointer::{self, PointerEvent, PointerFeed};
 use crate::adapters::screen::{
@@ -93,6 +94,10 @@ pub enum Msg {
     TranslateHotkey,
     /// The optional history picker can only take focus between dictation sessions.
     QuickHistoryHotkey,
+    ModeShortcut {
+        chord: ModeChord,
+        pressed: bool,
+    },
     /// The annotations hotkey. The permissions are checked here, right before use (G8).
     AnnotationsHotkey,
     CaptureOpened {
@@ -253,6 +258,8 @@ enum ProfileSource {
 
 #[derive(Clone, Copy)]
 struct ActiveProfile {
+    shortcut: Option<ModeChord>,
+    development_prompt: bool,
     style: DictationStyle,
     source: ProfileSource,
     /// Missing identity on an explicitly chosen mode means copy-only, never unguarded paste.
@@ -271,6 +278,8 @@ fn start_profile(
     if let Some(mode) = settings.dictation_modes.active() {
         // A user-selected mode needs only the PID for the delivery fence, never an app ID.
         return Some(ActiveProfile {
+            shortcut: None,
+            development_prompt: mode.development_prompt,
             style: mode.style,
             source: ProfileSource::Manual,
             pid: manual_pid(),
@@ -284,7 +293,33 @@ fn start_profile(
     Some(ActiveProfile {
         style,
         source: ProfileSource::App,
+        shortcut: None,
+        development_prompt: false,
         pid: Some(pid),
+    })
+}
+
+/// Resolve both stable mode ID and physical combination, so a delayed key notification
+/// cannot activate a renamed binding on another key or degrade to Automatic.
+fn shortcut_profile(
+    settings: &Settings,
+    chord: ModeChord,
+    pid: impl FnOnce() -> Option<i32>,
+) -> Option<ActiveProfile> {
+    let entry = settings
+        .dictation_modes
+        .entries
+        .iter()
+        .find(|m| m.id == chord.mode)?;
+    if parse_accelerator(entry.shortcut.as_deref()?).ok()?.id() != chord.physical {
+        return None;
+    }
+    Some(ActiveProfile {
+        shortcut: Some(chord),
+        development_prompt: entry.development_prompt,
+        style: entry.style,
+        source: ProfileSource::Manual,
+        pid: pid(),
     })
 }
 
@@ -415,6 +450,18 @@ impl Controller {
 
     /// Turns a message into a core event, updating session context on the way.
     fn translate(&mut self, msg: Msg) -> Option<Event> {
+        let active = self.machine.active_session();
+        let owner = active.and_then(|id| self.sessions.get(&id)?.profile?.shortcut);
+        if owner.is_some()
+            && matches!(
+                &msg,
+                Msg::Core(Event::HotkeyDown { .. } | Event::HotkeyUp)
+                    | Msg::HotkeyDownWithLanguage(_)
+                    | Msg::TranslateHotkey
+            )
+        {
+            return None;
+        }
         match msg {
             Msg::Core(mut event) => {
                 if let Event::HotkeyDown { refine, .. } = &mut event {
@@ -452,6 +499,32 @@ impl Controller {
                 Some(Event::HotkeyDown {
                     mode: settings.record_mode,
                     refine: profile_refine(&settings, language, self.profile_override),
+                })
+            }
+            Msg::ModeShortcut { chord, pressed } => {
+                let settings = self.services.settings();
+                if active.is_some() {
+                    if owner != Some(chord) {
+                        return None;
+                    }
+                } else {
+                    if !pressed {
+                        return None;
+                    }
+                    self.profile_override = Some(shortcut_profile(
+                        &settings,
+                        chord,
+                        frontmost::external_active_pid,
+                    )?);
+                    self.language_override = Some(settings.language);
+                }
+                Some(if pressed {
+                    Event::HotkeyDown {
+                        mode: settings.record_mode,
+                        refine: None,
+                    }
+                } else {
+                    Event::HotkeyUp
                 })
             }
             Msg::QuickHistoryHotkey => {
@@ -625,8 +698,11 @@ impl Controller {
                             output.model_id,
                             output.custom_vocabulary,
                         );
-                        let formatted =
-                            text::format(&raw.text, ctx.language, &opts, &settings.dictionary);
+                        let formatted = if ctx.profile.is_some_and(|p| p.development_prompt) {
+                            raw.text.clone()
+                        } else {
+                            text::format(&raw.text, ctx.language, &opts, &settings.dictionary)
+                        };
                         ctx.raw = Some(raw);
                         if formatted.is_empty() {
                             TranscribeOutcome::Failed(FailureKind::EmptyResult)
@@ -1229,6 +1305,24 @@ impl Controller {
             if let Some(refine) = ctx.refine.as_mut() {
                 refine.refine_ms = refine.started.map(|t| t.elapsed().as_millis() as u64);
             }
+        }
+        if let Some(ctx) = self.sessions.get(&session)
+            && ctx.profile.is_some_and(|p| p.development_prompt)
+        {
+            let host = self.host.clone();
+            let language = ctx.language;
+            let tx = self.tx.clone();
+            // No clipboard, key event, model cleanup or ordinary delivery fallback on this path.
+            task::spawn_blocking(move || {
+                let shown = host.show_development_prompt(text.0, language);
+                let outcome = if shown {
+                    DeliveryOutcome::Previewed
+                } else {
+                    DeliveryOutcome::PreviewUnavailable
+                };
+                let _ = tx.send(Msg::Core(Event::Delivered { session, outcome }));
+            });
+            return;
         }
         let target = delivery_target(self.sessions.get(&session).and_then(|ctx| ctx.profile));
         let tx = self.tx.clone();
@@ -2360,6 +2454,42 @@ mod profile_tests {
     }
 
     #[test]
+    fn mode_key_uses_a_single_recording_snapshot_without_mutating_active_or_falling_back() {
+        let mut settings = Settings::default();
+        let mail = settings
+            .dictation_modes
+            .save_mode(None, "メール", DictationStyle::Polished)
+            .unwrap();
+        let dev = settings
+            .dictation_modes
+            .save_mode(None, "Dev", DictationStyle::Plain)
+            .unwrap();
+        settings.dictation_modes.select(Some(mail));
+        let entry = &mut settings.dictation_modes.entries[1];
+        entry.shortcut = Some("Ctrl+Shift+D".into());
+        entry.development_prompt = true;
+        let chord = ModeChord {
+            mode: dev,
+            physical: parse_accelerator("Shift+Ctrl+D").unwrap().id(),
+        };
+        let snapshot = shortcut_profile(&settings, chord, || None).unwrap();
+        assert_eq!(snapshot.shortcut, Some(chord));
+        assert_eq!(settings.dictation_modes.active_id, Some(mail));
+        settings.dictation_modes.entries[1].development_prompt = false;
+        settings.dictation_modes.entries[1].shortcut = Some("F5".into());
+        assert!(snapshot.development_prompt);
+        assert!(
+            shortcut_profile(&settings, chord, || panic!(
+                "stale key should not inspect focus"
+            ))
+            .is_none()
+        );
+        settings.dictation_modes.remove(dev);
+        assert!(shortcut_profile(&settings, chord, || None).is_none());
+        assert_eq!(delivery_target(Some(snapshot)), DictationTarget::CopyOnly);
+    }
+
+    #[test]
     fn manual_mode_wins_only_on_start_and_never_uses_cleanup_or_unscoped_paste() {
         let mut settings = Settings {
             refine_enabled: true,
@@ -2423,6 +2553,8 @@ mod profile_tests {
         let polish = Some(ActiveProfile {
             style: DictationStyle::Polished,
             source: ProfileSource::App,
+            shortcut: None,
+            development_prompt: false,
             pid: Some(42),
         });
         assert!(profile_refine(&settings, Language::Ja, polish).is_none());
@@ -2434,6 +2566,8 @@ mod profile_tests {
             let preset = Some(ActiveProfile {
                 style,
                 source: ProfileSource::App,
+                shortcut: None,
+                development_prompt: false,
                 pid: Some(42),
             });
             assert!(profile_refine(&settings, Language::Ja, preset).is_none());
