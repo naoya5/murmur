@@ -1320,7 +1320,7 @@ impl Controller {
             let language = ctx.language;
             let tx = self.tx.clone();
             // No clipboard, key event, model cleanup or ordinary delivery fallback on this path.
-            task::spawn_blocking(move || {
+            let _preview_job = task::spawn_blocking(move || {
                 let shown = host.show_development_prompt(text.0, language);
                 let outcome = if shown {
                     DeliveryOutcome::Previewed

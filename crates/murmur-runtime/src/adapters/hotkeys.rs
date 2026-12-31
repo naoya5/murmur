@@ -409,7 +409,7 @@ impl Hotkeys {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&id)
-            .is_some_and(|key| key == shortcut)
+            .is_some_and(|key| same_shortcut(key, shortcut))
     }
 
     /// Unavailable shortcuts after relaunch are independent: don't take down healthy keys
@@ -472,10 +472,9 @@ impl Hotkeys {
             .clone();
         failures.retain(|id, key| {
             retry != Some(*id)
-                && modes
-                    .entries
-                    .iter()
-                    .any(|m| m.id == *id && m.shortcut.as_ref() == Some(key))
+                && modes.entries.iter().any(|m| {
+                    m.id == *id && m.shortcut.as_deref().is_some_and(|s| same_shortcut(s, key))
+                })
         });
         let mut desired = BTreeMap::new();
         for entry in &modes.entries {
@@ -624,14 +623,19 @@ impl Hotkeys {
         if let Some(history) = state.quick_history {
             note(self.register(history, HotkeyEvent::QuickHistory, None));
         }
-        for (&physical, &(mode, key)) in &state.modes {
-            let chord = ModeChord { mode, physical };
-            note(self.register(
+        let (failed, result) = resume_mode_keys(&mut state.modes, |chord, key| {
+            self.register(
                 key,
                 HotkeyEvent::ModeDown(chord),
                 Some(HotkeyEvent::ModeUp(chord)),
-            ));
-        }
+            )
+        });
+        // Never hold the UI's status lock while dispatching to the main thread.
+        self.start_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(failed);
+        note(result);
         if state.esc {
             note(self.register(esc_hotkey(), HotkeyEvent::Esc, None));
         }
@@ -680,6 +684,40 @@ fn dispatch_key(
             "the main thread did not run the shortcut call".into()
         }))),
     }
+}
+
+fn same_shortcut(a: &str, b: &str) -> bool {
+    a == b
+        || parse_accelerator(a)
+            .ok()
+            .zip(parse_accelerator(b).ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
+/// After resuming, the map must describe OS reservations that actually succeeded.
+/// Keep failed choices in the displayed configuration; saving that mode can retry.
+fn resume_mode_keys(
+    live: &mut ModeKeys,
+    mut register: impl FnMut(ModeChord, HotKey) -> Result<(), HotkeyError>,
+) -> (BTreeMap<u64, String>, Result<(), HotkeyError>) {
+    let mut failed = BTreeMap::new();
+    let mut first = None;
+    live.retain(|&physical, (mode, key)| {
+        if let Err(error) = register(
+            ModeChord {
+                mode: *mode,
+                physical,
+            },
+            *key,
+        ) {
+            first.get_or_insert(error);
+            failed.insert(*mode, key.to_string());
+            false
+        } else {
+            true
+        }
+    });
+    (failed, first.map_or(Ok(()), Err))
 }
 
 fn restore_individually(
@@ -926,6 +964,39 @@ mod tests {
         );
         assert_eq!(live, [modes.entries[1].id]);
         assert_eq!(modes, before);
+    }
+
+    #[test]
+    fn resume_drops_failed_os_ownership_so_retry_of_identical_settings_really_registers() {
+        let a = parse_accelerator("Ctrl+Shift+D").unwrap();
+        let b = parse_accelerator("F6").unwrap();
+        let saved = ModeKeys::from([(a.id(), (1, a)), (b.id(), (2, b))]);
+        let mut live = saved.clone();
+        let (failed, result) = resume_mode_keys(&mut live, |_, key| {
+            if key == a {
+                Err(HotkeyError::Conflict)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        assert!(same_shortcut(&failed[&1], "Shift+Control+KeyD"));
+        assert!(!live.contains_key(&a.id()));
+        assert!(live.contains_key(&b.id()));
+        let mut reacquired = vec![];
+        commit_mode_routes(
+            &live,
+            &saved,
+            &Mutex::new(BTreeMap::new()),
+            |key| {
+                reacquired.push(key);
+                Ok(())
+            },
+            |_| {},
+            || Ok::<(), HotkeyError>(()),
+        )
+        .unwrap();
+        assert_eq!(reacquired, [a]);
     }
 
     #[test]
