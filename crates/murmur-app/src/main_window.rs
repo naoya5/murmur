@@ -888,20 +888,105 @@ impl Main {
         self.close_imports();
         self.confirm = None;
         self.toasts.clear();
-        let ticket = self.quick_history.begin();
+        self.quick_history.begin();
         self.quick_history.return_to_other_app = !self.main_window_focused;
         self.sync_meeting_edge();
         if let Some(handle) = self.handle() {
             handle.open();
+            handle.update(|_, tx| tx.focus("quick-history-search", true));
+            let closed = self.quick_history.closed.clone();
+            // Secure Input and age-based retention can change while the picker sits idle.
+            task::spawn(async move {
+                while !closed.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let closed = closed.clone();
+                    handle.update(move |main, _| {
+                        if !closed.load(std::sync::atomic::Ordering::Acquire) {
+                            main.reconcile_quick_history();
+                        }
+                    });
+                }
+            });
         }
+        self.read_quick_history();
+    }
+
+    pub(crate) fn quick_history_allowed(&self) -> bool {
+        self.settings.quick_history_enabled
+            && self.settings.onboarding_completed
+            && self.services.as_ref().is_some_and(|s| {
+                let settings = s.settings();
+                settings.quick_history_enabled
+                    && settings.onboarding_completed
+                    && self.settings.history_retention == settings.history_retention
+                    && matches!(
+                        s.pill_state().view,
+                        murmur_core::session::PillView::Hidden
+                            | murmur_core::session::PillView::Notice { .. }
+                    )
+            })
+            && !macos::secure_input_enabled()
+    }
+
+    pub(crate) fn quick_history_rows_current(&self) -> bool {
+        self.services.as_ref().is_some_and(|services| {
+            self.quick_history.current_rows(
+                services.store().dictation_removal(),
+                self.quick_history
+                    .cutoff(services.settings().history_retention),
+            )
+        })
+    }
+
+    fn reconcile_quick_history(&mut self) {
+        if !self.quick_history.open {
+            return;
+        }
+        if !self.quick_history_allowed() {
+            self.close_quick_history();
+        } else if !self.quick_history_rows_current() {
+            self.quick_history.invalidate();
+            self.read_quick_history();
+        }
+    }
+
+    pub(crate) fn read_quick_history(&mut self) {
+        if !self.quick_history.open || self.quick_history.reading.is_some() {
+            return;
+        }
+        if !self.quick_history_allowed() {
+            self.close_quick_history();
+            return;
+        }
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let ticket = self.quick_history.ticket;
+        self.quick_history.reading = Some(ticket);
+        let cutoff = self
+            .quick_history
+            .cutoff(services.settings().history_retention);
+        let cursor = self.quick_history.cursor();
+        let query = self.quick_history.query.text.trim().to_owned();
         self.run(
             move || {
                 services
                     .store()
-                    .recent_successes(views::quick_history::cutoff(settings.history_retention), 8)
+                    .quick_history_page(cutoff, &query, cursor.as_ref())
                     .map_err(|_| ())
             },
-            move |main, result| main.quick_history.complete(ticket, result),
+            move |main, result| {
+                main.quick_history.complete(ticket, result);
+                if !main.quick_history.open {
+                    return;
+                }
+                if main.quick_history.ticket != ticket {
+                    // Coalesce typing: at most one database read and one latest request.
+                    main.read_quick_history();
+                } else {
+                    main.reconcile_quick_history();
+                }
+            },
         );
     }
 
@@ -910,13 +995,21 @@ impl Main {
         id: String,
         version: views::quick_history::Version,
     ) {
-        if !self.quick_history.open || self.quick_history.pending {
+        if !self.quick_history.open
+            || self.quick_history.pending
+            || self.quick_history.selected_id() != Some(id.as_str())
+            || !self.quick_history_allowed()
+            || !self.quick_history_rows_current()
+        {
+            self.reconcile_quick_history();
             return;
         }
         let Some(services) = self.services.clone() else {
             return;
         };
         let ticket = self.quick_history.ticket;
+        let superseded = self.quick_history.superseded.clone();
+        let epoch = services.store().dictation_removal();
         self.quick_history.pending = true;
         self.run(
             move || {
@@ -924,7 +1017,11 @@ impl Main {
                     &services,
                     &id,
                     version,
-                    murmur_runtime::platform::macos::secure_input_enabled,
+                    || {
+                        superseded.load(std::sync::atomic::Ordering::Acquire)
+                            || services.store().dictation_removal() != epoch
+                            || macos::secure_input_enabled()
+                    },
                     |body| murmur_runtime::adapters::output::copy_text(body).map_err(|_| ()),
                 )
             },
@@ -1939,7 +2036,7 @@ pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
                 .color(t.ink2),
         );
     }
-    if main.quick_history.open && main.settings().quick_history_enabled {
+    if main.quick_history.open {
         return root.child(views::quick_history::view(main, t));
     }
     if !main.settings().onboarding_completed {
@@ -1978,6 +2075,11 @@ fn copy_saved_quick_history(
     let item = services.store().get(id).map_err(|_| ())?.ok_or(())?;
     let settings = services.settings();
     if !settings.quick_history_enabled
+        || !settings.onboarding_completed
+        || !matches!(
+            services.pill_state().view,
+            murmur_core::session::PillView::Hidden | murmur_core::session::PillView::Notice { .. }
+        )
         || item.created_at_ms < cutoff(settings.history_retention)
         || item.status != murmur_runtime::adapters::store::TranscriptStatus::Ok
     {

@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -431,6 +432,7 @@ impl From<rusqlite::Error> for StoreError {
 }
 
 pub struct Store {
+    dictation_removal: AtomicU64,
     conn: Mutex<Connection>,
     // Only in-process publication and explicit deletion of the same meeting contend.
     // Weak entries are swept so retention or long-running use cannot grow this map forever.
@@ -457,6 +459,7 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         migrate(&mut conn, migrations)?;
         Ok(Store {
+            dictation_removal: AtomicU64::new(0),
             conn: Mutex::new(conn),
             meeting_gates: Mutex::new(HashMap::new()),
         })
@@ -596,25 +599,44 @@ impl Store {
         row.transpose()
     }
 
-    /// Most recent completed dictations eligible for the copy-only history picker.
-    pub fn recent_successes(
+    /// Cheap visibility fence for in-process dictation deletions; not a persisted identifier.
+    pub fn dictation_removal(&self) -> u64 {
+        self.dictation_removal.load(Ordering::Acquire)
+    }
+
+    /// One page of retained, successful dictations. The timestamp/id cursor remains stable when
+    /// another dictation arrives. The ninth row only indicates that there is another page.
+    pub fn quick_history_page(
         &self,
         cutoff_ms: i64,
-        limit: u32,
-    ) -> Result<Vec<TranscriptRow>, StoreError> {
+        query: &str,
+        before: Option<&(i64, String)>,
+    ) -> Result<(u64, Vec<TranscriptRow>), StoreError> {
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(concat!(
             "SELECT ",
             columns!(),
             " FROM transcripts WHERE status = 'ok' AND text IS NOT NULL AND text != ''
-              AND created_at >= ?1 ORDER BY created_at DESC, id DESC LIMIT ?2"
+             AND created_at >= ?1 AND created_at <= ?2
+             AND (?3 IS NULL OR (created_at, id) < (?2, ?3))
+             AND (?4 IS NULL OR text LIKE ?4 ESCAPE '\\' OR raw_text LIKE ?4 ESCAPE '\\'
+                  OR pre_refine_text LIKE ?4 ESCAPE '\\')
+             ORDER BY created_at DESC, id DESC LIMIT 9"
         ))?;
-        let rows = stmt.query_map(params![cutoff_ms, limit], read_row)?;
+        let rows = stmt.query_map(
+            params![
+                cutoff_ms,
+                before.map_or(i64::MAX, |(ms, _)| *ms),
+                before.map(|(_, id)| id.as_str()),
+                like_pattern(query),
+            ],
+            read_row,
+        )?;
         let mut result = Vec::new();
         for row in rows {
             result.push(row??);
         }
-        Ok(result)
+        Ok((self.dictation_removal(), result))
     }
 
     /// Newest first. `query` is a plain substring (empty = everything); `%` and `_` are literal.
@@ -704,8 +726,11 @@ impl Store {
             )
             .optional()?
             .flatten();
-        tx.execute("DELETE FROM transcripts WHERE id = ?1", [id])?;
+        let changed = tx.execute("DELETE FROM transcripts WHERE id = ?1", [id])?;
         tx.commit()?;
+        if changed != 0 {
+            self.dictation_removal.fetch_add(1, Ordering::Release);
+        }
         Ok(path)
     }
 
@@ -714,8 +739,11 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let paths = audio_paths_where(&tx, "1 = 1", [])?;
-        tx.execute("DELETE FROM transcripts", [])?;
+        let changed = tx.execute("DELETE FROM transcripts", [])?;
         tx.commit()?;
+        if changed != 0 {
+            self.dictation_removal.fetch_add(1, Ordering::Release);
+        }
         Ok(paths)
     }
 
@@ -725,11 +753,14 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let paths = audio_paths_where(&tx, "status = 'ok' AND created_at < ?1", [cutoff_ms])?;
-        tx.execute(
+        let changed = tx.execute(
             "DELETE FROM transcripts WHERE status = 'ok' AND created_at < ?1",
             [cutoff_ms],
         )?;
         tx.commit()?;
+        if changed != 0 {
+            self.dictation_removal.fetch_add(1, Ordering::Release);
+        }
         Ok(paths)
     }
 
@@ -1613,6 +1644,39 @@ mod tests {
             error: Some("boom".into()),
             ..row(id, created, "")
         }
+    }
+
+    #[test]
+    fn quick_picker_cursor_literal_search_and_retention_do_not_mix_records() {
+        let store = Store::open_in_memory().unwrap();
+        for i in 0..14 {
+            let mut record = row(&format!("id-{i:02}"), 500, "processed");
+            record.raw_text = Some(if i == 2 {
+                "試験%_".into()
+            } else {
+                "pQr".into()
+            });
+            store.insert(&record).unwrap();
+        }
+        store.insert(&failed("failed", 500, "spool")).unwrap();
+        store.insert(&row("expired", 100, "試験%_")).unwrap();
+        let (epoch, first) = store.quick_history_page(200, "", None).unwrap();
+        assert_eq!(first.len(), 9);
+        assert_eq!(first[0].id, "id-13");
+        let cursor = (first[7].created_at_ms, first[7].id.clone());
+        store.insert(&row("future", 600, "new")).unwrap();
+        let (_, second) = store.quick_history_page(200, "", Some(&cursor)).unwrap();
+        assert_eq!(second.len(), 6);
+        assert_eq!(second[0].id, "id-05");
+        let (_, literal) = store.quick_history_page(200, "試験%_", None).unwrap();
+        assert_eq!(literal.len(), 1);
+        assert_eq!(literal[0].id, "id-02");
+        assert_eq!(
+            store.quick_history_page(200, "PQR", None).unwrap().1.len(),
+            9
+        );
+        store.purge_before(200).unwrap();
+        assert_ne!(store.dictation_removal(), epoch);
     }
 
     #[test]

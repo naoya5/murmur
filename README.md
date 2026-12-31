@@ -110,9 +110,12 @@ Murmur asks only for the permissions it uses, right before it uses them:
 If a text field does not accept the paste (password fields and other secure input), Murmur copies
 the text and tells you to press `Cmd + V`.
 
-Enable **Quick history** in **Settings > Privacy** to open a picker of eight recent dictations
-with `Option + Shift + V`. Choose Original or Processed, then Copy and paste yourself. The shortcut
-stays off by default, and does not open the picker when macOS Secure Input is active.
+Enable **Quick history** in **Settings > Privacy**, then press `Option + Shift + V`.
+Type to search saved dictations (original or processed), eight results per page, or narrow
+the dates to the last 24 hours or seven days. Use ↑/↓ in the search field to preview a result,
+switch Original/Processed, then press Return in the search field or click Copy. Paste it yourself.
+The app and custom mode of old dictations are not recorded or inferred. The picker stays off
+by default and is unavailable during macOS Secure Input.
 
 Vocabulary can be moved between Murmur installations through
 [Dictionary → Transfer vocabulary](docs/dictionary-packs.md), with a local preview before adding words.

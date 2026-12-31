@@ -2994,6 +2994,58 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
 }
 
 #[test]
+fn quick_history_searches_older_originals_and_respects_date_deletion_and_keyboard_choice() {
+    let settings = Settings {
+        onboarding_completed: true,
+        quick_history_enabled: true,
+        history_retention: murmur_core::settings::HistoryRetention::Days { days: 30 },
+        ..Settings::default()
+    };
+    let mut inputs: Vec<_> = (0..9)
+        .map(|i| row(&format!("r{i}"), i, &format!("Recent {i}")))
+        .collect();
+    inputs.push(TranscriptRow {
+        raw_text: Some("試験%_old".into()),
+        ..row("older", 2900, "older processed")
+    });
+    inputs.push(TranscriptRow {
+        raw_text: Some("試験%_new".into()),
+        ..row("newer", 1800, "newer processed")
+    });
+    let mut screen = Screen::sized("searchable-picker", settings, &inputs, (720.0, 480.0));
+    screen.update(Main::load_quick_history);
+    assert!(!screen.text().contains("older processed"));
+    screen.press("quick-history-next");
+    assert!(screen.text().contains("older processed"));
+    screen.press("quick-history-prev");
+    assert!(!screen.text().contains("older processed"));
+    screen.press("quick-history-search");
+    screen.rt.ime(Ime::Commit("試験%_".into()));
+    screen.settle();
+    assert!(screen.text().contains("older processed"));
+    assert!(!screen.text().contains("Recent 0"));
+    screen.key(Key::Down);
+    screen.press("quick-history-original");
+    assert!(screen.text().contains("試験%_old"));
+    screen.press("quick-history-day");
+    assert!(!screen.has("quick-history-copy"));
+    screen.press("quick-history-week");
+    assert!(screen.text().contains("older processed"));
+    screen.services.store().delete("older").unwrap();
+    screen.update(|_| ());
+    assert!(
+        !screen.text().contains("older processed"),
+        "do not render stale rows"
+    );
+    screen.update(Main::reconcile_quick_history);
+    assert!(screen.text().contains("newer processed"));
+    assert!(!screen.text().contains("older processed"));
+    screen.services.store().delete_all().unwrap();
+    screen.update(Main::reconcile_quick_history);
+    assert!(!screen.has("quick-history-copy"));
+}
+
+#[test]
 fn quick_history_copy_resolves_current_row_and_checks_secure_input_again() {
     use crate::views::quick_history::Version;
     let settings = Settings {

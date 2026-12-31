@@ -112,6 +112,10 @@ pub struct HomeText {
 #[derive(Clone, Copy)]
 pub struct HistoryText {
     pub quick_history: &'static str,
+    pub quick_history_all: &'static str,
+    pub quick_history_day: &'static str,
+    pub quick_history_week: &'static str,
+    pub quick_history_metadata: &'static str,
     pub quick_history_hint: &'static str,
     pub quick_history_original: &'static str,
     pub quick_history_processed: &'static str,
@@ -1464,6 +1468,10 @@ pub static EN: Strings = Strings {
     history: HistoryText {
         title: "History",
         quick_history: "Quick history",
+        quick_history_all: "All dates",
+        quick_history_day: "Last 24 h",
+        quick_history_week: "Last 7 days",
+        quick_history_metadata: "App and dictation mode are not recorded.",
         quick_history_hint: "Option-Shift-V opens recent dictations. Copy only; never auto-pastes.",
         quick_history_original: "Original",
         quick_history_processed: "Processed",
@@ -1994,6 +2002,10 @@ pub static JA: Strings = Strings {
     history: HistoryText {
         title: "履歴",
         quick_history: "クイック履歴",
+        quick_history_all: "全期間",
+        quick_history_day: "24時間以内",
+        quick_history_week: "7日以内",
+        quick_history_metadata: "入力先アプリ・入力モードは履歴に記録していません。",
         quick_history_hint: "⌥⇧Vで最近の音声入力を開きます。コピーのみで、自動貼り付けは行いません。",
         quick_history_original: "原文",
         quick_history_processed: "整形後",
