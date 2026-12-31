@@ -660,7 +660,7 @@ impl Store {
                 before.map(|(_, id)| id.as_str()),
                 like_pattern(query),
                 WHITE_SPACE,
-                QUICK_PAGE_SIZE + 1,
+                (QUICK_PAGE_SIZE + 1) as i64,
             ],
             |r| {
                 Ok(QuickPreview {
