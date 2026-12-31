@@ -401,6 +401,7 @@ impl Main {
         if self.tab == Tab::Settings {
             self.settings_ui.search.close();
             self.settings_ui.invalidate_profile_pick();
+            self.settings_ui.clear_retention_preview();
         }
         self.meeting_records_hidden = false;
         self.tab = tab;
@@ -706,6 +707,7 @@ impl Main {
 
     fn apply_published_settings(&mut self, settings: &Settings) {
         if !settings.meetings_enabled {
+            self.settings_ui.clear_retention_preview();
             self.library.clear();
             self.active_meeting = Default::default();
         }
@@ -811,7 +813,7 @@ impl Main {
         self.toast(self.t().settings.quit_after_save);
     }
 
-    fn run_settings<R: Send + 'static>(
+    pub(crate) fn run_settings<R: Send + 'static>(
         &mut self,
         job: impl FnOnce() -> R + Send + 'static,
         apply: impl FnOnce(&mut Main, R) + Send + 'static,

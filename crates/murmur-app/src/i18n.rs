@@ -323,6 +323,10 @@ pub struct SettingsText {
     pub onboarding_done: &'static str,
     pub save_failed: &'static str,
     pub saving_preferences: &'static str,
+    pub capture_retention: &'static str,
+    pub capture_retention_help: &'static str,
+    pub capture_retention_labels: [&'static str; 4],
+    pub capture_retention_stale: &'static str,
     pub quit_after_save: &'static str,
     pub apply_invalid: &'static str,
     pub apply_hotkey: &'static str,
@@ -1669,6 +1673,10 @@ pub static EN: Strings = Strings {
         show_onboarding: "Show the welcome guide again",
         show_onboarding_action: "Show",
         onboarding_done: "Welcome guide completed",
+        capture_retention: "Keep completed recordings",
+        capture_retention_help: "Applies to captured transcripts and their notes and bookmarks. Does not change interrupted audio (24 hours), imports (7 days), or exported files.",
+        capture_retention_labels: ["1 day", "3 days", "7 days", "30 days"],
+        capture_retention_stale: "Not applied. The library changed or is busy. Choose the period again to see a fresh preview.",
         saving_preferences: "Saving… The switches show the last saved settings.",
         quit_after_save: "Murmur is saving settings and hasn’t quit. Choose Quit again after saving.",
         save_failed: "Could not save",
@@ -1741,7 +1749,7 @@ pub static EN: Strings = Strings {
         consent_body: "A short sound check plays before recording. Headphones help keep Mac playback out of the microphone.",
         consent_scope: "Audio is removed after transcription. At startup with Meetings on or when \
                         enabled, Murmur removes interrupted audio older than 24 hours and transcripts \
-                        older than 7 days. Turning Meetings off pauses cleanup.",
+                        past the retention period in Settings (default 7 days). Turning Meetings off pauses cleanup.",
         confirm_scope: "Have you obtained everyone's consent? After a short sound check, Murmur \
                         records the microphone and all audio playing on this Mac. Participants \
                         will not be notified.",
@@ -2193,6 +2201,10 @@ pub static JA: Strings = Strings {
         show_onboarding: "はじめての案内をもう一度見る",
         show_onboarding_action: "表示",
         onboarding_done: "はじめての案内は完了",
+        capture_retention: "完了した会議を残す期間",
+        capture_retention_help: "録音した会議の文字起こし・メモ・ブックマークが対象です。中断した音声（24時間）、インポート（7日）、書き出したファイルは変更しません。",
+        capture_retention_labels: ["1日", "3日", "7日", "30日"],
+        capture_retention_stale: "変更しませんでした。会議一覧が変わったか、処理中です。期間を選び直して確認してください。",
         saving_preferences: "保存中です。スイッチには保存済みの状態を表示しています。",
         quit_after_save: "設定を保存中のため終了していません。保存後にもう一度「終了」を選んでください。",
         save_failed: "保存できません",
@@ -2250,7 +2262,7 @@ pub static JA: Strings = Strings {
         close_details: "詳細を閉じる",
         consent_title: "始める前に",
         consent_body: "開始前に短い確認音が鳴ります。再生音のマイクへの回り込みを抑えるには、ヘッドホンを使ってください。",
-        consent_scope: "音声は文字起こしの完了後に削除します。中断した音声は 24 時間、文字起こしは 7 日を過ぎると、会議をオンにしたときか、オンの状態でアプリを起動したときに削除します。オフの間は削除しません。",
+        consent_scope: "音声は文字起こしの完了後に削除します。中断した音声は 24 時間、文字起こしは設定した保存期間（初期値は7日）を過ぎると、会議をオンにしたときか、オンの状態でアプリを起動したときに削除します。オフの間は削除しません。",
         confirm_scope: "参加者全員の同意を得ましたか？ 短い確認音の後、マイクとこの Mac で鳴るすべての音を録音します。参加者には通知されません。",
         consent_consent: "参加者全員の同意を得てください。相手には通知されません。",
         start: "録音を開始",
@@ -2638,6 +2650,19 @@ pub fn import_error(ja: bool, error: murmur_runtime::meetings::ImportError) -> &
         (false, Recognition) => "Recognition did not complete. Choose the file again.",
         (true, NoSpeech) => "音声から発話を認識できませんでした。",
         (false, NoSpeech) => "No speech was recognized in the audio.",
+    }
+}
+
+pub fn completed_retention_preview(locale: Locale, days: u8, count: usize) -> String {
+    match locale {
+        Locale::Ja => {
+            format!(
+                "{days}日間に変更します。変更によって今すぐ期限切れになる会議：{count}件。削除は取り消せません。"
+            )
+        }
+        Locale::En => format!(
+            "Change to {days} days. Additional meetings that will expire now: {count}. Deletion cannot be undone."
+        ),
     }
 }
 

@@ -14,11 +14,6 @@ pub(super) fn cutoff(now: i64) -> i64 {
     now.saturating_sub(i64::try_from(murmur_core::meetings::TRANSCRIPT_RETENTION_MS).unwrap_or(0))
 }
 
-/// Repeat retention checks at draw time for long-lived private library views.
-pub fn recording_retained_at(started_at_ms: i64, now_ms: i64) -> bool {
-    started_at_ms >= cutoff(now_ms)
-}
-
 pub struct SearchHit {
     pub record: Summary,
     pub first_frame: Option<u64>,
@@ -49,13 +44,65 @@ pub enum ExportError {
 }
 
 impl Meetings {
+    pub fn completed_retention(&self) -> murmur_core::meetings::CompletedRetention {
+        self.store.completed_retention()
+    }
+
+    pub fn preview_completed_retention(
+        &self,
+        target: murmur_core::meetings::CompletedRetention,
+    ) -> Result<super::RetentionPreview, StoreError> {
+        let inner = self.lock();
+        if !inner.enabled || inner.scanning || !inner.machine.state().accepts_start() {
+            return Err(StoreError::BadValue("capture_retention.busy"));
+        }
+        self.store.preview_retention(target, wall_now_ms())
+    }
+    pub fn apply_completed_retention(
+        &self,
+        expected: &super::RetentionPreview,
+    ) -> Result<bool, StoreError> {
+        let mut inner = self.lock();
+        if !inner.enabled || inner.scanning || !inner.machine.state().accepts_start() {
+            return Ok(false);
+        }
+        if !self.store.apply_retention(expected, wall_now_ms())? {
+            return Ok(false);
+        }
+        inner.cancel_notes();
+        inner.records = self
+            .store
+            .list_meetings(super::LIST_LIMIT)
+            .unwrap_or_default();
+        if inner
+            .selected
+            .as_ref()
+            .is_some_and(|id| !inner.records.iter().any(|r| &r.id == id))
+        {
+            inner.selected = None;
+        }
+        self.content_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        drop(inner);
+        self.notify();
+        let _ = self.store.clear_retired_scratch(&self.scratch);
+        Ok(true)
+    }
+
     pub fn search(&self, query: &str) -> Result<Vec<SearchHit>, StoreError> {
         if !self.lock().enabled {
             return Ok(Vec::new());
         }
-        let rows = self.store.search_meetings(query, cutoff(wall_now_ms()))?;
+        let now = wall_now_ms();
+        let retention = self.completed_retention();
+        let rows = self
+            .store
+            .search_meetings(query, retention.cutoff(now).min(cutoff(now)))?;
         Ok(rows
             .into_iter()
+            .filter(|(row, _)| {
+                retention.retains(row.state, row.started_at_ms, row.ended_at_ms, now)
+            })
             .map(|(row, first_frame)| SearchHit {
                 record: summary(&row),
                 first_frame,
@@ -128,7 +175,7 @@ impl Meetings {
             .map_err(|_| ExportError::Unavailable)?
             .ok_or(ExportError::Unavailable)?;
         if row.content_revision != revision
-            || row.started_at_ms < cutoff(wall_now_ms())
+            || row.started_at_ms < self.completed_retention().cutoff(wall_now_ms())
             || row.state == RecordState::Interrupted
             || row.turns == 0
         {

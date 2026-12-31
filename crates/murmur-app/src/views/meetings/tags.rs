@@ -4,7 +4,7 @@ use crate::main_window::{Main, Tab};
 use crate::theme::{Tokens, space, text as type_};
 use crate::ui;
 use murmur_core::meetings::{MAX_MEETING_TAGS, MeetingTag, RecordState, Summary};
-use murmur_runtime::meetings::{TAG_PAGE_SIZE, TagAction, recording_retained_at};
+use murmur_runtime::meetings::{TAG_PAGE_SIZE, TagAction};
 use rune::{El, TextEdit, col, el, row, text};
 use rune_kit::TextInput;
 
@@ -52,6 +52,11 @@ fn available(main: &Main) -> bool {
             })
 }
 
+fn recording_retained_at(main: &Main, started: i64, now: i64) -> bool {
+    main.meetings()
+        .is_some_and(|m| started >= m.completed_retention().cutoff(now))
+}
+
 fn selected(main: &Main, id: &str, revision: u32) -> bool {
     available(main)
         && main
@@ -64,6 +69,7 @@ fn selected(main: &Main, id: &str, revision: u32) -> bool {
                             && d.summary.state != RecordState::Interrupted
                             && d.summary.content_revision == revision
                             && recording_retained_at(
+                                main,
                                 d.summary.started_at_ms,
                                 chrono::Utc::now().timestamp_millis(),
                             )
@@ -129,10 +135,16 @@ pub(super) fn filter(main: &Main, t: Tokens) -> El {
     let epoch = main.meetings().map(|m| m.content_epoch());
     let now = chrono::Utc::now().timestamp_millis();
     if main.library.has_tag_filter() {
-        let label = main.library.active_tag_label(epoch, now).map_or_else(
-            || s.meetings.clear_tag.to_owned(),
-            |name| format!("{}: {name}", s.meetings.clear_tag),
-        );
+        let label = main
+            .meetings()
+            .and_then(|m| {
+                main.library
+                    .active_tag_label(epoch, now, m.completed_retention())
+            })
+            .map_or_else(
+                || s.meetings.clear_tag.to_owned(),
+                |name| format!("{}: {name}", s.meetings.clear_tag),
+            );
         panel = panel.child(ui::button(
             t,
             "meetings-clear-tag",
@@ -150,7 +162,7 @@ pub(super) fn filter(main: &Main, t: Tokens) -> El {
     {
         if !tags
             .iter()
-            .any(|(_, last)| recording_retained_at(*last, now))
+            .any(|(_, last)| recording_retained_at(main, *last, now))
         {
             panel = panel.child(
                 text(s.meetings.no_tags)
@@ -161,7 +173,7 @@ pub(super) fn filter(main: &Main, t: Tokens) -> El {
         }
         let mut choices = row().flex_wrap().gap(space::S1);
         for (i, (tag, last)) in tags.iter().take(TAG_PAGE_SIZE as usize).enumerate() {
-            if !recording_retained_at(*last, now) {
+            if !recording_retained_at(main, *last, now) {
                 continue;
             }
             let value = tag.clone();
@@ -180,6 +192,7 @@ pub(super) fn filter(main: &Main, t: Tokens) -> El {
                                 && page.tags.get(i).is_some_and(|(name, last)| {
                                     name == &value
                                         && recording_retained_at(
+                                            main,
                                             *last,
                                             chrono::Utc::now().timestamp_millis(),
                                         )

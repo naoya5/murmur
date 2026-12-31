@@ -29,8 +29,37 @@ pub const MAX_CAPTURE_MS: Millis = 60 * 60 * 1000;
 pub const SCRATCH_CAP_BYTES: u64 = 256 * 1024 * 1024;
 /// Free disk headroom a start needs, on top of the audio it will write.
 pub const DISK_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
-/// How long a finished transcript is kept.
+/// Fixed retention of imported transcripts (and the historical seven-day capture default).
 pub const TRANSCRIPT_RETENTION_MS: Millis = 7 * 24 * 60 * 60 * 1000;
+/// Completed captured meetings only. Imports and interrupted audio retain their own lifetimes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CompletedRetention {
+    One = 1,
+    Three = 3,
+    #[default]
+    Seven = 7,
+    Thirty = 30,
+}
+impl CompletedRetention {
+    pub const OPTIONS: [Self; 4] = [Self::One, Self::Three, Self::Seven, Self::Thirty];
+    pub fn from_days(days: u8) -> Option<Self> {
+        Self::OPTIONS.into_iter().find(|value| *value as u8 == days)
+    }
+    pub const fn duration_ms(self) -> u64 {
+        self as u64 * 86_400_000
+    }
+    pub fn cutoff(self, now: i64) -> i64 {
+        now.saturating_sub(self.duration_ms() as i64)
+    }
+    pub fn retains(self, state: RecordState, started: i64, ended: i64, now: i64) -> bool {
+        if state == RecordState::Interrupted {
+            ended >= now.saturating_sub(AUDIO_RETENTION_MS as i64)
+        } else {
+            started >= self.cutoff(now)
+        }
+    }
+}
 /// How long recoverable audio (an interrupted draft) is kept.
 pub const AUDIO_RETENTION_MS: Millis = 24 * 60 * 60 * 1000;
 /// Audio the writer may hold before a flush, when the disk keeps up.

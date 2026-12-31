@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use chrono::{DateTime, Local};
-use murmur_core::meetings::{SubtitleFormat, Summary};
+use murmur_core::meetings::{CompletedRetention, SubtitleFormat, Summary};
 use murmur_core::settings::valid_meetings_export_folder;
 use murmur_runtime::meetings::{ExportError, ExportFormat, SearchHit, Snapshot};
 use rune::{El, FileDialogOptions, Key, TextEdit, el, row};
@@ -21,6 +21,7 @@ pub struct Library {
     /// Present only while this exact tag query is pending or has an accepted result.
     filter: Option<(murmur_core::meetings::MeetingTag, u64)>,
     generation: u64,
+    results_epoch: Option<u64>,
     results: Results,
     pub full: bool,
     pub(super) show_capture_details: bool,
@@ -59,6 +60,7 @@ impl Library {
         self.generation = self.generation.wrapping_add(1);
         self.results = Results::Recent;
         self.filter = None;
+        self.results_epoch = None;
         self.full = false;
     }
 
@@ -84,15 +86,20 @@ impl Library {
         self.filter.as_ref().is_some_and(|(_, e)| Some(*e) != epoch)
     }
 
-    pub(super) fn active_tag_label(&self, epoch: Option<u64>, now: i64) -> Option<&str> {
+    pub(super) fn active_tag_label(
+        &self,
+        epoch: Option<u64>,
+        now: i64,
+        period: CompletedRetention,
+    ) -> Option<&str> {
         let (tag, stamped) = self.filter.as_ref()?;
         let Results::Matches(hits) = &self.results else {
             return None;
         };
         (Some(*stamped) == epoch
-            && hits.iter().any(|h| {
-                murmur_runtime::meetings::recording_retained_at(h.record.started_at_ms, now)
-            }))
+            && hits
+                .iter()
+                .any(|h| h.record.started_at_ms >= period.cutoff(now)))
         .then(|| tag.as_str())
     }
 
@@ -106,19 +113,35 @@ impl Library {
         epoch: Option<u64>,
         now: i64,
     ) -> Vec<(&'a Summary, Option<u64>)> {
-        if self.tag_needs_refresh(epoch) {
+        if epoch != Some(snapshot.content_epoch)
+            || self.tag_needs_refresh(epoch)
+            || (self.active() && self.results_epoch != epoch)
+        {
             return vec![];
         }
         match &self.results {
             Results::Recent => snapshot
                 .records
                 .iter()
+                .filter(|r| {
+                    snapshot.completed_retention.retains(
+                        r.state,
+                        r.started_at_ms,
+                        r.ended_at_ms,
+                        now,
+                    )
+                })
                 .map(|record| (record, None))
                 .collect(),
             Results::Matches(hits) => hits
                 .iter()
                 .filter(|hit| {
-                    murmur_runtime::meetings::recording_retained_at(hit.record.started_at_ms, now)
+                    snapshot.completed_retention.retains(
+                        hit.record.state,
+                        hit.record.started_at_ms,
+                        hit.record.ended_at_ms,
+                        now,
+                    )
                 })
                 .map(|hit| (&hit.record, hit.first_frame))
                 .collect(),
@@ -176,6 +199,7 @@ impl Main {
         let generation = self.library.generation;
         self.library.results = Results::Pending;
         let epoch = meetings.content_epoch();
+        self.library.results_epoch = Some(epoch);
         self.library.filter = filter.as_ref().map(|tag| (tag.clone(), epoch));
         self.run(
             move || {
@@ -353,11 +377,22 @@ mod tests {
         library.filter = Some((tag.clone(), 3));
         library.accept(library.generation, Ok(vec![hit]));
         library.accept(stale, Ok(vec![]));
-        assert_eq!(library.active_tag_label(Some(3), 21), Some(tag.as_str()));
-        assert!(library.active_tag_label(Some(4), 21).is_none());
+        assert_eq!(
+            library.active_tag_label(Some(3), 21, Default::default()),
+            Some(tag.as_str())
+        );
         assert!(
             library
-                .active_tag_label(Some(3), 21 + TRANSCRIPT_RETENTION_MS as i64)
+                .active_tag_label(Some(4), 21, Default::default())
+                .is_none()
+        );
+        assert!(
+            library
+                .active_tag_label(
+                    Some(3),
+                    21 + TRANSCRIPT_RETENTION_MS as i64,
+                    Default::default()
+                )
                 .is_none()
         );
         library.accept(library.generation, Ok(vec![]));

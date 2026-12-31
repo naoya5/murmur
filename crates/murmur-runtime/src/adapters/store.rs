@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::meeting_scratch::MAX_MARKERS;
 
+mod capture_retention;
+pub use capture_retention::RetentionPreview;
 mod imported_meetings;
 mod meeting_notes;
 pub use imported_meetings::{ImportDetail, ImportId, ImportSummary, ImportTurn};
@@ -155,6 +157,12 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY(meeting_id,label)
     ) WITHOUT ROWID;
     CREATE INDEX idx_meeting_tags_label ON meeting_tags(label,meeting_id);",
+    // Keep policy and captured rows in the same transaction. CLI readers can never see a half-applied change.
+    "CREATE TABLE capture_retention (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+      days INTEGER NOT NULL CHECK(days IN (1,3,7,30)),
+      generation INTEGER NOT NULL CHECK(generation>=0));
+     INSERT INTO capture_retention VALUES(1,7,0);
+     CREATE TABLE retired_capture_scratch (id TEXT PRIMARY KEY) WITHOUT ROWID;",
 ];
 
 macro_rules! annotation_columns {
@@ -431,6 +439,8 @@ impl From<rusqlite::Error> for StoreError {
 }
 
 pub struct Store {
+    retention_days: std::sync::atomic::AtomicU8,
+    retention_gate: std::sync::RwLock<()>,
     conn: Mutex<Connection>,
     // Only in-process publication and explicit deletion of the same meeting contend.
     // Weak entries are swept so retention or long-running use cannot grow this map forever.
@@ -456,7 +466,14 @@ impl Store {
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         migrate(&mut conn, migrations)?;
+        let retention = if migrations.len() >= 11 {
+            capture_retention::policy(&conn)?.0
+        } else {
+            Default::default()
+        };
         Ok(Store {
+            retention_days: std::sync::atomic::AtomicU8::new(retention as u8),
+            retention_gate: Default::default(),
             conn: Mutex::new(conn),
             meeting_gates: Mutex::new(HashMap::new()),
         })
@@ -1087,6 +1104,9 @@ impl Store {
         id: &str,
         job: impl FnOnce() -> Result<T, StoreError>,
     ) -> Result<Option<T>, StoreError> {
+        let Ok(_retention) = self.retention_gate.try_read() else {
+            return Ok(None);
+        };
         let gate = {
             let mut gates = self
                 .meeting_gates
@@ -1211,7 +1231,8 @@ impl Store {
 
     /// Retention: deletes the records that started before `cutoff_ms` and returns their ids, so
     /// the caller can remove their scratch folders.
-    pub fn purge_meetings_before(&self, cutoff_ms: i64) -> Result<Vec<String>, StoreError> {
+    #[cfg(test)]
+    pub(crate) fn purge_meetings_before(&self, cutoff_ms: i64) -> Result<Vec<String>, StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let ids = {
@@ -1236,7 +1257,8 @@ impl Store {
     /// Every meeting id the database still knows (orphan scratch cleanup).
     pub fn meeting_ids(&self) -> Result<HashSet<String>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id FROM meetings")?;
+        let mut stmt =
+            conn.prepare("SELECT id FROM meetings UNION SELECT id FROM retired_capture_scratch")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = HashSet::new();
         for row in rows {

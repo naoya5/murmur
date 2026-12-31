@@ -1577,6 +1577,33 @@ fn a_saved_meeting_lists_its_turns_and_copies_them() {
 }
 
 #[test]
+fn preview_cancel_and_confirm_completed_retention_in_recording_settings() {
+    use murmur_core::meetings::CompletedRetention;
+    let mut screen = meetings_screen("retention-settings", true, false, (1100., 2000.));
+    let id = seed_meeting(&screen, 2 * 24 * 60);
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("segment-1 day");
+    assert!(screen.has("meeting-retention-preview"));
+    assert!(screen.text().contains("expire now: 1"));
+    assert!(screen.services.store().meeting(&id).unwrap().is_some());
+    screen.press("meeting-retention-cancel");
+    assert!(!screen.has("meeting-retention-confirm"));
+    assert_eq!(
+        screen.services.store().completed_retention(),
+        CompletedRetention::Seven
+    );
+    screen.press("segment-1 day");
+    screen.press("meeting-retention-confirm");
+    assert_eq!(
+        screen.services.store().completed_retention(),
+        CompletedRetention::One
+    );
+    assert!(screen.services.store().meeting(&id).unwrap().is_none());
+    assert!(!screen.services.settings().meetings_agent_access);
+}
+
+#[test]
 fn cli_access_is_separate_and_disabling_meetings_revokes_it() {
     let mut screen = meetings_screen("agent-access", true, true, (980.0, 1_600.0));
     screen.press("nav-settings");
