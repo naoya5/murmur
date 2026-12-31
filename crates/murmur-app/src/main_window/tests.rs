@@ -3073,12 +3073,14 @@ fn quick_history_copy_resolves_current_row_and_checks_secure_input_again() {
         evals.set(eval + 1);
         eval == 1
     };
-    let f = |id, version| copy_saved_quick_history(&screen.services, id, version, || false, copy);
+    let f =
+        |id, version| copy_saved_quick_history(&screen.services, id, version, None, || false, copy);
     assert!(
         copy_saved_quick_history(
             &screen.services,
             "recent",
             Version::Original,
+            None,
             deny_second,
             copy
         )
@@ -3093,6 +3095,91 @@ fn quick_history_copy_resolves_current_row_and_checks_secure_input_again() {
     assert!(f("expired", Version::Processed).is_err());
     assert!(f("missing-or-deleted", Version::Original).is_err());
     assert_eq!(*clipboard.borrow(), "processed fixture");
+}
+
+#[test]
+fn admitted_quick_copy_cannot_be_overtaken_by_erase_or_another_publication() {
+    use crate::views::quick_history::Version;
+    use murmur_runtime::adapters::store::StoreError;
+    use std::sync::mpsc::sync_channel;
+    let settings = Settings {
+        onboarding_completed: true,
+        quick_history_enabled: true,
+        history_retention: murmur_core::settings::HistoryRetention::Forever,
+        ..Default::default()
+    };
+    let screen = Screen::new(
+        "ordered-picker-copy",
+        settings,
+        &[row("old", 2000, "fixture")],
+    );
+    let app = screen.services.clone();
+    let store = app.store();
+    assert!(
+        copy_saved_quick_history(
+            &app,
+            "old",
+            Version::Processed,
+            Some(1),
+            || false,
+            |_| Ok(())
+        )
+        .is_err()
+    );
+    let (inside, wait_inside) = sync_channel(1);
+    let (resume, wait_resume) = sync_channel(1);
+    let publisher = app.clone();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            copy_saved_quick_history(
+                &publisher,
+                "old",
+                Version::Processed,
+                None,
+                || false,
+                |_| {
+                    inside.send(()).unwrap();
+                    wait_resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                },
+            )
+        });
+        wait_inside.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            store.delete("old"),
+            Err(StoreError::DictationBusy)
+        ));
+        assert!(matches!(store.delete_all(), Err(StoreError::DictationBusy)));
+        assert!(matches!(
+            store.purge_before(i64::MAX),
+            Err(StoreError::DictationBusy)
+        ));
+        assert!(
+            copy_saved_quick_history(
+                &app,
+                "old",
+                Version::Processed,
+                None,
+                || false,
+                |_| panic!("no second publish while first is in flight")
+            )
+            .is_err()
+        );
+        resume.send(()).unwrap();
+        assert!(first.join().unwrap().is_ok());
+    });
+    store.delete("old").unwrap();
+    assert!(
+        copy_saved_quick_history(
+            &app,
+            "old",
+            Version::Processed,
+            None,
+            || false,
+            |_| panic!("no publish after erase")
+        )
+        .is_err()
+    );
 }
 
 #[test]

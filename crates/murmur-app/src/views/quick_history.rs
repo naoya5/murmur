@@ -1,7 +1,7 @@
 //! A small copy-only picker of saved dictations. No keyboard event is sent to the previous app.
 
 use murmur_core::settings::HistoryRetention;
-use murmur_runtime::adapters::store::TranscriptRow;
+use murmur_runtime::adapters::store::{QUICK_PAGE_SIZE as PAGE, QuickPreview, TranscriptRow};
 use rune::{El, Key, TextEdit, col, el, row, text};
 use rune_kit::TextInput;
 use std::sync::Arc;
@@ -12,16 +12,15 @@ use crate::main_window::Main;
 use crate::theme::{Tokens, radius, space, text as ty};
 use crate::ui;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Version {
     #[default]
     Processed,
     Original,
 }
 
-pub(crate) const PAGE: usize = 8;
 type Cursor = (i64, String);
-type Rows = Result<(u64, Vec<TranscriptRow>), ()>;
+type Rows = Result<(u64, Vec<QuickPreview>), ()>;
 
 #[derive(Default)]
 pub(crate) struct Picker {
@@ -34,11 +33,11 @@ pub(crate) struct Picker {
     pub closed: Arc<AtomicBool>,
     pub superseded: Arc<AtomicBool>,
     pub query: TextEdit,
-    days: Option<u32>,
+    pub days: Option<u32>,
     cursors: Vec<Cursor>,
     items: Option<Rows>,
     selected: usize,
-    version: Version,
+    pub version: Version,
 }
 
 impl Picker {
@@ -73,13 +72,7 @@ impl Picker {
     }
 
     pub fn cutoff(&self, retention: HistoryRetention) -> i64 {
-        self.days.map_or_else(
-            || cutoff(retention),
-            |days| {
-                cutoff(retention)
-                    .max(chrono::Utc::now().timestamp_millis() - i64::from(days) * 86_400_000)
-            },
-        )
+        date_cutoff(retention, self.days)
     }
 
     pub fn cursor(&self) -> Option<Cursor> {
@@ -113,6 +106,13 @@ impl Picker {
             .get(self.selected)
             .map(|r| r.id.as_str())
     }
+}
+
+pub(crate) fn date_cutoff(retention: HistoryRetention, days: Option<u32>) -> i64 {
+    let since = cutoff(retention);
+    days.map_or(since, |d| {
+        since.max(chrono::Utc::now().timestamp_millis() - i64::from(d) * 86_400_000)
+    })
 }
 
 pub(crate) fn cutoff(retention: HistoryRetention) -> i64 {
@@ -316,7 +316,7 @@ pub(crate) fn view(main: &Main, t: Tokens) -> El {
         )
 }
 
-fn list(main: &Main, t: Tokens, items: &[TranscriptRow]) -> El {
+fn list(main: &Main, t: Tokens, items: &[QuickPreview]) -> El {
     let s = main.t();
     let p = &main.quick_history;
     let mut entries = col()
@@ -327,7 +327,8 @@ fn list(main: &Main, t: Tokens, items: &[TranscriptRow]) -> El {
         .gap(space::S1)
         .scroll(rune::ScrollSpec::default());
     for (i, item) in items.iter().enumerate() {
-        let first = version_text(item, Version::Processed).unwrap_or("");
+        let first = &item.processed;
+        let ticket = p.ticket;
         entries = entries.child(
             ui::button(
                 t,
@@ -340,7 +341,9 @@ fn list(main: &Main, t: Tokens, items: &[TranscriptRow]) -> El {
                 i == p.selected,
                 p.pending,
                 move |main: &mut Main| {
-                    main.quick_history.select(i);
+                    if main.quick_history.ticket == ticket {
+                        main.quick_history.select(i);
+                    }
                 },
             )
             .w_full(),
@@ -351,7 +354,10 @@ fn list(main: &Main, t: Tokens, items: &[TranscriptRow]) -> El {
     };
     let id = item.id.clone();
     let version = p.version;
-    let body = version_text(item, version);
+    let body = match version {
+        Version::Processed => Some(item.processed.as_str()),
+        Version::Original => item.original.as_deref(),
+    };
     let controls = row()
         .w_full()
         .gap(space::S2)
@@ -369,7 +375,7 @@ fn list(main: &Main, t: Tokens, items: &[TranscriptRow]) -> El {
             "quick-history-original",
             s.history.quick_history_original,
             matches!(version, Version::Original),
-            p.pending || version_text(item, Version::Original).is_none(),
+            p.pending || item.original.is_none(),
             |main: &mut Main| main.quick_history.version = Version::Original,
         ))
         .child(el().grow(1.0))

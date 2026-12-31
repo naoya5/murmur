@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use murmur_core::Language;
@@ -415,6 +415,8 @@ pub enum StoreError {
     Db(String),
     #[error("file error: {0}")]
     Io(String),
+    #[error("history is in use; try again")]
+    DictationBusy,
     #[error("no such history item")]
     NotFound,
     #[error("database schema version {0} is newer than this app supports")]
@@ -431,8 +433,22 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+/// A quick-history page holds excerpts only, not whole dictations or audio metadata.
+pub struct QuickPreview {
+    pub id: String,
+    pub created_at_ms: i64,
+    pub processed: String,
+    pub original: Option<String>,
+}
+
+pub const QUICK_PAGE_SIZE: usize = 8;
+
+// SQLite trim() defaults to ASCII space. Rust str::trim uses Unicode White_Space.
+const WHITE_SPACE: &str = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+
 pub struct Store {
     dictation_removal: AtomicU64,
+    dictation_clipboard: RwLock<()>,
     conn: Mutex<Connection>,
     // Only in-process publication and explicit deletion of the same meeting contend.
     // Weak entries are swept so retention or long-running use cannot grow this map forever.
@@ -460,6 +476,7 @@ impl Store {
         migrate(&mut conn, migrations)?;
         Ok(Store {
             dictation_removal: AtomicU64::new(0),
+            dictation_clipboard: RwLock::new(()),
             conn: Mutex::new(conn),
             meeting_gates: Mutex::new(HashMap::new()),
         })
@@ -599,6 +616,17 @@ impl Store {
         row.transpose()
     }
 
+    /// Do not allow deletion or a second publish to finish inside an admitted clipboard
+    /// write. Never hold the global SQLite connection across clipboard I/O or wait on the OS
+    /// pasteboard from a deletion thread: a conflicting operation explicitly asks for a retry.
+    pub fn try_quick_publish<R>(&self, publish: impl FnOnce() -> R) -> Result<R, StoreError> {
+        let _guard = self
+            .dictation_clipboard
+            .try_write()
+            .map_err(|_| StoreError::DictationBusy)?;
+        Ok(publish())
+    }
+
     /// Cheap visibility fence for in-process dictation deletions; not a persisted identifier.
     pub fn dictation_removal(&self) -> u64 {
         self.dictation_removal.load(Ordering::Acquire)
@@ -611,31 +639,39 @@ impl Store {
         cutoff_ms: i64,
         query: &str,
         before: Option<&(i64, String)>,
-    ) -> Result<(u64, Vec<TranscriptRow>), StoreError> {
+    ) -> Result<(u64, Vec<QuickPreview>), StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare_cached(concat!(
-            "SELECT ",
-            columns!(),
-            " FROM transcripts WHERE status = 'ok' AND text IS NOT NULL AND text != ''
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, created_at, substr(trim(text, ?5), 1, 221),
+                 substr(trim(original, ?5), 1, 221)
+             FROM (SELECT id, created_at, text, status,
+                 CASE WHEN trim(raw_text, ?5) != '' THEN raw_text ELSE pre_refine_text END AS original
+                 FROM transcripts)
+             WHERE status = 'ok' AND trim(text, ?5) != ''
              AND created_at >= ?1 AND created_at <= ?2
              AND (?3 IS NULL OR (created_at, id) < (?2, ?3))
-             AND (?4 IS NULL OR text LIKE ?4 ESCAPE '\\' OR raw_text LIKE ?4 ESCAPE '\\'
-                  OR pre_refine_text LIKE ?4 ESCAPE '\\')
-             ORDER BY created_at DESC, id DESC LIMIT 9"
-        ))?;
+             AND (?4 IS NULL OR text LIKE ?4 ESCAPE '\\' OR original LIKE ?4 ESCAPE '\\')
+             ORDER BY created_at DESC, id DESC LIMIT ?6"
+        )?;
         let rows = stmt.query_map(
             params![
                 cutoff_ms,
                 before.map_or(i64::MAX, |(ms, _)| *ms),
                 before.map(|(_, id)| id.as_str()),
                 like_pattern(query),
+                WHITE_SPACE,
+                QUICK_PAGE_SIZE + 1,
             ],
-            read_row,
+            |r| {
+                Ok(QuickPreview {
+                    id: r.get(0)?,
+                    created_at_ms: r.get(1)?,
+                    processed: r.get(2)?,
+                    original: r.get::<_, Option<String>>(3)?.filter(|s| !s.is_empty()),
+                })
+            },
         )?;
-        let mut result = Vec::new();
-        for row in rows {
-            result.push(row??);
-        }
+        let result = rows.collect::<Result<Vec<_>, _>>()?;
         Ok((self.dictation_removal(), result))
     }
 
@@ -716,6 +752,10 @@ impl Store {
 
     /// Returns the audio path to delete (if the item had one). Totals are untouched.
     pub fn delete(&self, id: &str) -> Result<Option<String>, StoreError> {
+        let _guard = self
+            .dictation_clipboard
+            .try_read()
+            .map_err(|_| StoreError::DictationBusy)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let path: Option<String> = tx
@@ -736,6 +776,10 @@ impl Store {
 
     /// Deletes all history; returns the audio paths to delete. Totals are untouched.
     pub fn delete_all(&self) -> Result<Vec<String>, StoreError> {
+        let _guard = self
+            .dictation_clipboard
+            .try_read()
+            .map_err(|_| StoreError::DictationBusy)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let paths = audio_paths_where(&tx, "1 = 1", [])?;
@@ -750,6 +794,10 @@ impl Store {
     /// Retention: deletes `ok` items created before `cutoff_ms`; returns their audio paths (normally none).
     /// Failed and recovered items keep their audio until the user retries or deletes them.
     pub fn purge_before(&self, cutoff_ms: i64) -> Result<Vec<String>, StoreError> {
+        let _guard = self
+            .dictation_clipboard
+            .try_read()
+            .map_err(|_| StoreError::DictationBusy)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let paths = audio_paths_where(&tx, "status = 'ok' AND created_at < ?1", [cutoff_ms])?;
@@ -1644,6 +1692,32 @@ mod tests {
             error: Some("boom".into()),
             ..row(id, created, "")
         }
+    }
+
+    #[test]
+    fn quick_search_only_matches_the_original_that_can_actually_be_copied() {
+        let db = Store::open_in_memory().unwrap();
+        let mut available = row("available", 2, "final");
+        available.raw_text = Some("raw literal".into());
+        available.pre_refine_text = Some("hidden version".into());
+        db.insert(&available).unwrap();
+        let mut fallback = row("fallback", 1, &"表".repeat(5000));
+        fallback.raw_text = Some("\t\u{3000}".into());
+        fallback.pre_refine_text = Some("visible fallback".into());
+        db.insert(&fallback).unwrap();
+        assert!(
+            db.quick_history_page(0, "hidden", None)
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        let matched = db.quick_history_page(0, "visible", None).unwrap().1;
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, "fallback");
+        assert_eq!(matched[0].original.as_deref(), Some("visible fallback"));
+        assert_eq!(matched[0].processed.chars().count(), 221);
+        let matched = db.quick_history_page(0, "raw literal", None).unwrap().1;
+        assert_eq!(matched[0].original.as_deref(), Some("raw literal"));
     }
 
     #[test]

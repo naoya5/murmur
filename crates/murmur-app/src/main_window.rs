@@ -998,6 +998,7 @@ impl Main {
         if !self.quick_history.open
             || self.quick_history.pending
             || self.quick_history.selected_id() != Some(id.as_str())
+            || self.quick_history.version != version
             || !self.quick_history_allowed()
             || !self.quick_history_rows_current()
         {
@@ -1010,6 +1011,7 @@ impl Main {
         let ticket = self.quick_history.ticket;
         let superseded = self.quick_history.superseded.clone();
         let epoch = services.store().dictation_removal();
+        let days = self.quick_history.days;
         self.quick_history.pending = true;
         self.run(
             move || {
@@ -1017,6 +1019,7 @@ impl Main {
                     &services,
                     &id,
                     version,
+                    days,
                     || {
                         superseded.load(std::sync::atomic::Ordering::Acquire)
                             || services.store().dictation_removal() != epoch
@@ -2065,31 +2068,36 @@ fn copy_saved_quick_history(
     services: &App,
     id: &str,
     version: views::quick_history::Version,
+    days: Option<u32>,
     secure_input: impl Fn() -> bool,
     copy: impl FnOnce(&str) -> Result<(), ()>,
 ) -> Result<(), ()> {
-    use views::quick_history::{cutoff, version_text};
-    if secure_input() {
-        return Err(());
-    }
-    let item = services.store().get(id).map_err(|_| ())?.ok_or(())?;
-    let settings = services.settings();
-    if !settings.quick_history_enabled
-        || !settings.onboarding_completed
-        || !matches!(
-            services.pill_state().view,
-            murmur_core::session::PillView::Hidden | murmur_core::session::PillView::Notice { .. }
-        )
-        || item.created_at_ms < cutoff(settings.history_retention)
-        || item.status != murmur_runtime::adapters::store::TranscriptStatus::Ok
-    {
-        return Err(());
-    }
-    let body = version_text(&item, version).ok_or(())?;
-    if secure_input() {
-        return Err(());
-    }
-    copy(body)
+    use views::quick_history::{date_cutoff, version_text};
+    services
+        .store()
+        .try_quick_publish(|| {
+            if secure_input() {
+                return Err(());
+            }
+            let item = services.store().get(id).map_err(|_| ())?.ok_or(())?;
+            let body = version_text(&item, version).ok_or(())?;
+            let settings = services.settings();
+            if !settings.quick_history_enabled
+                || !settings.onboarding_completed
+                || !matches!(
+                    services.pill_state().view,
+                    murmur_core::session::PillView::Hidden
+                        | murmur_core::session::PillView::Notice { .. }
+                )
+                || item.created_at_ms < date_cutoff(settings.history_retention, days)
+                || item.status != murmur_runtime::adapters::store::TranscriptStatus::Ok
+                || secure_input()
+            {
+                return Err(());
+            }
+            copy(body)
+        })
+        .map_err(|_| ())?
 }
 
 /// Runs a confirmed action.
