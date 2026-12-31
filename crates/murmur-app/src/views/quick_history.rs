@@ -148,6 +148,18 @@ fn snippet(text: &str, limit: usize) -> String {
     preview
 }
 
+fn surface(content: El) -> El {
+    // Default Rune exits keep deleted/expired transcript text visible for another 240 ms.
+    // Both replacements inside the picker and removal of the entire sensitive surface must snap.
+    el().key("quick-history-surface")
+        .instant_changes()
+        .transition(rune::Transition::none())
+        .w_full()
+        .h_full()
+        .center()
+        .child(content)
+}
+
 pub(crate) fn view(main: &Main, t: Tokens) -> El {
     let s = main.t();
     let p = &main.quick_history;
@@ -177,7 +189,7 @@ pub(crate) fn view(main: &Main, t: Tokens) -> El {
             Main::close_quick_history,
         ));
     if !main.quick_history_allowed() {
-        return picker.child(heading);
+        return surface(picker.child(heading));
     }
     let valid = main.quick_history_rows_current();
     let content = match &p.items {
@@ -297,23 +309,19 @@ pub(crate) fn view(main: &Main, t: Tokens) -> El {
                 }
             },
         ));
-    el().key("quick-history-surface")
-        .w_full()
-        .h_full()
-        .center()
-        .child(
-            picker
-                .child(heading)
-                .child(input)
-                .child(filters)
-                .child(content)
-                .child(
-                    text(s.history.quick_history_metadata)
-                        .font(ty::SMALL)
-                        .color(t.ink2)
-                        .wrap(),
-                ),
-        )
+    surface(
+        picker
+            .child(heading)
+            .child(input)
+            .child(filters)
+            .child(content)
+            .child(
+                text(s.history.quick_history_metadata)
+                    .font(ty::SMALL)
+                    .color(t.ink2)
+                    .wrap(),
+            ),
+    )
 }
 
 fn list(main: &Main, t: Tokens, items: &[QuickPreview]) -> El {

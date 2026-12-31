@@ -856,9 +856,10 @@ impl Main {
         self.sync_meeting_edge();
     }
 
-    pub(crate) fn quick_history_focus(&mut self, focused: bool, _: &mut rune::Tx) {
+    pub(crate) fn quick_history_focus(&mut self, focused: bool, tx: &mut rune::Tx) {
         self.main_window_focused = focused;
-        if !focused {
+        if !focused && self.quick_history.open {
+            tx.settle();
             self.close_quick_history();
         }
     }
@@ -900,10 +901,9 @@ impl Main {
                 while !closed.load(std::sync::atomic::Ordering::Acquire) {
                     tokio::time::sleep(Duration::from_millis(400)).await;
                     let closed = closed.clone();
-                    handle.update(move |main, _| {
-                        if !closed.load(std::sync::atomic::Ordering::Acquire) {
-                            main.reconcile_quick_history();
-                        }
+                    handle.update_if(move |main, tx| {
+                        !closed.load(std::sync::atomic::Ordering::Acquire)
+                            && main.reconcile_quick_history_tx(tx)
                     });
                 }
             });
@@ -936,6 +936,17 @@ impl Main {
                     .cutoff(services.settings().history_retention),
             )
         })
+    }
+
+    pub(crate) fn reconcile_quick_history_tx(&mut self, tx: &mut rune::Tx) -> bool {
+        if !self.quick_history.open
+            || (self.quick_history_allowed() && self.quick_history_rows_current())
+        {
+            return false;
+        }
+        tx.settle();
+        self.reconcile_quick_history();
+        true
     }
 
     fn reconcile_quick_history(&mut self) {

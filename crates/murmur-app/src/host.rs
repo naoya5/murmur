@@ -132,7 +132,10 @@ impl RuneHost {
     fn reload_main(&self) {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
-            main.update(|main: &mut Main, _tx| main.refresh());
+            main.update(|main: &mut Main, tx| {
+                main.reconcile_quick_history_tx(tx);
+                main.refresh();
+            });
         }
     }
 
@@ -356,7 +359,8 @@ impl RuntimeHost for RuneHost {
             // The window takes the new settings (its strings move with the UI language) and
             // re-reads what they change: the dictionary hint, the model choice, the refiner's
             // status. The read runs on the blocking pool.
-            main.update(move |main: &mut Main, _tx| {
+            main.update(move |main: &mut Main, tx| {
+                main.reconcile_quick_history_tx(tx);
                 main.settings_changed();
                 main.refresh();
             });
