@@ -397,11 +397,7 @@ pub fn apply_at_start(host: &dyn RuntimeHost, services: &Arc<App>) {
         {
             tracing::warn!(%error, "could not register the translation hotkey at start");
         }
-        if let Err(error) = hotkeys.commit_modes(&settings.dictation_modes, || {
-            Ok::<_, crate::adapters::hotkeys::HotkeyError>(())
-        }) {
-            tracing::warn!(%error, "could not register named mode shortcuts at start");
-        }
+        hotkeys.restore_modes(&settings.dictation_modes);
     }
     // Off: no window, no hotkey, no permission check, no folder (spec rule for experiments).
     if settings.annotations_enabled {

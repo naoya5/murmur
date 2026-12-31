@@ -56,14 +56,19 @@ pub enum HotkeyError {
 type Callback = Arc<dyn Fn(HotkeyEvent) + Send + Sync>;
 
 /// What to report for one registered hotkey.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Bindings {
     down: HotkeyEvent,
     up: Option<HotkeyEvent>,
     held: bool,
+    session: Arc<()>,
 }
 
 impl Bindings {
+    fn in_use(&self) -> bool {
+        self.held || Arc::strong_count(&self.session) != 1
+    }
+
     fn event(&mut self, state: HotKeyState) -> Option<HotkeyEvent> {
         if matches!(self.down, HotkeyEvent::ModeDown(_)) {
             let pressed = state == HotKeyState::Pressed;
@@ -101,6 +106,8 @@ pub struct Hotkeys {
     /// `Register`, and the app keeps running without hotkeys.
     manager: Option<Arc<GlobalHotKeyManager>>,
     state: Mutex<State>,
+    // Read by the UI without acquiring the main-thread dispatch/registration lock.
+    start_failures: Mutex<BTreeMap<u64, String>>,
 }
 
 /// The process-wide id -> callbacks table. `global-hotkey` delivers every event to one handler,
@@ -170,6 +177,7 @@ impl Hotkeys {
             main_thread,
             manager,
             state: Mutex::new(State::default()),
+            start_failures: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -185,31 +193,24 @@ impl Hotkeys {
                 "the hotkey manager did not start".to_owned(),
             ));
         };
-        let outcome: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
-        let slot = Arc::clone(&outcome);
-        let run: Box<dyn FnOnce() + Send> = Box::new(move || {
-            let result = if register {
-                manager.register(hotkey)
-            } else {
-                manager.unregister(hotkey)
-            }
-            .map_err(|error| error.to_string());
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some(result);
-            }
-        });
-        self.main_thread.run(run).map_err(HotkeyError::Register)?;
-        let taken = match outcome.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        };
-        match taken {
-            Some(Ok(())) => Ok(()),
-            Some(Err(error)) => Err(HotkeyError::Register(error)),
-            None => Err(HotkeyError::Register(
-                "the main thread did not run the shortcut call".to_owned(),
-            )),
-        }
+        let cleanup_manager = manager.clone();
+        dispatch_key(
+            self.main_thread.as_ref(),
+            register,
+            move || {
+                if register {
+                    manager.register(hotkey)
+                } else {
+                    manager.unregister(hotkey)
+                }
+                .map_err(|e| e.to_string())
+            },
+            move || {
+                if let Err(error) = cleanup_manager.unregister(hotkey) {
+                    tracing::warn!(%error,"could not release expired shortcut");
+                }
+            },
+        )
     }
 
     fn register(
@@ -228,6 +229,7 @@ impl Hotkeys {
                 down,
                 up,
                 held: false,
+                session: Arc::new(()),
             },
         );
         Ok(())
@@ -402,25 +404,97 @@ impl Hotkeys {
         Ok(())
     }
 
+    pub fn mode_unavailable(&self, id: u64, shortcut: &str) -> bool {
+        self.start_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&id)
+            .is_some_and(|key| key == shortcut)
+    }
+
+    /// Unavailable shortcuts after relaunch are independent: don't take down healthy keys
+    /// because another application acquired just one while Murmur was closed.
+    pub fn restore_modes(&self, modes: &murmur_core::settings::DictationModes) {
+        let mut state = self.lock();
+        let failures = restore_individually(modes, |id, text| {
+            let key = parse_accelerator(text)?;
+            let chord = ModeChord {
+                mode: id,
+                physical: key.id(),
+            };
+            if [
+                state.main,
+                state.alternate,
+                state.annotations,
+                state.translate,
+                state.quick_history,
+            ]
+            .contains(&Some(key))
+                || state.modes.contains_key(&key.id())
+            {
+                return Err(HotkeyError::Conflict);
+            }
+            self.register(
+                key,
+                HotkeyEvent::ModeDown(chord),
+                Some(HotkeyEvent::ModeUp(chord)),
+            )?;
+            state.modes.insert(key.id(), (id, key));
+            Ok(())
+        });
+        *self
+            .start_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = failures;
+    }
+
+    /// The same binding that admitted the press must remain routable until the session ends,
+    /// even after a toggle key has been physically released. No permanent registration on drop.
+    pub fn pin_mode(&self, chord: ModeChord) -> Option<Arc<()>> {
+        let table = routes().lock().unwrap_or_else(|p| p.into_inner());
+        let binding = table.get(&chord.physical)?;
+        (binding.down == HotkeyEvent::ModeDown(chord)).then(|| binding.session.clone())
+    }
+
     /// Reserve new system keys first, but keep their routes invisible until persistence
     /// succeeds. A failed OS registration or disk write leaves the old routes intact.
     pub fn commit_modes<E: From<HotkeyError>>(
         &self,
         modes: &murmur_core::settings::DictationModes,
+        retry: Option<u64>,
         persist: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
+        let mut state = self.lock();
+        let mut failures = self
+            .start_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        failures.retain(|id, key| {
+            retry != Some(*id)
+                && modes
+                    .entries
+                    .iter()
+                    .any(|m| m.id == *id && m.shortcut.as_ref() == Some(key))
+        });
         let mut desired = BTreeMap::new();
         for entry in &modes.entries {
-            if let Some(text) = &entry.shortcut {
+            if !failures.contains_key(&entry.id)
+                && let Some(text) = &entry.shortcut
+            {
                 let key = parse_accelerator(text)?;
                 if desired.insert(key.id(), (entry.id, key)).is_some() {
                     return Err(HotkeyError::Conflict.into());
                 }
             }
         }
-        let mut state = self.lock();
         if desired == state.modes {
-            return persist();
+            persist()?;
+            *self
+                .start_failures
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = failures;
+            return Ok(());
         }
         if state.suspended {
             return Err(HotkeyError::Register(
@@ -450,6 +524,10 @@ impl Hotkeys {
             persist,
         )?;
         state.modes = desired;
+        *self
+            .start_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = failures;
         Ok(())
     }
 
@@ -477,15 +555,15 @@ impl Hotkeys {
         if state.suspended {
             return Ok(());
         }
-        if routes()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .any(|b| b.held)
         {
-            return Err(HotkeyError::Register(
-                "release the mode shortcut first".into(),
-            ));
+            let mut table = routes().lock().unwrap_or_else(|p| p.into_inner());
+            if table.values().any(Bindings::in_use) {
+                return Err(HotkeyError::Register(
+                    "finish recording before suspending shortcuts".into(),
+                ));
+            }
+            // Pin admission and suspension share this lock. No late event can acquire a pin.
+            table.retain(|id, _| !state.modes.contains_key(id));
         }
         for hotkey in [
             state.main,
@@ -561,6 +639,65 @@ impl Hotkeys {
     }
 }
 
+/// A main-queue timeout does not cancel its queued closure. Never leave behind a reservation
+/// after its owner returned failure: skip before admission, or undo a late successful install
+/// on the same serial queue. Retirement still executes in queue order to free the old key.
+fn dispatch_key(
+    thread: &dyn MainThreadDispatch,
+    register: bool,
+    operation: impl FnOnce() -> Result<(), String> + Send + 'static,
+    undo: impl FnOnce() + Send + 'static,
+) -> Result<(), HotkeyError> {
+    enum Progress {
+        Waiting,
+        Running,
+        Complete(Result<(), String>),
+        Abandoned,
+    }
+    let progress = Arc::new(Mutex::new(Progress::Waiting));
+    let worker = progress.clone();
+    let queued = thread.run(Box::new(move || {
+        {
+            let mut state = worker.lock().unwrap_or_else(|p| p.into_inner());
+            if register && matches!(*state, Progress::Abandoned) {
+                return;
+            }
+            *state = Progress::Running;
+        }
+        let result = operation();
+        let mut state = worker.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*state, Progress::Abandoned) && register && result.is_ok() {
+            drop(state);
+            undo();
+        } else {
+            *state = Progress::Complete(result);
+        }
+    }));
+    let mut state = progress.lock().unwrap_or_else(|p| p.into_inner());
+    match std::mem::replace(&mut *state, Progress::Abandoned) {
+        Progress::Complete(actual) => actual.map_err(HotkeyError::Register),
+        _ => Err(HotkeyError::Register(queued.err().unwrap_or_else(|| {
+            "the main thread did not run the shortcut call".into()
+        }))),
+    }
+}
+
+fn restore_individually(
+    modes: &murmur_core::settings::DictationModes,
+    mut reserve: impl FnMut(u64, &str) -> Result<(), HotkeyError>,
+) -> BTreeMap<u64, String> {
+    let mut failed = BTreeMap::new();
+    for entry in &modes.entries {
+        if let Some(key) = &entry.shortcut
+            && let Err(error) = reserve(entry.id, key)
+        {
+            tracing::warn!(%error, mode_id=entry.id, "a saved mode shortcut is unavailable");
+            failed.insert(entry.id, key.clone());
+        }
+    }
+    failed
+}
+
 type ModeKeys = BTreeMap<u32, (u64, HotKey)>;
 
 fn commit_mode_routes<E: From<HotkeyError>>(
@@ -589,7 +726,7 @@ fn commit_mode_routes<E: From<HotkeyError>>(
         // Do not strand a held push-to-talk key by removing its release notification.
         if retired
             .clone()
-            .any(|(id, _)| table.get(id).is_some_and(|b| b.held))
+            .any(|(id, _)| table.get(id).is_some_and(|b| b.in_use()))
         {
             Err(HotkeyError::Register("release the mode shortcut before changing it".into()).into())
         } else {
@@ -604,6 +741,7 @@ fn commit_mode_routes<E: From<HotkeyError>>(
                             down: HotkeyEvent::ModeDown(chord),
                             up: Some(HotkeyEvent::ModeUp(chord)),
                             held: false,
+                            session: Arc::new(()),
                         }
                     });
                 }
@@ -709,6 +847,157 @@ mod tests {
             send(f2, HotKeyState::Pressed),
             Some(HotkeyEvent::ModeDown(ModeChord { mode: 2, .. }))
         ));
+    }
+
+    #[test]
+    fn recording_pin_survives_physical_key_up_and_preserves_stop_for_both_record_modes() {
+        use murmur_core::session::{Event, Machine, State as Session};
+        use murmur_core::settings::RecordMode;
+        for mode in [RecordMode::Toggle, RecordMode::PushToTalk] {
+            let key = parse_accelerator("F6").unwrap();
+            let keys = ModeKeys::from([(key.id(), (12, key))]);
+            let routes = Mutex::new(BTreeMap::new());
+            let mut machine = Machine::new();
+            let ok = || Ok::<(), HotkeyError>(());
+            commit_mode_routes(&ModeKeys::new(), &keys, &routes, |_| Ok(()), |_| {}, ok).unwrap();
+            let send = |machine: &mut Machine, time, state| {
+                let event = routes
+                    .lock()
+                    .unwrap()
+                    .get_mut(&key.id())
+                    .unwrap()
+                    .event(state)
+                    .unwrap();
+                machine.step(
+                    match event {
+                        HotkeyEvent::ModeDown(_) => Event::HotkeyDown { mode, refine: None },
+                        HotkeyEvent::ModeUp(_) => Event::HotkeyUp,
+                        _ => unreachable!(),
+                    },
+                    time,
+                );
+            };
+            send(&mut machine, 0, HotKeyState::Pressed);
+            let pin = routes
+                .lock()
+                .unwrap()
+                .get(&key.id())
+                .unwrap()
+                .session
+                .clone();
+            assert!(matches!(machine.state(), Session::Recording(_)));
+            send(&mut machine, 500, HotKeyState::Released);
+            assert!(
+                commit_mode_routes(&keys, &ModeKeys::new(), &routes, |_| Ok(()), |_| {}, ok)
+                    .is_err()
+            );
+            if mode == RecordMode::Toggle {
+                assert!(matches!(machine.state(), Session::Recording(_)));
+                send(&mut machine, 1000, HotKeyState::Pressed);
+                send(&mut machine, 1100, HotKeyState::Released);
+            }
+            assert!(matches!(machine.state(), Session::Transcribing(_)));
+            drop(pin);
+            commit_mode_routes(&keys, &ModeKeys::new(), &routes, |_| Ok(()), |_| {}, ok).unwrap();
+        }
+    }
+
+    #[test]
+    fn relaunch_isolates_one_unavailable_key_without_modifying_saved_modes() {
+        use murmur_core::settings::{DictationModes, DictationStyle};
+        let mut modes = DictationModes::default();
+        for (name, key) in [("Mail", "F5"), ("Dev", "F6")] {
+            modes.save_mode(None, name, DictationStyle::Plain).unwrap();
+            modes.entries.last_mut().unwrap().shortcut = Some(key.into());
+        }
+        let before = modes.clone();
+        let mut live = Vec::new();
+        let failed = restore_individually(&modes, |id, key| {
+            if key == "F5" {
+                Err(HotkeyError::Conflict)
+            } else {
+                live.push(id);
+                Ok(())
+            }
+        });
+        assert_eq!(
+            failed.get(&modes.entries[0].id).map(String::as_str),
+            Some("F5")
+        );
+        assert_eq!(live, [modes.entries[1].id]);
+        assert_eq!(modes, before);
+    }
+
+    #[test]
+    fn delayed_main_queue_never_orphans_a_key_after_timeout() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        type Job = Box<dyn FnOnce() + Send + 'static>;
+        struct Delayed(Mutex<Option<Job>>);
+        impl MainThreadDispatch for Delayed {
+            fn run(&self, task: Job) -> Result<(), String> {
+                *self.0.lock().unwrap() = Some(task);
+                Err("timeout".into())
+            }
+        }
+        let delayed = Delayed(Mutex::new(None));
+        assert!(
+            dispatch_key(
+                &delayed,
+                true,
+                || panic!("expired reservation"),
+                || panic!("nothing to release")
+            )
+            .is_err()
+        );
+        delayed.0.lock().unwrap().take().unwrap()();
+
+        struct Started(Mutex<mpsc::Receiver<()>>);
+        impl MainThreadDispatch for Started {
+            fn run(&self, task: Job) -> Result<(), String> {
+                std::thread::spawn(task);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                Err("timeout".into())
+            }
+        }
+        let (entered, admitted) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        let (cleanup, removed) = mpsc::channel();
+        assert!(
+            dispatch_key(
+                &Started(Mutex::new(admitted)),
+                true,
+                move || {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Ok(())
+                },
+                move || cleanup.send(()).unwrap()
+            )
+            .is_err()
+        );
+        go.send(()).unwrap();
+        removed.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (release, done) = mpsc::channel();
+        assert!(
+            dispatch_key(
+                &delayed,
+                false,
+                move || {
+                    release.send(()).unwrap();
+                    Ok(())
+                },
+                || panic!("retirement must not re-register")
+            )
+            .is_err()
+        );
+        delayed.0.lock().unwrap().take().unwrap()();
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
     #[test]

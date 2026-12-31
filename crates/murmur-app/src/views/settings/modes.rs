@@ -394,6 +394,13 @@ pub(super) fn panel(main: &Main, t: Tokens) -> El {
             buttons,
             super::no_press::<Main>(),
         ));
+        if mode
+            .shortcut
+            .as_deref()
+            .is_some_and(|key| main.mode_shortcut_unavailable(id, key))
+        {
+            rows.push(ui::hint(t, words.shortcut_unavailable));
+        }
     }
     if let Some(draft) = &main.settings_ui.modes.draft {
         rows.push(form(main, t, draft));

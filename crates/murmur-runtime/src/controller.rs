@@ -212,6 +212,7 @@ struct PendingCapture {
 
 /// Per-session data that the pure machine does not hold.
 struct SessionCtx {
+    _mode_lease: Option<Arc<()>>,
     profile: Option<ActiveProfile>,
     language: Language,
     haas_offline: murmur_core::settings::HaasOffline,
@@ -395,6 +396,7 @@ pub struct Controller {
     sessions: HashMap<SessionId, SessionCtx>,
     language_override: Option<Language>,
     profile_override: Option<ActiveProfile>,
+    mode_lease: Option<Arc<()>>,
     last_language: Language,
     tx: mpsc::UnboundedSender<Msg>,
     /// The app in front at the annotations hotkey, until its session starts the screen.
@@ -414,6 +416,7 @@ pub fn spawn(host: Host, services: Arc<App>) -> ControllerHandle {
         sessions: HashMap::new(),
         language_override: None,
         profile_override: None,
+        mode_lease: None,
         last_language,
         front_at_hotkey: None,
         tx: tx.clone(),
@@ -443,6 +446,7 @@ impl Controller {
                 // An alternate-hotkey press the machine ignored must not change a later recording.
                 self.language_override = None;
                 self.profile_override = None;
+                self.mode_lease = None;
                 self.publish();
             }
         }
@@ -511,11 +515,13 @@ impl Controller {
                     if !pressed {
                         return None;
                     }
+                    let pin = self.services.hotkeys()?.pin_mode(chord)?;
                     self.profile_override = Some(shortcut_profile(
                         &settings,
                         chord,
                         frontmost::external_active_pid,
                     )?);
+                    self.mode_lease = Some(pin);
                     self.language_override = Some(settings.language);
                 }
                 Some(if pressed {
@@ -1050,6 +1056,7 @@ impl Controller {
         self.sessions.insert(
             session,
             SessionCtx {
+                _mode_lease: self.mode_lease.take(),
                 profile,
                 language,
                 haas_offline: settings.haas_v15.offline(),

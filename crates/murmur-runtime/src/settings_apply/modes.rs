@@ -51,6 +51,11 @@ pub fn edit_dictation_modes(
         Err(poisoned) => poisoned.into_inner(),
     };
     let old = services.settings();
+    let retry = if let ModeChange::Save { id, .. } = &change {
+        *id
+    } else {
+        None
+    };
     let next = apply_edit(&old, expected, change)?;
     next.validate().map_err(|error| match error {
         murmur_core::settings::SettingsError::Invalid {
@@ -69,7 +74,7 @@ pub fn edit_dictation_modes(
         .map_err(ModeSaveError::Apply)
     };
     if let Some(keys) = services.hotkeys() {
-        keys.commit_modes(&next.dictation_modes, persist)?;
+        keys.commit_modes(&next.dictation_modes, retry, persist)?;
     } else if next
         .dictation_modes
         .entries

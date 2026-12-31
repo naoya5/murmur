@@ -327,6 +327,13 @@ impl Main {
         self.handle.clone()
     }
 
+    pub(crate) fn mode_shortcut_unavailable(&self, id: u64, key: &str) -> bool {
+        self.services
+            .as_ref()
+            .and_then(|s| s.hotkeys())
+            .is_none_or(|keys| keys.mode_unavailable(id, key))
+    }
+
     /// The mode editor has its own compare-and-apply transaction. Update only its field
     /// in this window, so a late response never overwrites another control's pending edit.
     pub(crate) fn write_mode_change(

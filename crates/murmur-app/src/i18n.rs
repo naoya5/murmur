@@ -538,6 +538,7 @@ pub struct NotesText {
 }
 
 pub struct ModeText {
+    pub shortcut_unavailable: &'static str,
     pub shortcut: &'static str,
     pub shortcut_hint: &'static str,
     pub shortcut_error: &'static str,
@@ -566,6 +567,7 @@ impl Strings {
     pub fn modes(&self) -> ModeText {
         match self.locale {
             Locale::En => ModeText {
+                shortcut_unavailable: "Shortcut unavailable. Edit and save to retry, or choose another key.",
                 shortcut: "Optional shortcut",
                 shortcut_hint: "Type a combination such as Ctrl+Shift+D, or leave empty for manual selection.",
                 shortcut_error: "Couldn't save this shortcut. Release the keys or choose an unused combination.",
@@ -590,6 +592,7 @@ impl Strings {
                 saving: "Saving mode…",
             },
             Locale::Ja => ModeText {
+                shortcut_unavailable: "専用キーを登録できませんでした。編集して保存で再試行するか、別のキーを選んでください。",
                 shortcut: "専用ショートカット（任意）",
                 shortcut_hint: "Ctrl+Shift+D のように文字で入力します。手動で選ぶ場合は空欄のままにします。",
                 shortcut_error: "キーを設定できません。押しているキーを離すか、使用していない組み合わせを選んでください。",
