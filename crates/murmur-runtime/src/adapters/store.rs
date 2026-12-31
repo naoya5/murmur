@@ -794,10 +794,13 @@ impl Store {
     /// Retention: deletes `ok` items created before `cutoff_ms`; returns their audio paths (normally none).
     /// Failed and recovered items keep their audio until the user retries or deletes them.
     pub fn purge_before(&self, cutoff_ms: i64) -> Result<Vec<String>, StoreError> {
+        // Unlike an explicit delete, scheduled retention has nobody to click Retry. Queue the
+        // background purge behind an admitted copy, without holding the SQLite connection;
+        // normal reads/writes stay available while the pasteboard completes.
         let _guard = self
             .dictation_clipboard
-            .try_read()
-            .map_err(|_| StoreError::DictationBusy)?;
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let paths = audio_paths_where(&tx, "status = 'ok' AND created_at < ?1", [cutoff_ms])?;

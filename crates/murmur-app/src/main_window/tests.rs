@@ -3150,10 +3150,17 @@ fn admitted_quick_copy_cannot_be_overtaken_by_erase_or_another_publication() {
             Err(StoreError::DictationBusy)
         ));
         assert!(matches!(store.delete_all(), Err(StoreError::DictationBusy)));
-        assert!(matches!(
-            store.purge_before(i64::MAX),
-            Err(StoreError::DictationBusy)
-        ));
+        let (queued, wait_queued) = sync_channel(1);
+        let retention_app = app.clone();
+        let purge = scope.spawn(move || {
+            queued.send(()).unwrap();
+            murmur_runtime::history::apply_retention(
+                retention_app.store(),
+                murmur_core::settings::HistoryRetention::Days { days: 1 },
+            );
+        });
+        wait_queued.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(store.get("old").unwrap().is_some());
         assert!(
             copy_saved_quick_history(
                 &app,
@@ -3167,8 +3174,10 @@ fn admitted_quick_copy_cannot_be_overtaken_by_erase_or_another_publication() {
         );
         resume.send(()).unwrap();
         assert!(first.join().unwrap().is_ok());
+        purge.join().unwrap();
     });
-    store.delete("old").unwrap();
+    assert!(store.get("old").unwrap().is_none());
+    assert!(store.list("", 8, 0).unwrap().is_empty());
     assert!(
         copy_saved_quick_history(
             &app,
