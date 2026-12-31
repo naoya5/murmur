@@ -1891,6 +1891,25 @@ fn meetings_save_folder_is_only_a_hint_and_can_be_forgotten() {
 }
 
 #[test]
+fn clearing_search_does_not_restore_expired_or_old_epoch_recent_rows() {
+    use murmur_core::meetings::TRANSCRIPT_RETENTION_MS;
+    let mut screen = meetings_screen("stale-recent", true, true, SIZE);
+    let id = seed_meeting(&screen, 5);
+    screen.press("nav-meetings");
+    screen.update(|main| main.meetings_select(Some(id)));
+    let main = &screen.rt.state;
+    let view = main.snapshot().unwrap().meetings.as_ref().unwrap();
+    let snapshot = &view.snapshot;
+    let epoch = snapshot.content_epoch;
+    let started = snapshot.records[0].started_at_ms;
+    let at_boundary = started + TRANSCRIPT_RETENTION_MS as i64;
+    let rows = |e, now| main.library.rows(snapshot, Some(e), now).len();
+    assert_eq!(rows(epoch, at_boundary), 1);
+    assert_eq!(rows(epoch, at_boundary + 1), 0);
+    assert_eq!(rows(epoch.wrapping_add(1), started), 0);
+}
+
+#[test]
 fn delayed_detail_and_full_refresh_cannot_restore_a_previous_selection() {
     let mut screen = meetings_screen("stale-search-jump", true, true, SIZE);
     let a = seed_meeting(&screen, 5);

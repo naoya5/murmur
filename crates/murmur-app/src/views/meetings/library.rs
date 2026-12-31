@@ -126,13 +126,14 @@ impl Library {
         epoch: Option<u64>,
         now: i64,
     ) -> Vec<(&'a Summary, Option<u64>)> {
-        if self.needs_refresh(epoch) {
+        if self.needs_refresh(epoch) || Some(snapshot.content_epoch) != epoch {
             return vec![];
         }
         match &self.results {
             Results::Recent => snapshot
                 .records
                 .iter()
+                .filter(|r| murmur_runtime::meetings::recording_retained_at(r.started_at_ms, now))
                 .map(|record| (record, None))
                 .collect(),
             Results::Matches(hits) => hits
