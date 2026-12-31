@@ -984,7 +984,10 @@ impl Main {
         };
         let _job = task::spawn_blocking(move || {
             let view = views::meeting_view(&services);
-            handle.update(move |main: &mut Main, _tx| main.apply_meetings(view));
+            handle.update(move |main: &mut Main, tx| {
+                main.apply_meetings(view);
+                main.scroll_to_search_match(tx);
+            });
         });
     }
 

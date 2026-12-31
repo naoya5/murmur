@@ -22,6 +22,7 @@ pub struct Library {
     filter: Option<(murmur_core::meetings::MeetingTag, u64)>,
     generation: u64,
     result_epoch: Option<u64>,
+    jump: Option<(String, u32, murmur_core::meetings::TurnId)>,
     results: Results,
     pub full: bool,
     pub(super) show_capture_details: bool,
@@ -50,6 +51,7 @@ impl Library {
     }
 
     pub fn clear_private_forms(&mut self) {
+        self.jump = None;
         self.clear_handoff();
         self.marker_editor.clear();
         self.removal = Default::default();
@@ -177,6 +179,54 @@ impl Library {
 }
 
 impl Main {
+    pub(super) fn select_result(&mut self, id: String, revision: u32, tx: &mut rune::Tx) {
+        let anchor = self
+            .library
+            .turn_matches(&id, revision)
+            .and_then(|m| m.first());
+        self.library.full = false;
+        self.meetings_select(Some(id.clone()));
+        self.library.jump = anchor.map(|(turn, _)| (id, revision, turn));
+        self.scroll_to_search_match(tx);
+    }
+
+    pub(crate) fn scroll_to_search_match(&mut self, tx: &mut rune::Tx) {
+        let Some((id, revision, turn)) = self.library.jump.as_ref() else {
+            return;
+        };
+        if self.tab() != crate::main_window::Tab::Meetings
+            || self.meeting_records_hidden
+            || self.imports.active
+            || self.pending_meeting_removal
+            || self.library.full
+            || self
+                .library
+                .needs_refresh(self.meetings().map(|m| m.content_epoch()))
+        {
+            self.library.jump = None;
+            return;
+        }
+        if self
+            .snapshot()
+            .and_then(|s| s.meetings.as_ref())
+            .is_some_and(|v| {
+                v.snapshot.selected.as_ref() == Some(id)
+                    && v.detail.as_ref().is_some_and(|d| {
+                        d.summary.id == *id
+                            && d.summary.content_revision == *revision
+                            && murmur_runtime::meetings::recording_retained_at(
+                                d.summary.started_at_ms,
+                                chrono::Utc::now().timestamp_millis(),
+                            )
+                            && d.turns.iter().any(|t| t.ordinal == *turn)
+                    })
+            })
+        {
+            tx.scroll_into_view_in("meetings-detail", format!("meetings-turn-{}", turn.0));
+            self.library.jump = None;
+        }
+    }
+
     pub fn search_meetings(&mut self) {
         let filter = self.library.filter.as_ref().map(|(tag, _)| tag.clone());
         self.find_meetings_with_tag(filter);

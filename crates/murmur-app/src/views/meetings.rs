@@ -541,6 +541,7 @@ fn record_row(
     let s = main.t();
     let ja = s.locale.tight();
     let selected = snapshot.selected.as_deref() == Some(record.id.as_str());
+    let revision = record.content_revision;
     let id = record.id.clone();
     let when = format_when(record.started_at_ms, ja);
     let title = record.title.as_deref().unwrap_or(&when);
@@ -612,10 +613,7 @@ fn record_row(
         } else {
             t.fill_hover
         })
-        .on_press(move |main: &mut Main| {
-            main.library.full = false;
-            main.meetings_select(Some(id.clone()));
-        })
+        .on_press_tx(move |main: &mut Main, tx| main.select_result(id.clone(), revision, tx))
         .child(line)
         .child(
             text(caption)
@@ -821,60 +819,59 @@ fn detail_pane(
             main.ask(overlay, ConfirmAction::DeleteMeeting(delete_target.clone()));
         },
     ));
-    let controls = col()
-        .child(handoff::panel(main, t, summary, snapshot.state))
-        .child(tags::editor(main, t, summary))
-        .child(actions)
-        .child(active::review_memo(main, t, &id))
-        .child(markers::review(main, t, detail));
+    let controls = |panel: El| {
+        panel
+            .child(handoff::panel(main, t, summary, snapshot.state))
+            .child(tags::editor(main, t, summary))
+            .child(actions)
+            .child(active::review_memo(main, t, &id))
+            .child(markers::review(main, t, detail))
+    };
     let notes = notes::panel(main, t, detail, view.snapshot.state);
-    let sections = if first.is_some() {
-        [turns, controls, notes]
+    let panel = ui::panel(t).child(
+        row()
+            .key("meetings-detail-head")
+            .w_full()
+            .items_center()
+            .gap(space::S2)
+            .child(
+                text(library::local_time(summary.started_at_ms, "%Y-%m-%d %H:%M"))
+                    .key("meetings-detail-when")
+                    .font(type_::BODY_STRONG)
+                    .color(t.ink)
+                    .grow(1.0),
+            )
+            .child(
+                text(format_duration(summary.duration_ms, s))
+                    .key("meetings-detail-duration")
+                    .font(type_::NUMERIC_SMALL)
+                    .color(t.ink2),
+            )
+            .child(ui::badge(
+                t,
+                "meetings-detail-status",
+                s.meeting_status(summary.state),
+                if summary.state == RecordState::Interrupted {
+                    Tone::Warn
+                } else {
+                    Tone::Ok
+                },
+            )),
+    );
+    let panel = if first.is_some() {
+        controls(panel.child(turns)).child(notes)
     } else if main.library.active() {
-        [controls, turns, notes]
+        controls(panel).child(col().child(turns).child(notes))
     } else {
-        [controls, notes, turns]
+        controls(panel).child(col().child(notes).child(turns))
     };
     col()
-        .key(format!("meetings-detail-{id}-{:?}", first.map(|i| i.0)))
+        .key("meetings-detail")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(rune::ScrollSpec::default())
-        .child(
-            ui::panel(t)
-                .child(
-                    row()
-                        .key("meetings-detail-head")
-                        .w_full()
-                        .items_center()
-                        .gap(space::S2)
-                        .child(
-                            text(library::local_time(summary.started_at_ms, "%Y-%m-%d %H:%M"))
-                                .key("meetings-detail-when")
-                                .font(type_::BODY_STRONG)
-                                .color(t.ink)
-                                .grow(1.0),
-                        )
-                        .child(
-                            text(format_duration(summary.duration_ms, s))
-                                .key("meetings-detail-duration")
-                                .font(type_::NUMERIC_SMALL)
-                                .color(t.ink2),
-                        )
-                        .child(ui::badge(
-                            t,
-                            "meetings-detail-status",
-                            s.meeting_status(summary.state),
-                            if summary.state == RecordState::Interrupted {
-                                Tone::Warn
-                            } else {
-                                Tone::Ok
-                            },
-                        )),
-                )
-                .children(sections),
-        )
+        .child(panel)
 }
 
 #[cfg(test)]

@@ -66,7 +66,8 @@ impl Store {
             while let Some(t) = parts.next()? {
                 if let Some(score) = needle.rank(ref_str(t, 2)?) {
                     let id = TurnId(t.get(0)?);
-                    let frame: u64 = t.get(1)?;
+                    let frame = u64::try_from(t.get::<_, i64>(1)?)
+                        .map_err(|_| StoreError::BadValue("meeting_turns.start_frame"))?;
                     rank = rank.max(Some(score));
                     ordinals.push(id);
                     if best.is_none_or(|(r, f, i): (Rank, u64, TurnId)| {
