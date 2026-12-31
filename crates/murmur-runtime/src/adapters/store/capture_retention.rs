@@ -253,7 +253,7 @@ mod tests {
         let old_reader_count = || {
             db.conn().query_row(
             "SELECT count(*) FROM meetings WHERE state IN ('ready','partial') AND started_at_ms>=?1 AND schema_version=?2",
-            params![NOW-7*DAY,1], |r|r.get::<_,usize>(0)).unwrap()
+            params![NOW-7*DAY,1], |r|r.get::<_,i64>(0)).unwrap()
         };
         assert_eq!(old_reader_count(), 0);
         add(&db, "late", "ready", NOW - DAY);

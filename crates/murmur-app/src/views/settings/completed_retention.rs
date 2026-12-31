@@ -1,5 +1,6 @@
 //! Changing a completed capture policy is always two clicks, never an implicit delete.
-use super::{Main, SettingsTab, Tab, Tokens, space, text as type_, ui};
+use super::{Main, SettingsTab, Tab, Tokens, space, ui};
+use crate::theme::text as type_;
 use murmur_core::meetings::CompletedRetention;
 use murmur_runtime::meetings::RetentionPreview;
 use rune::{El, col, row, text};
