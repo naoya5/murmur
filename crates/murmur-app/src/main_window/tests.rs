@@ -1891,6 +1891,48 @@ fn meetings_save_folder_is_only_a_hint_and_can_be_forgotten() {
 }
 
 #[test]
+fn word_search_opens_its_best_original_turn_in_the_detail_scroller() {
+    let mut screen = meetings_screen("search-anchor", true, true, SIZE);
+    let id = seed_meeting(&screen, 5);
+    let store = screen.services.store();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let mut turns = store.meeting_turns(&id).unwrap();
+    turns[0].text = "ﾊﾟﾈﾙをＡＰＩへ追加".into();
+    turns[1].text = "API パネルの更新です".into();
+    store.delete_meeting(&id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
+    screen.press("nav-meetings");
+    screen.press("meetings-search");
+    screen.rt.ime(Ime::Commit("API パネル".into()));
+    screen.settle();
+    screen.key(Key::Enter);
+    assert!(
+        screen.text().contains("0:02"),
+        "best is the literal second turn"
+    );
+    screen.press("meetings-row-0");
+    let elements = screen.rt.elements();
+    let find = |key| {
+        elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+    };
+    let best = find("meetings-turn-1");
+    let folded = find("meetings-turn-0");
+    assert!(screen.text().contains("API パネルの更新です"));
+    assert!(screen.text().contains("ﾊﾟﾈﾙをＡＰＩへ追加"));
+    assert!(
+        best.rect[1] < folded.rect[1],
+        "best opens before earlier folded turn"
+    );
+    assert!(
+        best.visible[3] > 0.0 && best.visible[3] + 0.5 >= best.rect[3],
+        "matched turn scrolled into view"
+    );
+}
+
+#[test]
 fn meetings_search_uses_the_ime_and_saves_only_after_the_dialog() {
     let mut screen = meetings_screen("library", true, true, SIZE);
     let id = seed_meeting(&screen, 5);

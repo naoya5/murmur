@@ -33,7 +33,7 @@ impl<'a> Query<'a> {
     pub(super) fn rank(&self, text: &str) -> Option<Rank> {
         let folded = fold(text);
         if folded.contains(&self.folded) {
-            Some(if text.contains(self.literal) {
+            Some(if self.has_literal_match(text) {
                 Rank::LiteralPhrase
             } else {
                 Rank::FoldedPhrase
@@ -43,6 +43,31 @@ impl<'a> Query<'a> {
         } else {
             None
         }
+    }
+    // A raw substring that STARTS/ENDS inside a composed kana is not a literal
+    // occurrence, even when a separate position in the same turn matches after folding.
+    fn has_literal_match(&self, text: &str) -> bool {
+        let mut start = 0;
+        while let Some(offset) = text[start..].find(self.literal) {
+            let left = start + offset;
+            let right = left + self.literal.len();
+            let joins = |a: Option<char>, b: Option<char>| match (a, b) {
+                (Some(a), Some(b)) => compose(fold_char(a), fold_char(b)).is_some(),
+                _ => false,
+            };
+            if !joins(
+                text[..left].chars().next_back(),
+                self.literal.chars().next(),
+            ) && !joins(
+                self.folded.chars().next_back(),
+                text[right..].chars().next(),
+            ) {
+                return true;
+            }
+            // Overlapping literal candidates can have different boundaries.
+            start = left + self.literal.chars().next().map_or(1, char::len_utf8);
+        }
+        false
     }
 }
 
@@ -59,13 +84,7 @@ const HALF_KANA: &[char; 63] = &[
 fn fold(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        let c = match c {
-            '！'..='～' => ((c as u32 - 0xfee0) as u8 as char).to_ascii_lowercase(),
-            'ぁ'..='ゖ' | 'ゝ'..='ゞ' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
-            '｡'..='ﾟ' => HALF_KANA[c as usize - 0xff61],
-            '\u{3000}' => ' ',
-            _ => c.to_ascii_lowercase(),
-        };
+        let c = fold_char(c);
         if matches!(c, '\u{3099}' | '\u{309a}')
             && let Some(previous) = out.chars().next_back()
             && let Some(voiced) = compose(previous, c)
@@ -77,6 +96,16 @@ fn fold(text: &str) -> String {
         }
     }
     out
+}
+
+fn fold_char(c: char) -> char {
+    match c {
+        '！'..='～' => ((c as u32 - 0xfee0) as u8 as char).to_ascii_lowercase(),
+        'ぁ'..='ゖ' | 'ゝ'..='ゞ' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
+        '｡'..='ﾟ' => HALF_KANA[c as usize - 0xff61],
+        '\u{3000}' => ' ',
+        _ => c.to_ascii_lowercase(),
+    }
 }
 
 fn compose(c: char, mark: char) -> Option<char> {
@@ -96,6 +125,16 @@ fn compose(c: char, mark: char) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_rank_requires_the_same_occurrence_on_kana_boundaries() {
+        for (q, text) in [("か", "か\u{3099} カ"), ("ﾊ", "ﾊﾟ ハ"), ("ﾞ", "ｶﾞ \u{3099}")]
+        {
+            assert!(Query::new(q).unwrap().rank(text) == Some(Rank::FoldedPhrase));
+        }
+        assert!(Query::new("か").unwrap().rank("か\u{3099} カ か") == Some(Rank::LiteralPhrase));
+        assert!(Query::new("ﾞﾞ").unwrap().rank("ｶﾞﾞﾞ") == Some(Rank::LiteralPhrase));
+    }
 
     #[test]
     fn matching_is_bounded_and_does_not_remove_meaningful_differences() {
