@@ -127,6 +127,7 @@ fn reset_key(settings: &mut Settings, key: SettingKey) {
         SettingKey::Hotkey => settings.hotkey = defaults.hotkey,
         SettingKey::TypingWpmEn => settings.typing_wpm_en = defaults.typing_wpm_en,
         SettingKey::TypingCpmJa => settings.typing_cpm_ja = defaults.typing_cpm_ja,
+        SettingKey::OutputRules => settings.prune_output_rules(),
         SettingKey::DictationModes => settings.dictation_modes = defaults.dictation_modes,
         SettingKey::DictationProfiles => {
             settings.dictation_profiles.clear();

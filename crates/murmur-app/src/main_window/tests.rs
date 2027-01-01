@@ -946,6 +946,7 @@ fn settings_renders_in_both_languages_and_a_toggle_saves() {
 }
 
 mod named_modes;
+mod output_rules;
 
 #[test]
 fn app_profile_settings_add_validate_toggle_and_remove_through_rune() {

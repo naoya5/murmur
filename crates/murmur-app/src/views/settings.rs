@@ -33,6 +33,7 @@ use crate::updater;
 
 mod modes;
 mod profiles;
+pub(crate) mod rules;
 pub(crate) mod search;
 
 /// The value the microphone dropdown uses for "follow the system".
@@ -109,6 +110,7 @@ pub struct State {
     /// The input devices, read on the first look at the Recording tab.
     devices: OnceLock<Vec<InputDevice>>,
     modes: modes::Editor,
+    pub(crate) rules: rules::Editor,
 }
 
 impl Default for State {
@@ -124,6 +126,7 @@ impl Default for State {
             profile_style: Default::default(),
             devices: OnceLock::new(),
             modes: Default::default(),
+            rules: Default::default(),
         }
     }
 }
@@ -141,6 +144,7 @@ impl State {
     pub(crate) fn select_tab(&mut self, tab: SettingsTab) {
         if self.tab != tab {
             self.invalidate_profile_pick();
+            self.rules.close();
             self.tab = tab;
         }
     }
@@ -1144,6 +1148,7 @@ fn output(main: &Main, t: Tokens) -> El {
         .child(ui::group(t, Some(s.settings.text), rows))
         .child(profiles::panel(main, t))
         .child(modes::panel(main, t))
+        .child(rules::panel(main, t))
 }
 
 /// The Privacy tab: how long the history is kept, the permissions, the data folder.
