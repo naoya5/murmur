@@ -1876,14 +1876,16 @@ impl Meetings {
                     if session.mic_control.mode != MicMode::Resuming {
                         return Err(ErrorCode::Shutdown);
                     }
-                    if let Some(cycle) = session.mic_control.handoff.take()
+                    if let Some(cycle) = &session.mic_control.handoff
                         && (cycle.aborted()
+                            || mic.lost()
                             || !healthy
                             || !permitted()
                             || mic.device_id.as_ref() != Some(&cycle.device_id))
                     {
                         // The returned stream is still disarmed. Fence and seal it through the
                         // normal close path before publishing even a manual dictation loan.
+                        session.mic_control.handoff = None;
                         mic.stop_input();
                         let (tx, result) = std::sync::mpsc::channel();
                         session.mic_control.mode = MicMode::Muting;
@@ -1895,7 +1897,9 @@ impl Meetings {
                             .scratch
                             .segment_path(id, Source::Microphone, session.mic_control.index)
                             .map_err(|_| ErrorCode::Storage)?;
-                        session.manifest.clear_mic_reservation();
+                        session
+                            .manifest
+                            .discard_unused_mic(session.mic_control.index)?;
                         let _job = task::spawn_blocking(move || {
                             let mut sealed = mic.stop(SEAL_TIMEOUT);
                             // A disarmed open created this empty exclusive file. Only recycle
@@ -1910,6 +1914,9 @@ impl Meetings {
                             let _ = tx.send(sealed);
                         });
                         return Ok(());
+                    }
+                    if let Some(mut cycle) = session.mic_control.handoff.take() {
+                        cycle.accept_return();
                     }
                     mic.arm();
                     session.mic = Some(mic);
@@ -1928,21 +1935,80 @@ impl Meetings {
         session.mic_control.index = index;
         session.manifest.ended_at_ms = wall_now_ms();
         let checkpoint = session.manifest.clone();
+        let automatic = session
+            .mic_control
+            .handoff
+            .as_ref()
+            .map(handoff::Cycle::fence);
         drop(inner);
         // No device/file is opened without a persisted v2 reservation.
         self.scratch
             .write_manifest(&checkpoint)
             .map_err(|_| ErrorCode::Storage)?;
+        self.enqueue_reserved_mic(id, index, automatic, permitted, open)
+    }
+
+    fn enqueue_reserved_mic(
+        &self,
+        id: &str,
+        index: u16,
+        automatic: Option<Arc<AtomicBool>>,
+        permitted: impl Fn() -> bool,
+        open: impl FnOnce(
+            MeetingMicConfig,
+            Arc<MicLease>,
+            Arc<AtomicBool>,
+        ) -> Result<MeetingMic, ErrorCode>
+        + Send
+        + 'static,
+    ) -> Result<(), ErrorCode> {
         let mut inner = self.lock();
         if !inner.enabled || inner.machine.state() != State::Recording {
             return Ok(());
         }
+        let ready = Source::ALL
+            .iter()
+            .all(|source| inner.machine.source_state(*source) == meetings::SourceState::Ready);
         let Some(session) = inner.session.as_mut().filter(|s| {
-            s.id == id && s.mic_control.mode == MicMode::Resuming && s.mic_control.index == index
+            s.id == id
+                && s.mic_control.mode == MicMode::Resuming
+                && s.mic_control.index == index
+                && s.mic_control.job.is_none()
         }) else {
             return Ok(());
         };
         let lease = session.lease.clone().ok_or(ErrorCode::Busy)?;
+        // Writing the reservation releases the meeting mutex. Revalidate the exact grant,
+        // not merely its mode/index; an opt-out, pause, loss, or mute outranks the old return.
+        if let Some(ref fence) = automatic
+            && (!ready
+                || session.pause.mode != PauseMode::Live
+                || !session.mic_control.handoff_enabled
+                || !session
+                    .mic_control
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|h| h.returned() && Arc::ptr_eq(&h.fence(), fence))
+                || fence.load(Ordering::Acquire)
+                || !permitted()
+                || !session
+                    .mac
+                    .as_ref()
+                    .is_some_and(|m| !m.stalled(session.started_at.elapsed())))
+        {
+            session.mic_control.handoff = None;
+            session.mic_control.mode = MicMode::Muted;
+            session.manifest.discard_unused_mic(index)?;
+            if ready && !lease.allow_dictation() {
+                return Err(ErrorCode::Busy);
+            }
+            let checkpoint = session.manifest.clone();
+            drop(inner);
+            return self
+                .scratch
+                .write_manifest(&checkpoint)
+                .map_err(|_| ErrorCode::Storage);
+        }
         let path = self
             .scratch
             .segment_path(id, Source::Microphone, index)
@@ -1956,7 +2022,7 @@ impl Meetings {
             device: session.mic_control.device.clone(),
             path,
         };
-        let fence = Arc::new(AtomicBool::new(false));
+        let fence = automatic.unwrap_or_default();
         let owner_fence = Arc::clone(&fence);
         let (tx, result) = std::sync::mpsc::channel();
         session.mic_control.job = Some(MicJob::Opening {
@@ -1965,7 +2031,12 @@ impl Meetings {
             result,
         });
         let _job = task::spawn_blocking(move || {
-            let _ = tx.send(open(config, lease, owner_fence));
+            let result = if owner_fence.load(Ordering::Acquire) {
+                Err(ErrorCode::Shutdown)
+            } else {
+                open(config, lease, owner_fence)
+            };
+            let _ = tx.send(result);
         });
         Ok(())
     }

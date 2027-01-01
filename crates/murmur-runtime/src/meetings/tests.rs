@@ -1119,6 +1119,7 @@ fn explicit_mic_mute_resume_acks_closure_and_excludes_pcm_with_absolute_clock() 
             Box::new(|_| {}),
             Arc::clone(&dictation),
             CancelToken::new(),
+            None,
         )
         .unwrap();
         wait_until(|| recorder.first_callback_micros().is_some());
@@ -2713,6 +2714,7 @@ mod auto_handoff {
                 .enable_time()
                 .build()
                 .unwrap();
+            assert_eq!(grant.device_id, "synthetic-input");
             let lease = runtime.block_on(grant.wait()).unwrap();
             assert!(self.arbiter.try_acquire(Holder::Dictation).is_none());
             assert!(self.owner.snapshot().mic_dictation_active);
@@ -2832,6 +2834,90 @@ mod auto_handoff {
             assert_eq!(f.owner.snapshot().mic_mode, Some(MicMode::Muted));
             assert!(!f.owner.snapshot().auto_mic_return_pending);
             assert!(f.owner.lock().session.as_ref().unwrap().mac.is_some());
+        }
+    }
+
+    #[test]
+    fn opt_out_while_reservation_is_persisted_prevents_queueing_a_hardware_open() {
+        let f = Fixture::new();
+        let (lease, guard) = f.close_and_grant();
+        assert!(guard.opened());
+        drop(lease);
+        guard.finished(true);
+        let (index, gate, manifest) = {
+            let mut inner = f.owner.lock();
+            let s = inner.session.as_mut().unwrap();
+            assert!(s.lease.as_ref().unwrap().try_block_dictation());
+            let index = s.manifest.reserve_mic_segment().unwrap();
+            s.mic_control.index = index;
+            s.mic_control.mode = MicMode::Resuming;
+            (
+                index,
+                s.mic_control.handoff.as_ref().unwrap().fence(),
+                s.manifest.clone(),
+            )
+        };
+        // The lock drops to write the reservation; revoke in that exact window.
+        f.owner.scratch.write_manifest(&manifest).unwrap();
+        assert!(f.owner.set_dictation_handoff(&f.id, 1, false));
+        assert!(gate.load(Ordering::Acquire));
+        f.owner
+            .enqueue_reserved_mic(
+                &f.id,
+                index,
+                Some(gate),
+                || true,
+                |_, _, _| panic!("revoked open"),
+            )
+            .unwrap();
+        assert_eq!(f.owner.snapshot().mic_mode, Some(MicMode::Muted));
+        assert!(f.owner.scratch.read(&f.id).unwrap().can_reserve_mic());
+        assert!(
+            !f.owner
+                .scratch
+                .segment_path(&f.id, Source::Microphone, index)
+                .unwrap()
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_revoked_inflight_or_newly_lost_input_never_arms_or_leaks_a_sample() {
+        for lose in [false, true] {
+            let f = Fixture::new();
+            let (lease, guard) = f.close_and_grant();
+            assert!(guard.opened());
+            drop(lease);
+            guard.finished(true);
+            let (send, recv) = std::sync::mpsc::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            f.owner
+                .poll_mic_control_with(&f.id, move |cfg, lease, fence| {
+                    let (mic, input) = synthetic_meeting_mic(cfg.path, lease, fence.clone(), false);
+                    send.send((input, fence)).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(mic)
+                })
+                .unwrap();
+            let (mut input, fence) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            if lose {
+                input.lost.store(true, Ordering::Release);
+            } else {
+                assert!(f.owner.set_mic_muted(&f.id, true));
+                assert!(fence.load(Ordering::Acquire)); // immediately; the ticker hasn't run again.
+            }
+            input.push(&[-0.75; 320], f.origin + 1_000_000_000);
+            resume.send(()).unwrap();
+            wait_until(|| {
+                poll_without_open(&f.owner, &f.id).unwrap();
+                f.owner.snapshot().mic_mode == Some(MicMode::Muted)
+            });
+            let manifest = f.owner.scratch.read(&f.id).unwrap();
+            assert_eq!(manifest.segments(Source::Microphone).count(), 1);
+            assert_eq!(manifest.track(Source::Microphone).frames, 320);
+            let s = f.owner.lock();
+            assert!(s.session.as_ref().unwrap().mic.is_none());
+            assert!(s.session.as_ref().unwrap().mac.is_some());
         }
     }
 

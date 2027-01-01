@@ -201,7 +201,7 @@ impl Drop for CaptureAdmission {
 }
 
 struct PendingCapture {
-    existing_permission_only: bool,
+    required_device_id: Option<String>,
     lease: Arc<MicLease>,
     cancel: CancelToken,
 }
@@ -1073,7 +1073,7 @@ impl Controller {
         let host = self.host.clone();
         let device = settings.microphone.clone();
         task::spawn(async move {
-            let existing_permission_only = grant.is_some();
+            let required_device_id = grant.as_ref().map(|g| g.device_id.clone());
             let lease = match (owner_lease, grant) {
                 (Some(lease), _) => Some(lease),
                 (_, Some(grant)) => grant.wait().await,
@@ -1095,7 +1095,7 @@ impl Controller {
                 spool_path,
                 tap,
                 PendingCapture {
-                    existing_permission_only,
+                    required_device_id,
                     lease: owner_lease,
                     cancel: capture_cancel,
                 },
@@ -2340,11 +2340,12 @@ async fn open_microphone(
         return Err(CaptureError::DeviceError);
     }
     // The debug WAV device is a file, not the microphone: no permission is involved.
-    let wav_device =
-        cfg!(debug_assertions) && device.as_deref().is_some_and(|d| d.starts_with("wav:"));
+    let wav_device = cfg!(debug_assertions)
+        && owner.required_device_id.is_none()
+        && device.as_deref().is_some_and(|d| d.starts_with("wav:"));
     let permission = match macos::microphone_permission() {
         _ if wav_device => Permission::Granted,
-        Permission::NotDetermined if !owner.existing_permission_only => {
+        Permission::NotDetermined if owner.required_device_id.is_none() => {
             tokio::time::timeout(PERMISSION_PROMPT_TIMEOUT, macos::request_microphone())
                 .await
                 .unwrap_or(Permission::NotDetermined)
@@ -2371,7 +2372,13 @@ async fn open_microphone(
     };
     let open_cancel = owner.cancel.clone();
     let job = task::spawn_blocking(move || {
-        Recorder::start_with_lease(cfg, on_event, owner.lease, owner.cancel)
+        Recorder::start_with_lease(
+            cfg,
+            on_event,
+            owner.lease,
+            owner.cancel,
+            owner.required_device_id,
+        )
     });
     match tokio::time::timeout(OPEN_TIMEOUT + Duration::from_millis(500), job).await {
         Ok(Ok(Ok(recorder))) => Ok(recorder),

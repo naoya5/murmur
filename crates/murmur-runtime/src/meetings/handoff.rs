@@ -3,7 +3,7 @@
 //! a return; the meeting ticker still has to validate the sources and arm the original input.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use murmur_core::ports::CancelToken;
@@ -19,10 +19,12 @@ const ABORT: u8 = 3;
 struct Signal {
     state: AtomicU8,
     admission: CancelToken,
+    return_fence: Arc<AtomicBool>,
 }
 
 impl Signal {
     fn abort(&self) {
+        self.return_fence.store(true, Ordering::Release);
         if self.state.swap(ABORT, Ordering::AcqRel) == WAITING {
             // The original gesture or the meeting disappeared before the open was accepted.
             self.admission.cancel();
@@ -65,12 +67,15 @@ impl Drop for ReturnGuard {
     }
 }
 
-pub(crate) struct Grant(oneshot::Receiver<Arc<MicLease>>);
+pub(crate) struct Grant {
+    grant: oneshot::Receiver<Arc<MicLease>>,
+    pub(crate) device_id: String,
+}
 
 impl Grant {
     pub(crate) async fn wait(self) -> Option<Arc<MicLease>> {
         // A slow close must not unexpectedly start recording long after a key press.
-        tokio::time::timeout(Duration::from_secs(2), self.0)
+        tokio::time::timeout(Duration::from_secs(2), self.grant)
             .await
             .ok()?
             .ok()
@@ -81,6 +86,7 @@ pub(super) struct Cycle {
     signal: Arc<Signal>,
     grant: Option<oneshot::Sender<Arc<MicLease>>>,
     pub(super) device_id: String,
+    accepted_return: bool,
 }
 
 impl Cycle {
@@ -88,15 +94,20 @@ impl Cycle {
         let signal = Arc::new(Signal {
             state: AtomicU8::new(WAITING),
             admission,
+            return_fence: Arc::new(AtomicBool::new(false)),
         });
         let (tx, rx) = oneshot::channel();
         (
             Self {
                 signal: signal.clone(),
                 grant: Some(tx),
+                device_id: device_id.clone(),
+                accepted_return: false,
+            },
+            Grant {
+                grant: rx,
                 device_id,
             },
-            Grant(rx),
             ReturnGuard(signal),
         )
     }
@@ -116,6 +127,14 @@ impl Cycle {
         self.signal.state.load(Ordering::Acquire) == RETURN
     }
 
+    pub(super) fn fence(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.signal.return_fence)
+    }
+
+    pub(super) fn accept_return(&mut self) {
+        self.accepted_return = true;
+    }
+
     pub(super) fn aborted(&self) -> bool {
         self.signal.state.load(Ordering::Acquire) == ABORT
     }
@@ -127,7 +146,9 @@ impl Cycle {
 
 impl Drop for Cycle {
     fn drop(&mut self) {
-        self.abort();
+        if !self.accepted_return {
+            self.abort();
+        }
     }
 }
 

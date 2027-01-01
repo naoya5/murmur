@@ -194,7 +194,7 @@ impl Recorder {
             None,
             CancelToken::new(),
             OPEN_TIMEOUT,
-            owner_main,
+            |d, s, t, tx| owner_main(d, None, s, t, tx),
         )
     }
 
@@ -205,8 +205,16 @@ impl Recorder {
         on_event: Box<dyn Fn(AudioEvent) + Send + Sync>,
         lease: Arc<MicLease>,
         cancel: CancelToken,
+        required_id: Option<String>,
     ) -> Result<Recorder, AudioError> {
-        Self::start_inner(cfg, on_event, Some(lease), cancel, OPEN_TIMEOUT, owner_main)
+        Self::start_inner(
+            cfg,
+            on_event,
+            Some(lease),
+            cancel,
+            OPEN_TIMEOUT,
+            move |d, s, t, tx| owner_main(d, required_id.as_deref(), s, t, tx),
+        )
     }
 
     fn start_inner(
@@ -344,9 +352,9 @@ impl Recorder {
         // Wake it at once: its poll interval would otherwise add up to `CONVERTER_POLL` to the
         // stop-to-paste latency.
         self.stop_converter();
-        let pcm = finish_converter(&self.shared, &self.converter_done, CLOSE_TIMEOUT)?;
+        let (pcm, drained) = finish_converter(&self.shared, &self.converter_done, CLOSE_TIMEOUT)?;
         let duration_ms = pcm.len() as u64 * 1000 / u64::from(TARGET_RATE);
-        let healthy = closed && !self.shared.failed.load(Ordering::Acquire);
+        let healthy = closed && drained && !self.shared.failed.load(Ordering::Acquire);
         Ok((
             CapturedAudio {
                 pcm,
@@ -378,16 +386,20 @@ fn finish_converter(
     shared: &Shared,
     done: &mpsc::Receiver<Result<(), AudioError>>,
     timeout: Duration,
-) -> Result<Vec<f32>, AudioError> {
-    match done.recv_timeout(timeout) {
-        Ok(result) => result?,
+) -> Result<(Vec<f32>, bool), AudioError> {
+    let drained = match done.recv_timeout(timeout) {
+        Ok(result) => {
+            result?;
+            true
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             tracing::warn!("audio converter did not stop in time; using captured audio");
+            false
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             return Err(AudioError::Device("audio converter thread ended".into()));
         }
-    }
+    };
     let mut captured = shared
         .pcm
         .lock()
@@ -397,7 +409,7 @@ fn finish_converter(
     // after its own lock, and every later append finds the buffer gone.
     shared.fenced.store(true, Ordering::Release);
     drop(captured);
-    Ok(stopped)
+    Ok((stopped, drained))
 }
 
 impl Drop for Recorder {
@@ -459,6 +471,7 @@ fn cancelled_open() -> AudioError {
 
 fn owner_main(
     device: Option<String>,
+    required_id: Option<&str>,
     shared: &Arc<Shared>,
     started: Instant,
     open_tx: &mpsc::Sender<Result<Opened, AudioError>>,
@@ -468,11 +481,13 @@ fn owner_main(
         return;
     }
     #[cfg(debug_assertions)]
-    if let Some(path) = device.as_deref().and_then(|d| d.strip_prefix("wav:")) {
+    if required_id.is_none()
+        && let Some(path) = device.as_deref().and_then(|d| d.strip_prefix("wav:"))
+    {
         wav_source_main(Path::new(path), shared, started, open_tx);
         return;
     }
-    match open_device(device.as_deref(), shared, started) {
+    match open_device(device.as_deref(), required_id, shared, started) {
         Ok((stream, opened)) => {
             if shared.owner_stopped() {
                 let _ = open_tx.send(Err(cancelled_open()));
@@ -512,6 +527,7 @@ fn select_device(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device, 
 
 fn open_device(
     name: Option<&str>,
+    required_id: Option<&str>,
     shared: &Arc<Shared>,
     started: Instant,
 ) -> Result<(Stream, Opened), AudioError> {
@@ -519,7 +535,16 @@ fn open_device(
         return Err(cancelled_open());
     }
     let host = cpal::default_host();
-    let device = select_device(&host, name)?;
+    let device = if let Some(id) = required_id {
+        // A one-gesture loan is for the physical input just released, not a name or
+        // whatever the default becomes while the meeting owner is closing.
+        let selected = select_meeting_device(&host, name)?;
+        let actual = selected.id().ok().map(|id| id.to_string());
+        require_same_input(id, actual.as_deref())?;
+        selected
+    } else {
+        select_device(&host, name)?
+    };
     let supported = device.default_input_config().map_err(|e| device_err(&e))?;
     let format = supported.sample_format();
     let rate = supported.sample_rate();
@@ -560,6 +585,12 @@ fn open_device(
     }
     .map_err(|e| device_err(&e))?;
     if shared.owner_stopped() {
+        return Err(cancelled_open());
+    }
+    if required_id.is_some()
+        && crate::platform::macos::microphone_permission()
+            != crate::platform::macos::Permission::Granted
+    {
         return Err(cancelled_open());
     }
     stream.play().map_err(|e| device_err(&e))?;
@@ -1445,6 +1476,14 @@ fn select_meeting_device(
     )
 }
 
+fn require_same_input(expected: &str, actual: Option<&str>) -> Result<(), AudioError> {
+    if !expected.is_empty() && actual == Some(expected) {
+        Ok(())
+    } else {
+        Err(AudioError::NoDevice)
+    }
+}
+
 fn unique_meeting_input<T>(mut matching: impl Iterator<Item = T>) -> Result<T, AudioError> {
     let selected = matching.next().ok_or(AudioError::NoDevice)?;
     if matching.next().is_some() {
@@ -1534,6 +1573,13 @@ fn meeting_mic_owner(
     // Device calls can return after the caller's open timeout. Do not start a stream
     // when an already observed timeout cancelled its owner.
     if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
+    if required_id.is_some()
+        && crate::platform::macos::microphone_permission()
+            != crate::platform::macos::Permission::Granted
+    {
+        let _ = open_tx.send(Err(cancelled_open()));
         return;
     }
     if let Err(error) = stream.play() {
@@ -1646,6 +1692,7 @@ fn build_meeting_stream(
 /// acknowledgment as a live capture, without opening any OS audio device.
 #[cfg(test)]
 pub(crate) struct SyntheticMeetingInput {
+    pub(crate) lost: Arc<AtomicBool>,
     producer: crate::adapters::track::Producer,
     stop_owner: Arc<AtomicBool>,
     armed: Arc<AtomicBool>,
@@ -1684,12 +1731,13 @@ pub(crate) fn synthetic_meeting_mic(
             }
         })
     });
+    let lost = Arc::new(AtomicBool::new(false));
     let mic = MeetingMic {
         stop_owner: Arc::clone(&stop_owner),
         armed: Arc::clone(&armed),
         configured_device: None,
         device_id: Some("synthetic-input".into()),
-        lost: Arc::default(),
+        lost: Arc::clone(&lost),
         owner: Some(owner),
         owner_done,
         track: Some(track),
@@ -1699,6 +1747,7 @@ pub(crate) fn synthetic_meeting_mic(
     (
         mic,
         SyntheticMeetingInput {
+            lost,
             producer,
             stop_owner,
             armed,
@@ -1709,6 +1758,17 @@ pub(crate) fn synthetic_meeting_mic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loaned_input_identity_is_not_a_name_or_default_substitute() {
+        assert!(require_same_input("uid-A", Some("uid-A")).is_ok());
+        for changed in [Some("uid-B"), Some(""), None] {
+            assert!(matches!(
+                require_same_input("uid-A", changed),
+                Err(AudioError::NoDevice)
+            ));
+        }
+        assert!(require_same_input("", Some("")).is_err());
+    }
     #[cfg(debug_assertions)]
     use std::sync::Mutex;
 
@@ -1938,7 +1998,8 @@ mod tests {
         });
         entered.recv_timeout(Duration::from_secs(3)).unwrap();
         let started = Instant::now();
-        let pcm = finish_converter(&shared, &done, Duration::from_millis(20)).unwrap();
+        let (pcm, drained) = finish_converter(&shared, &done, Duration::from_millis(20)).unwrap();
+        assert!(!drained);
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(pcm, vec![0.25; 1600]);
         assert!(shared.pcm.lock().unwrap().is_none());
