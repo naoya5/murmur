@@ -934,6 +934,7 @@ impl Main {
         }
         self.library.clear_chapters();
         self.close_imports();
+        self.settings_ui.agent_setup.close();
         self.confirm = None;
         self.toasts.clear();
         tx.settle();
@@ -1049,6 +1050,7 @@ impl Main {
         tx.settle();
         self.library.clear_chapters();
         self.close_imports();
+        self.settings_ui.agent_setup.close();
         self.confirm = None;
         self.toasts.clear();
         self.quick_history.begin();

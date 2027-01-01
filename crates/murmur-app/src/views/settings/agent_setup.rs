@@ -84,6 +84,7 @@ fn snippet(client: usize, helper: &str) -> Option<String> {
 
 fn visible(m: &Main) -> bool {
     m.tab() == Tab::Settings
+        && m.settings().onboarding_completed
         && m.settings_ui.tab() == SettingsTab::Recording
         && !m.settings_ui.search.open
         && m.confirm().is_none()
@@ -223,8 +224,13 @@ pub(super) fn view(m: &Main, t: Tokens) -> El {
             &CLIENTS,
             client,
             setup.checking,
-            |m: &mut Main, idx| {
-                if visible(m) && m.settings_ui.agent_setup.open && CLIENTS.get(idx).is_some() {
+            move |m: &mut Main, idx| {
+                if visible(m)
+                    && m.settings_ui.agent_setup.open
+                    && !m.settings_ui.agent_setup.checking
+                    && m.settings_ui.agent_setup.epoch == epoch
+                    && CLIENTS.get(idx).is_some()
+                {
                     let setup = &mut m.settings_ui.agent_setup;
                     if setup.client != idx {
                         setup.epoch = setup.epoch.wrapping_add(1);

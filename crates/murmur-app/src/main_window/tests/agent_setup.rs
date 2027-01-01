@@ -91,6 +91,14 @@ fn read_only_setup_renders_copies_exact_preview_and_rechecks_published_grant() {
     screen.press("settings-agent-setup");
     screen.update(prior_visit);
     assert_eq!(screen.rt.state.settings_ui.agent_setup.clipboard.len(), 4);
+    let behind_private_editor = deferred_publication(&screen.rt.state);
+    screen.update_tx(|m, tx| {
+        assert!(m.load_development_prompt("fixture".to_owned(), Language::En, tx, false));
+    });
+    screen.update(Main::close_development_prompt);
+    screen.press("settings-agent-setup");
+    screen.update(behind_private_editor);
+    assert_eq!(screen.rt.state.settings_ui.agent_setup.clipboard.len(), 4);
     let before_revoke = deferred_publication(&screen.rt.state);
     // Change the actual runtime grant before the window has processed its notification.
     settings_apply::edit(&SilentHost, &screen.services, None, |s| {
