@@ -1119,6 +1119,8 @@ fn explicit_mic_mute_resume_acks_closure_and_excludes_pcm_with_absolute_clock() 
             Box::new(|_| {}),
             Arc::clone(&dictation),
             CancelToken::new(),
+            None,
+            None,
         )
         .unwrap();
         wait_until(|| recorder.first_callback_micros().is_some());
@@ -1633,6 +1635,157 @@ fn toggling_the_experiment_fences_delayed_permission_and_notice_delivery() {
 }
 
 #[test]
+fn japanese_search_ranks_originals_and_anchors_only_visible_retained_turns() {
+    use murmur_core::meetings::{MeetingTag, TurnId};
+    let root = temp_root("ja-search");
+    let (meetings, store) = coordinator(&root, true);
+    meetings.set_enabled(true);
+    let now = wall_now_ms();
+    let tag = MeetingTag::parse("demo").unwrap();
+    let cutoff = library::cutoff(now);
+    let rows = [
+        (
+            "literal",
+            now - 3000,
+            RecordState::Partial,
+            vec!["ｶﾞｲﾄﾞをapiに", "API ガイドです。"],
+        ),
+        (
+            "folded",
+            now - 2000,
+            RecordState::Ready,
+            vec!["ＡＰＩ　がいど"],
+        ),
+        ("words", now, RecordState::Ready, vec!["ｶﾞｲﾄﾞのAPI。"]),
+        ("split", now, RecordState::Ready, vec!["ガイド", "API"]),
+        (
+            "expired",
+            cutoff - 1,
+            RecordState::Ready,
+            vec!["API ガイド"],
+        ),
+        (
+            "unfinished",
+            now,
+            RecordState::Interrupted,
+            vec!["API ガイド"],
+        ),
+    ];
+    for (id, at, state, words) in rows {
+        let mut row = finished_row_for(&manifest(&uuid::Uuid::new_v4().to_string(), at, 160_000));
+        row.id = id.to_owned();
+        row.state = state;
+        let turns: Vec<_> = words
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| TurnRow {
+                ordinal: TurnId(i as u32),
+                ..turn(
+                    Source::MacAudio,
+                    i as u64 * 16000,
+                    (i as u64 + 1) * 16000,
+                    text,
+                )
+            })
+            .collect();
+        store.insert_meeting(&row, &turns).unwrap();
+    }
+    let query = "API ガイド";
+    let hits = meetings.search(query).unwrap();
+    let ids: Vec<_> = hits.iter().map(|h| h.record.id.as_str()).collect();
+    assert_eq!(ids, ["literal", "folded", "words"]);
+    let best = &hits[0];
+    assert_eq!(best.location.first(), Some((TurnId(1), 16000)));
+    assert!(best.location.includes(TurnId(0)) && best.location.includes(TurnId(1)));
+    let original = meetings.detail("literal").unwrap().unwrap().turns;
+    assert_eq!(original[0].text, "ｶﾞｲﾄﾞをapiに");
+    assert_eq!(original[1].source, Source::MacAudio);
+    assert!(
+        store
+            .change_recording_tag("words", 0, &[], &tag, true, cutoff)
+            .unwrap()
+    );
+    let tagged = meetings.search_in_tag(query, Some(&tag)).unwrap();
+    assert_eq!(tagged.len(), 1);
+    assert_eq!(tagged[0].record.id, "words");
+    assert!(
+        store
+            .remove_meeting_turns_under_gate("literal", 0, &[TurnId(1)], cutoff)
+            .unwrap()
+    );
+    let next = meetings.search(query).unwrap();
+    let changed = next.iter().find(|h| h.record.id == "literal").unwrap();
+    assert!(changed.record.content_revision > best.record.content_revision);
+    assert!(!changed.location.includes(TurnId(1)));
+    assert_eq!(changed.location.first(), Some((TurnId(0), 0)));
+    assert!(store.delete_meeting("words").unwrap());
+    assert!(
+        meetings
+            .search_in_tag(query, Some(&tag))
+            .unwrap()
+            .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn normalized_search_and_tags_follow_the_confirmed_capture_retention() {
+    use murmur_core::meetings::{CompletedRetention, MeetingTag, TurnId};
+    let root = temp_root("search-retention-integration");
+    let (m, store) = coordinator(&root, true);
+    m.set_enabled(true);
+    let change = m
+        .preview_completed_retention(CompletedRetention::Thirty)
+        .unwrap();
+    assert!(m.apply_completed_retention(&change).unwrap());
+    let now = wall_now_ms();
+    let id = uuid::Uuid::new_v4().to_string();
+    let capture = manifest(&id, now - 9 * 86_400_000, 160_000);
+    let row = finished_row_for(&capture);
+    let original = "ＡＰＩ　ﾊﾟﾈﾙを追加";
+    let turn = turn(Source::Microphone, 0, 16_000, original);
+    store.insert_meeting(&row, &[turn]).unwrap();
+    m.reload();
+    let tag = MeetingTag::parse("integration").unwrap();
+    assert!(
+        store
+            .change_recording_tag(
+                &id,
+                0,
+                &[],
+                &tag,
+                true,
+                CompletedRetention::Thirty.cutoff(now)
+            )
+            .unwrap()
+    );
+    let hits = m.search_in_tag("API パネル", Some(&tag)).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.id, id);
+    assert_eq!(hits[0].location.first(), Some((TurnId(0), 0)));
+    assert_eq!(m.detail(&id).unwrap().unwrap().turns[0].text, original);
+    assert_eq!(m.filter_recording_tag(&tag).unwrap().len(), 1);
+    let epoch = m.content_epoch();
+    let shorten = m
+        .preview_completed_retention(CompletedRetention::One)
+        .unwrap();
+    assert_eq!(shorten.count(), 1);
+    assert!(m.apply_completed_retention(&shorten).unwrap());
+    assert_ne!(m.content_epoch(), epoch);
+    assert!(m.search("API パネル").unwrap().is_empty());
+    assert!(
+        m.search_in_tag("API パネル", Some(&tag))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(m.filter_recording_tag(&tag).unwrap().is_empty());
+    assert!(m.detail(&id).unwrap().is_none());
+    assert!(!m.snapshot().records.iter().any(|r| r.id == id));
+    assert!(store.meeting(&id).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn meetings_search_is_literal_and_finds_matches_older_than_the_recent_list() {
     let root = temp_root("library");
     let (meetings, store) = coordinator(&root, true);
@@ -1667,9 +1820,24 @@ fn meetings_search_is_literal_and_finds_matches_older_than_the_recent_list() {
     assert!(meetings.snapshot().records.iter().all(|r| r.id != row.id));
     let hits = meetings.search(" 公開日 ").unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].first_frame, Some(16_000));
-    assert_eq!(meetings.search("%_").unwrap()[0].first_frame, Some(64_000));
-    assert_eq!(meetings.search("REVIEW").unwrap()[0].first_frame, None);
+    assert_eq!(
+        hits[0].location.first().map(|(_, frame)| frame),
+        Some(16_000)
+    );
+    assert_eq!(
+        meetings.search("%_").unwrap()[0]
+            .location
+            .first()
+            .map(|(_, frame)| frame),
+        Some(64_000)
+    );
+    assert_eq!(
+        meetings.search("REVIEW").unwrap()[0]
+            .location
+            .first()
+            .map(|(_, frame)| frame),
+        None
+    );
     let date = local_datetime(oldest.started_at_ms);
     assert!(
         meetings
@@ -2655,4 +2823,558 @@ fn retry_admission_rejects_a_draft_deleted_during_scratch_read() {
     assert!(store.write_meeting(&finalized, &[], &[], true).is_err());
     assert!(store.meeting(&row.id).unwrap().is_none());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn changing_completed_policy_revokes_pending_outputs_but_never_an_existing_file() {
+    use meetings::CompletedRetention;
+    let root = temp_root("retention-publication");
+    let (m, store) = coordinator(&root, true);
+    m.set_enabled(true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let capture = manifest(&id, wall_now_ms() - 2 * 86_400_000, 160_000);
+    let turn = turn(Source::Microphone, 0, 16000, "retention fixture");
+    store
+        .insert_meeting_with_markers(&finished_row_for(&capture), &[turn], &[10])
+        .unwrap();
+    m.reload();
+    m.select(Some(id.clone()));
+    let p = m
+        .preview_completed_retention(CompletedRetention::One)
+        .unwrap();
+    assert_eq!(p.count(), 1);
+    let earlier = root.join("already-exported.md");
+    m.export_markdown(&id, true, &earlier).unwrap();
+    let earlier_bytes = std::fs::read(&earlier).unwrap();
+    let epoch = m.content_epoch();
+    assert!(m.apply_completed_retention(&p).unwrap());
+    assert_ne!(m.content_epoch(), epoch);
+    assert!(m.detail(&id).unwrap().is_none());
+    assert!(m.search("fixture").unwrap().is_empty());
+    let mut published = false;
+    assert!(
+        m.publish(&id, 0, false, || published = true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!published);
+    assert_eq!(
+        m.export_selected_revision(&id, 0, true, ExportFormat::Markdown, &root.join("stale.md")),
+        Err(ExportError::Unavailable)
+    );
+    assert!(!root.join("stale.md").exists());
+    assert_eq!(std::fs::read(&earlier).unwrap(), earlier_bytes);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn crash_after_retention_commit_does_not_resurrect_completed_scratch_as_interrupted() {
+    use meetings::CompletedRetention;
+    let root = temp_root("retention-scratch-fence");
+    let (_, store) = coordinator(&root, true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let now = wall_now_ms();
+    let id = uuid::Uuid::new_v4().to_string();
+    // The capture started >1 day ago but ended <24h ago, so its orphan draft would be retryable.
+    let capture = draft(&scratch, &id, now - 86_400_001, 160_000);
+    store
+        .insert_meeting(
+            &finished_row_for(&capture),
+            &[turn(Source::Microphone, 0, 16000, "fixture")],
+        )
+        .unwrap();
+    let p = store
+        .preview_retention(CompletedRetention::One, now)
+        .unwrap();
+    assert!(store.apply_retention(&p, now).unwrap());
+    assert!(
+        scratch.read(&id).is_ok(),
+        "simulate death between SQLite commit and filesystem cleanup"
+    );
+    scan_drafts(&store, &scratch, now);
+    assert!(store.meeting(&id).unwrap().is_none());
+    assert!(scratch.read(&id).is_err());
+    assert!(!store.meeting_ids().unwrap().contains(&id));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explicit_outline_is_revision_bound_and_never_releases_a_replacement_job() {
+    use chapters::Error;
+    use murmur_core::ports::Generated;
+    let root = temp_root("chapter-scope");
+    let (meetings, store) = coordinator(&root, true);
+    let row = finished_row_for(&manifest(
+        &uuid::Uuid::new_v4().to_string(),
+        wall_now_ms(),
+        64_000,
+    ));
+    let a = turn(Source::Microphone, 0, 12_000, "議題を確認。");
+    let mut b = turn(Source::MacAudio, 16_000, 48_000, "次は予算。");
+    b.ordinal = meetings::TurnId(1);
+    let turns = [a, b];
+    store.insert_meeting(&row, &turns).unwrap();
+    meetings.set_enabled(true);
+    meetings.select(Some(row.id.clone()));
+    let epoch = meetings.content_epoch();
+    let start = || meetings.begin_chapters(&row.id, 0, epoch);
+    let reply = || Generated {
+        text: "1:1\n2:1".into(),
+        truncated: false,
+    };
+    let stale = start().unwrap();
+    assert!(start().is_none());
+    assert!(meetings.begin_notes(&row.id).is_none());
+    meetings.select(None);
+    meetings.select(Some(row.id.clone()));
+    let fresh = start().unwrap();
+    assert_eq!(
+        stale.run_using(|_, _| panic!("cancelled before inference")),
+        Err(Error::Changed)
+    );
+    assert!(start().is_none());
+    let chapters = fresh.run_using(|_, _| Ok(reply())).unwrap();
+    assert_eq!(
+        (chapters.len(), chapters[1].turn, chapters[1].start_ms),
+        (2, turns[1].ordinal, 1000)
+    );
+    assert!(store.meeting_notes(&row.id, &turns).unwrap().is_none());
+    assert_eq!(store.meeting_turns(&row.id).unwrap(), turns);
+
+    // A removal while the model responds must reject all of its output.
+    let job = start().unwrap();
+    assert_eq!(
+        job.run_using(|_, _| {
+            assert!(
+                meetings
+                    .remove_turns(&row.id, 0, &[turns[0].ordinal])
+                    .unwrap()
+            );
+            Ok(reply())
+        }),
+        Err(Error::Changed)
+    );
+    assert!(start().is_none());
+    assert_eq!(
+        meetings
+            .begin_chapters(&row.id, 0, meetings.content_epoch())
+            .unwrap()
+            .run_using(|_, _| panic!("stale revision")),
+        Err(Error::Changed)
+    );
+    let removed = meetings
+        .begin_chapters(&row.id, 1, meetings.content_epoch())
+        .unwrap();
+    assert!(meetings.delete(&row.id));
+    assert_eq!(
+        removed.run_using(|_, _| panic!("deleted")),
+        Err(Error::Changed)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn expired_outline_never_sends_even_a_single_turn_to_the_model() {
+    let root = temp_root("chapter-expiry");
+    let (m, store) = coordinator(&root, true);
+    m.set_enabled(true);
+    let row = finished_row_for(&manifest(
+        "expired",
+        library::cutoff(wall_now_ms()) - 1000,
+        32_000,
+    ));
+    store
+        .insert_meeting(&row, &[turn(Source::Microphone, 0, 16_000, "private")])
+        .unwrap();
+    m.select(Some(row.id.clone()));
+    let job = m.begin_chapters(&row.id, 0, m.content_epoch()).unwrap();
+    assert_eq!(
+        job.run_using(|_, _| panic!("expired")),
+        Err(chapters::Error::Changed)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn chapters_honor_thirty_days_and_reject_model_response_after_shortening() {
+    use chapters::Error;
+    use murmur_core::{meetings::CompletedRetention, ports::Generated};
+    let root = temp_root("chapter-retention-integration");
+    let (m, store) = coordinator(&root, true);
+    m.set_enabled(true);
+    let p = m
+        .preview_completed_retention(CompletedRetention::Thirty)
+        .unwrap();
+    assert!(m.apply_completed_retention(&p).unwrap());
+    let row = finished_row_for(&manifest(
+        &uuid::Uuid::new_v4().to_string(),
+        wall_now_ms() - 9 * 86_400_000,
+        64_000,
+    ));
+    store
+        .insert_meeting(&row, &[turn(Source::Microphone, 0, 16_000, "ＡＰＩ　ﾊﾟﾈﾙ")])
+        .unwrap();
+    m.reload();
+    m.select(Some(row.id.clone()));
+    assert_eq!(m.search("API パネル").unwrap().len(), 1);
+    let p = m.begin_chapters(&row.id, 0, m.content_epoch()).unwrap();
+    let response = || Generated {
+        text: "1:1".into(),
+        truncated: false,
+    };
+    let outline = p.run_using(|_, _| Ok(response())).unwrap();
+    assert_eq!(outline[0].turn, meetings::TurnId(0));
+    let job = m.begin_chapters(&row.id, 0, m.content_epoch()).unwrap();
+    assert_eq!(
+        job.run_using(|_, _| {
+            let shorten = m
+                .preview_completed_retention(CompletedRetention::One)
+                .unwrap();
+            assert_eq!(shorten.count(), 1);
+            assert!(m.apply_completed_retention(&shorten).unwrap());
+            Ok(response())
+        }),
+        Err(Error::Changed)
+    );
+    assert!(m.search("API パネル").unwrap().is_empty());
+    assert!(m.detail(&row.id).unwrap().is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+mod auto_handoff {
+    use super::*;
+    use crate::adapters::audio::{SyntheticMeetingInput, synthetic_meeting_mic};
+    use crate::adapters::system_audio::{SyntheticSystemInput, synthetic_system_audio};
+    use crate::mic_lease::MicArbiter;
+
+    struct Fixture {
+        owner: Arc<Meetings>,
+        id: String,
+        arbiter: Arc<MicArbiter>,
+        mic: SyntheticMeetingInput,
+        mac: SyntheticSystemInput,
+        origin: u64,
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = temp_root("auto-handoff");
+            let (owner, id, arbiter, mut mic, origin) = mic_control_fixture(&root);
+            let (tap, mut mac) = synthetic_system_audio(
+                owner.scratch.track_path(&id, Source::MacAudio),
+                Arc::default(),
+                true,
+                true,
+            );
+            owner.lock().session.as_mut().unwrap().mac = Some(tap);
+            mic.push(&[0.25; 320], origin);
+            mac.push(&[0.5; 320], origin);
+            assert!(owner.begin_dictation_handoff(CancelToken::new()).is_none());
+            assert!(owner.set_dictation_handoff(&id, 0, true));
+            Self {
+                owner,
+                id,
+                arbiter,
+                mic,
+                mac,
+                origin,
+                root,
+            }
+        }
+
+        fn close_and_grant(&self) -> (Arc<MicLease>, handoff::ReturnGuard) {
+            let (grant, guard) = self
+                .owner
+                .begin_dictation_handoff(CancelToken::new())
+                .unwrap();
+            assert!(self.arbiter.try_acquire(Holder::Dictation).is_none());
+            wait_until(|| {
+                poll_without_open(&self.owner, &self.id).unwrap();
+                self.owner.snapshot().mic_mode == Some(MicMode::Muted)
+            });
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            assert_eq!(grant.device_id, "synthetic-input");
+            let lease = runtime.block_on(grant.wait()).unwrap();
+            assert!(self.arbiter.try_acquire(Holder::Dictation).is_none());
+            assert!(self.owner.snapshot().mic_dictation_active);
+            (lease, guard)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Some(s) = self.owner.lock().session.take() {
+                drop(s);
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn clean_close_returns_only_to_the_original_mic_and_mac_playback_never_stops() {
+        let mut f = Fixture::new();
+        let (lease, guard) = f.close_and_grant();
+        assert!(guard.opened());
+        assert!(
+            f.owner
+                .begin_dictation_handoff(CancelToken::new())
+                .is_none()
+        );
+        let during = f.origin + 1_000_000_000;
+        f.mic.push(&[-0.75; 320], during);
+        f.mac.push(&[0.5; 320], during);
+        assert_eq!(
+            f.owner
+                .scratch
+                .read(&f.id)
+                .unwrap()
+                .track(Source::Microphone)
+                .frames,
+            320
+        );
+        drop(lease);
+        // No public lending between a normal dictation stop and the ticketed return.
+        assert!(f.arbiter.try_acquire(Holder::Dictation).is_none());
+        guard.finished(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        f.owner
+            .poll_mic_control_with(&f.id, move |cfg, lease, fence| {
+                assert_eq!(cfg.required_device_id.as_deref(), Some("synthetic-input"));
+                let (mic, input) = synthetic_meeting_mic(cfg.path, lease, fence, false);
+                tx.send(input).unwrap();
+                Ok(mic)
+            })
+            .unwrap();
+        let mut next = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        next.push(&[-0.75; 320], during);
+        wait_until(|| {
+            poll_without_open(&f.owner, &f.id).unwrap();
+            f.owner.lock().session.as_ref().unwrap().mic.is_some()
+        });
+        next.push(&[0.25; 320], during + 1_000_000_000);
+        f.mac.push(&[0.5; 320], during + 1_000_000_000);
+        let mut n = 0;
+        wait_until(|| {
+            f.owner.check_sources(&f.id, &mut n).unwrap();
+            f.owner.snapshot().mic_mode == Some(MicMode::Recording)
+        });
+        let session = f.owner.lock().session.take().unwrap();
+        let FinishOutcome::Sealed { manifest } = seal_session(&f.owner.scratch, session, None)
+        else {
+            panic!("not sealed")
+        };
+        let segments: Vec<_> = manifest.segments(Source::Microphone).collect();
+        assert_eq!(segments.len(), 2);
+        for segment in segments {
+            let pcm = f
+                .owner
+                .scratch
+                .read_segment_frames(&f.id, &segment, 0, 320)
+                .unwrap();
+            assert_eq!(pcm.len(), 320);
+            assert!(pcm.iter().all(|s| *s >= 0.0));
+        }
+        assert_eq!(manifest.track(Source::MacAudio).frames, 960);
+    }
+
+    #[test]
+    fn cancellation_permission_loss_and_changed_consent_do_not_reopen() {
+        for reason in [
+            "cancel",
+            "failed-close",
+            "permission",
+            "mute",
+            "pause",
+            "revoke",
+        ] {
+            let f = Fixture::new();
+            let (lease, guard) = f.close_and_grant();
+            assert!(guard.opened());
+            match reason {
+                "revoke" => {
+                    assert!(!f.owner.set_dictation_handoff("other", 1, false));
+                    assert!(f.owner.set_dictation_handoff(&f.id, 1, false));
+                    assert!(!f.owner.set_dictation_handoff(&f.id, 0, true));
+                }
+                "mute" => assert!(f.owner.set_mic_muted(&f.id, true)),
+                "pause" => assert!(!f.owner.set_paused(&f.id, 0, true)),
+                "cancel" => guard.abort(),
+                _ => {}
+            }
+            drop(lease);
+            guard.finished(reason != "failed-close");
+            f.owner
+                .poll_mic_checked(
+                    &f.id,
+                    || reason != "permission",
+                    |_, _, _| panic!("unexpected reopen"),
+                )
+                .unwrap();
+            assert_eq!(f.owner.snapshot().mic_mode, Some(MicMode::Muted));
+            assert!(!f.owner.snapshot().auto_mic_return_pending);
+            assert!(f.owner.lock().session.as_ref().unwrap().mac.is_some());
+        }
+    }
+
+    #[test]
+    fn opt_out_while_reservation_is_persisted_prevents_queueing_a_hardware_open() {
+        let f = Fixture::new();
+        let (lease, guard) = f.close_and_grant();
+        assert!(guard.opened());
+        drop(lease);
+        guard.finished(true);
+        let (index, gate, manifest) = {
+            let mut inner = f.owner.lock();
+            let s = inner.session.as_mut().unwrap();
+            assert!(s.lease.as_ref().unwrap().try_block_dictation());
+            let index = s.manifest.reserve_mic_segment().unwrap();
+            s.mic_control.index = index;
+            s.mic_control.mode = MicMode::Resuming;
+            (
+                index,
+                s.mic_control.handoff.as_ref().unwrap().fence(),
+                s.manifest.clone(),
+            )
+        };
+        // The lock drops to write the reservation; revoke in that exact window.
+        f.owner.scratch.write_manifest(&manifest).unwrap();
+        assert!(f.owner.set_dictation_handoff(&f.id, 1, false));
+        assert!(gate.load(Ordering::Acquire));
+        f.owner
+            .enqueue_reserved_mic(
+                &f.id,
+                index,
+                Some(gate),
+                || true,
+                |_, _, _| panic!("revoked open"),
+            )
+            .unwrap();
+        assert_eq!(f.owner.snapshot().mic_mode, Some(MicMode::Muted));
+        assert!(f.owner.scratch.read(&f.id).unwrap().can_reserve_mic());
+        assert!(
+            !f.owner
+                .scratch
+                .segment_path(&f.id, Source::Microphone, index)
+                .unwrap()
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_revoked_inflight_or_newly_lost_input_never_arms_or_leaks_a_sample() {
+        for lose in [false, true] {
+            let f = Fixture::new();
+            let (lease, guard) = f.close_and_grant();
+            assert!(guard.opened());
+            drop(lease);
+            guard.finished(true);
+            let (send, recv) = std::sync::mpsc::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            f.owner
+                .poll_mic_control_with(&f.id, move |cfg, lease, fence| {
+                    let (mic, input) = synthetic_meeting_mic(cfg.path, lease, fence.clone(), false);
+                    send.send((input, fence)).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(mic)
+                })
+                .unwrap();
+            let (mut input, fence) = recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            if lose {
+                input.lost.store(true, Ordering::Release);
+            } else {
+                assert!(f.owner.set_mic_muted(&f.id, true));
+                assert!(fence.load(Ordering::Acquire)); // immediately; the ticker hasn't run again.
+            }
+            input.push(&[-0.75; 320], f.origin + 1_000_000_000);
+            resume.send(()).unwrap();
+            wait_until(|| {
+                poll_without_open(&f.owner, &f.id).unwrap();
+                f.owner.snapshot().mic_mode == Some(MicMode::Muted)
+            });
+            let manifest = f.owner.scratch.read(&f.id).unwrap();
+            assert_eq!(manifest.segments(Source::Microphone).count(), 1);
+            assert_eq!(manifest.track(Source::Microphone).frames, 320);
+            let s = f.owner.lock();
+            assert!(s.session.as_ref().unwrap().mic.is_none());
+            assert!(s.session.as_ref().unwrap().mac.is_some());
+        }
+    }
+
+    #[test]
+    fn loss_after_arm_before_the_first_prefix_keeps_the_mac_tap_recording() {
+        let mut f = Fixture::new();
+        let (lease, guard) = f.close_and_grant();
+        assert!(guard.opened());
+        drop(lease);
+        guard.finished(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        f.owner
+            .poll_mic_control_with(&f.id, move |cfg, lease, fence| {
+                let (mic, input) = synthetic_meeting_mic(cfg.path, lease, fence, false);
+                tx.send(input).unwrap();
+                Ok(mic)
+            })
+            .unwrap();
+        let input = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        wait_until(|| {
+            poll_without_open(&f.owner, &f.id).unwrap();
+            f.owner.lock().session.as_ref().unwrap().mic.is_some()
+        });
+        input.lost.store(true, Ordering::Release);
+        assert!(!f.owner.check_sources(&f.id, &mut 0).unwrap());
+        assert_eq!(f.owner.snapshot().state, State::Recording);
+        assert_eq!(f.owner.snapshot().mic_mode, Some(MicMode::Muted));
+        assert!(!f.owner.snapshot().mic_control_ready);
+        assert!(!f.owner.snapshot().dictation_handoff_enabled);
+        f.mac.push(&[0.5; 320], f.origin + 1_000_000_000);
+        let s = f.owner.lock().session.take().unwrap();
+        let FinishOutcome::Sealed { manifest } = seal_session(&f.owner.scratch, s, None) else {
+            panic!("playback interrupted")
+        };
+        assert_eq!(manifest.track(Source::MacAudio).frames, 640);
+    }
+
+    #[test]
+    fn key_released_while_waiting_never_receives_a_loan() {
+        let f = Fixture::new();
+        let token = CancelToken::new();
+        let (grant, guard) = f.owner.begin_dictation_handoff(token.clone()).unwrap();
+        drop(guard);
+        assert!(token.is_cancelled());
+        wait_until(|| {
+            poll_without_open(&f.owner, &f.id).unwrap();
+            f.owner.snapshot().mic_mode == Some(MicMode::Muted)
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        assert!(runtime.block_on(grant.wait()).is_none());
+        assert!(!f.owner.snapshot().mic_dictation_active);
+    }
+
+    #[test]
+    fn lost_route_during_automatic_return_keeps_playback_without_retrying() {
+        let f = Fixture::new();
+        let (lease, guard) = f.close_and_grant();
+        assert!(guard.opened());
+        drop(lease);
+        guard.finished(true);
+        f.owner
+            .poll_mic_control_with(&f.id, |_, _, _| Err(ErrorCode::MicrophoneUnavailable))
+            .unwrap();
+        wait_until(|| {
+            poll_without_open(&f.owner, &f.id).unwrap();
+            !f.owner.snapshot().auto_mic_return_pending
+        });
+        let s = f.owner.snapshot();
+        assert_eq!(s.state, State::Recording);
+        assert!(!s.mic_control_ready);
+        assert!(f.owner.lock().session.as_ref().unwrap().mac.is_some());
+        assert!(f.arbiter.try_acquire(Holder::Dictation).is_none());
+    }
 }

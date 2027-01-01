@@ -124,9 +124,11 @@ fn reset_invalid_fields(mut settings: Settings) -> Settings {
 fn reset_key(settings: &mut Settings, key: SettingKey) {
     let defaults = Settings::default();
     match key {
+        SettingKey::BackupMicrophone => settings.backup_microphone = None,
         SettingKey::Hotkey => settings.hotkey = defaults.hotkey,
         SettingKey::TypingWpmEn => settings.typing_wpm_en = defaults.typing_wpm_en,
         SettingKey::TypingCpmJa => settings.typing_cpm_ja = defaults.typing_cpm_ja,
+        SettingKey::OutputRules => settings.prune_output_rules(),
         SettingKey::DictationModes => settings.dictation_modes = defaults.dictation_modes,
         SettingKey::DictationProfiles => {
             settings.dictation_profiles.clear();
@@ -199,6 +201,30 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn invalid_backup_disables_only_the_fallback_and_keeps_the_explicit_primary() {
+        let dir = temp_dir("invalid-backup-route");
+        let path = dir.join("settings.json");
+        for bad in [
+            r#"{"primary_id":"incomplete"}"#,
+            r#"["a","b","c","d"]"#,
+            r#""not a route""#,
+            r#"{"primary_name":"USB","primary_id":"same","backup_name":"spare","backup_id":"same"}"#,
+        ] {
+            fs::write(
+                &path,
+                format!(r#"{{"microphone":"USB","auto_paste":false,"backup_microphone":{bad}}}"#),
+            )
+            .unwrap();
+            let loaded = load(&path);
+            assert!(!loaded.recovered);
+            assert_eq!(loaded.settings.microphone.as_deref(), Some("USB"));
+            assert!(!loaded.settings.auto_paste);
+            assert!(loaded.settings.backup_microphone.is_none());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

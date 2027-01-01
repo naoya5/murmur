@@ -945,7 +945,54 @@ fn settings_renders_in_both_languages_and_a_toggle_saves() {
     assert!(screen.has("settings-refine-lists"), "and its plans appear");
 }
 
+#[test]
+fn recording_screen_pins_backup_uids_and_changing_primary_withdraws_them() {
+    use murmur_runtime::adapters::audio::InputDevice;
+    let settings = Settings {
+        onboarding_completed: true,
+        microphone: Some("USB".into()),
+        ui_language: UiLanguage::En,
+        ..Default::default()
+    };
+    let mut screen = Screen::sized("backup-mic-settings", settings, &[], (1100.0, 1800.0));
+    screen.update(|m| {
+        m.settings_ui.device_fixture = Some(vec![
+            InputDevice {
+                name: "USB".into(),
+                is_default: false,
+                route_id: Some("usb-1".into()),
+            },
+            InputDevice {
+                name: "Internal".into(),
+                is_default: true,
+                route_id: Some("built-in".into()),
+            },
+            InputDevice {
+                name: "Ambiguous".into(),
+                is_default: false,
+                route_id: None,
+            },
+        ])
+    });
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("settings-backup-microphone-dropdown-trigger");
+    assert!(!screen.has("option-2")); // only the distinct, identifiable backup is offered
+    screen.press("option-1");
+    let stored = screen.services.settings();
+    let pair = stored.backup_microphone.as_ref().unwrap();
+    assert_eq!((&*pair.primary_id, &*pair.backup_id), ("usb-1", "built-in"));
+    screen.update(|m| m.settings_ui.device_fixture = Some(vec![]));
+    assert!(screen.text().contains("USB (Unavailable)"));
+    assert!(screen.text().contains("Internal (Unavailable)"));
+    screen.press("settings-microphone-dropdown-trigger");
+    screen.press("option-0"); // explicitly follow the system; the old pair is revoked
+    assert!(screen.services.settings().backup_microphone.is_none());
+    assert!(screen.services.settings().microphone.is_none());
+}
+
 mod named_modes;
+mod output_rules;
 
 #[test]
 fn app_profile_settings_add_validate_toggle_and_remove_through_rune() {
@@ -1577,6 +1624,33 @@ fn a_saved_meeting_lists_its_turns_and_copies_them() {
 }
 
 #[test]
+fn preview_cancel_and_confirm_completed_retention_in_recording_settings() {
+    use murmur_core::meetings::CompletedRetention;
+    let mut screen = meetings_screen("retention-settings", true, false, (1100., 2000.));
+    let id = seed_meeting(&screen, 2 * 24 * 60);
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("segment-1 day");
+    assert!(screen.has("meeting-retention-preview"));
+    assert!(screen.text().contains("expire now: 1"));
+    assert!(screen.services.store().meeting(&id).unwrap().is_some());
+    screen.press("meeting-retention-cancel");
+    assert!(!screen.has("meeting-retention-confirm"));
+    assert_eq!(
+        screen.services.store().completed_retention(),
+        CompletedRetention::Seven
+    );
+    screen.press("segment-1 day");
+    screen.press("meeting-retention-confirm");
+    assert_eq!(
+        screen.services.store().completed_retention(),
+        CompletedRetention::One
+    );
+    assert!(screen.services.store().meeting(&id).unwrap().is_none());
+    assert!(!screen.services.settings().meetings_agent_access);
+}
+
+#[test]
 fn cli_access_is_separate_and_disabling_meetings_revokes_it() {
     let mut screen = meetings_screen("agent-access", true, true, (980.0, 1_600.0));
     screen.press("nav-settings");
@@ -1887,6 +1961,171 @@ fn meetings_save_folder_is_only_a_hint_and_can_be_forgotten() {
     assert!(
         elsewhere.exists(),
         "forgetting never deletes exported copies"
+    );
+}
+
+#[test]
+fn clearing_search_does_not_restore_expired_or_old_epoch_recent_rows() {
+    use murmur_core::meetings::TRANSCRIPT_RETENTION_MS;
+    let mut screen = meetings_screen("stale-recent", true, true, SIZE);
+    let id = seed_meeting(&screen, 5);
+    screen.press("nav-meetings");
+    screen.update(|main| main.meetings_select(Some(id)));
+    let main = &screen.rt.state;
+    let view = main.snapshot().unwrap().meetings.as_ref().unwrap();
+    let snapshot = &view.snapshot;
+    let epoch = snapshot.content_epoch;
+    let started = snapshot.records[0].started_at_ms;
+    let at_boundary = started + TRANSCRIPT_RETENTION_MS as i64;
+    let rows = |e, now| main.library.rows(snapshot, Some(e), now).len();
+    assert_eq!(rows(epoch, at_boundary), 1);
+    assert_eq!(rows(epoch, at_boundary + 1), 0);
+    assert_eq!(rows(epoch.wrapping_add(1), started), 0);
+}
+
+#[test]
+fn delayed_detail_and_full_refresh_cannot_restore_a_previous_selection() {
+    let mut screen = meetings_screen("stale-search-jump", true, true, SIZE);
+    let a = seed_meeting(&screen, 5);
+    let b = seed_meeting(&screen, 3);
+    screen.press("nav-meetings");
+    screen.update(|main| main.meetings_select(Some(a.clone())));
+    let stale = screen.rt.state.snapshot().unwrap().clone();
+    screen.update(|main| main.meetings_select(Some(b.clone())));
+    let current = |m: &Main| {
+        m.snapshot()
+            .unwrap()
+            .meetings
+            .as_ref()
+            .unwrap()
+            .detail
+            .as_ref()
+            .unwrap()
+            .summary
+            .id
+            .clone()
+    };
+    let recent = screen
+        .rt
+        .state
+        .snapshot()
+        .unwrap()
+        .meetings
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        stale.meetings.as_ref().unwrap().snapshot.content_epoch,
+        recent.snapshot.content_epoch
+    );
+    assert_eq!(current(&screen.rt.state), b);
+    screen.update(|main| main.apply_meetings(stale.meetings.clone()));
+    assert_eq!(current(&screen.rt.state), b);
+    screen.update(|main| main.apply(stale));
+    assert_eq!(current(&screen.rt.state), b);
+}
+
+#[test]
+fn extended_retention_search_anchor_cannot_reappear_after_confirmed_shortening() {
+    use murmur_core::meetings::{CompletedRetention, TurnId};
+    let mut screen = meetings_screen("retention-search-anchor", true, true, SIZE);
+    let meetings = screen.services.meetings().unwrap().clone();
+    let change = meetings
+        .preview_completed_retention(CompletedRetention::Thirty)
+        .unwrap();
+    assert!(meetings.apply_completed_retention(&change).unwrap());
+
+    let id = seed_meeting(&screen, 9 * 24 * 60);
+    let store = screen.services.store();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let mut turns = store.meeting_turns(&id).unwrap();
+    turns[0].text = "ＡＰＩ　ﾊﾟﾈﾙを追加".into();
+    turns[1].text = "他の項目の確認".into();
+    store.delete_meeting(&id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
+    meetings.reload();
+    let hits = meetings.search("API パネル").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.id, id);
+    assert_eq!(hits[0].location.first(), Some((TurnId(0), 0)));
+
+    screen.press("nav-meetings");
+    screen.press("meetings-search");
+    screen.rt.ime(Ime::Commit("API パネル".into()));
+    screen.settle();
+    screen.key(Key::Enter);
+    screen.press("meetings-row-0");
+    assert!(screen.text().contains("ＡＰＩ　ﾊﾟﾈﾙを追加"));
+    let stale = screen.rt.state.snapshot().unwrap().clone();
+    let old_epoch = stale.meetings.as_ref().unwrap().snapshot.content_epoch;
+    let shorten = meetings
+        .preview_completed_retention(CompletedRetention::One)
+        .unwrap();
+    assert_eq!(shorten.count(), 1);
+    assert!(meetings.apply_completed_retention(&shorten).unwrap());
+    assert_ne!(meetings.content_epoch(), old_epoch);
+    assert!(meetings.search("API パネル").unwrap().is_empty());
+    assert!(meetings.detail(&id).unwrap().is_none());
+    // Before even the next refresh, old match/recent data must not be drawn.
+    let old = &stale.meetings.as_ref().unwrap().snapshot;
+    assert!(
+        screen
+            .rt
+            .state
+            .library
+            .rows(
+                old,
+                Some(meetings.content_epoch()),
+                chrono::Utc::now().timestamp_millis()
+            )
+            .is_empty()
+    );
+    screen.update(|main| main.apply_meetings(stale.meetings.clone()));
+    screen.update(|main| main.apply(stale));
+    screen.update(Main::meetings_changed);
+    screen.update_tx(Main::scroll_to_search_match);
+    assert!(!screen.text().contains("ＡＰＩ　ﾊﾟﾈﾙを追加"));
+    assert!(!screen.has("meetings-copy"));
+}
+
+#[test]
+fn word_search_opens_its_best_original_turn_in_the_detail_scroller() {
+    let mut screen = meetings_screen("search-anchor", true, true, SIZE);
+    let id = seed_meeting(&screen, 5);
+    let store = screen.services.store();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let mut turns = store.meeting_turns(&id).unwrap();
+    turns[0].text = "ﾊﾟﾈﾙをＡＰＩへ追加".into();
+    turns[1].text = "API パネルの更新です".into();
+    store.delete_meeting(&id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
+    screen.press("nav-meetings");
+    screen.press("meetings-search");
+    screen.rt.ime(Ime::Commit("API パネル".into()));
+    screen.settle();
+    screen.key(Key::Enter);
+    assert!(
+        screen.text().contains("0:02"),
+        "best is the literal second turn"
+    );
+    screen.press("meetings-row-0");
+    let elements = screen.rt.elements();
+    let find = |key| {
+        elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+    };
+    let best = find("meetings-turn-1");
+    let folded = find("meetings-turn-0");
+    assert!(screen.text().contains("API パネルの更新です"));
+    assert!(screen.text().contains("ﾊﾟﾈﾙをＡＰＩへ追加"));
+    assert!(
+        best.rect[1] < folded.rect[1],
+        "best opens before earlier folded turn"
+    );
+    assert!(
+        best.visible[3] > 0.0 && best.visible[3] + 0.5 >= best.rect[3],
+        "matched turn scrolled into view"
     );
 }
 
@@ -2954,7 +3193,7 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
         (720.0, 480.0),
     );
     screen.services.store().insert(&inputs[3]).unwrap();
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(!screen.has("quick-history-picker"));
     let enabled = Settings {
         quick_history_enabled: true,
@@ -2966,13 +3205,13 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
     let idle = pill.clone();
     pill.view = murmur_core::session::PillView::Delivering;
     screen.services.set_pill_state(pill);
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(
         !screen.has("quick-history-picker"),
         "do not divert an in-flight paste"
     );
     screen.services.set_pill_state(idle);
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.has("nav-history"), "do not expose the prior screen");
     assert!(screen.text().contains("processed fixture"));
@@ -2987,10 +3226,62 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
     screen.key(Key::Escape);
     screen.settle();
     assert!(!screen.has("quick-history-picker"));
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     screen.update(|main| main.apply_published_settings(&settings));
     assert!(!screen.has("quick-history-picker"));
+}
+
+#[test]
+fn quick_history_searches_older_originals_and_respects_date_deletion_and_keyboard_choice() {
+    let settings = Settings {
+        onboarding_completed: true,
+        quick_history_enabled: true,
+        history_retention: murmur_core::settings::HistoryRetention::Days { days: 30 },
+        ..Settings::default()
+    };
+    let mut inputs: Vec<_> = (0..9)
+        .map(|i| row(&format!("r{i}"), i, &format!("Recent {i}")))
+        .collect();
+    inputs.push(TranscriptRow {
+        raw_text: Some("試験%_old".into()),
+        ..row("older", 2900, "older processed")
+    });
+    inputs.push(TranscriptRow {
+        raw_text: Some("試験%_new".into()),
+        ..row("newer", 1800, "newer processed")
+    });
+    let mut screen = Screen::sized("searchable-picker", settings, &inputs, (720.0, 480.0));
+    screen.update_tx(Main::load_quick_history);
+    assert!(!screen.text().contains("older processed"));
+    screen.press("quick-history-next");
+    assert!(screen.text().contains("older processed"));
+    screen.press("quick-history-prev");
+    assert!(!screen.text().contains("older processed"));
+    screen.press("quick-history-search");
+    screen.rt.ime(Ime::Commit("試験%_".into()));
+    screen.settle();
+    assert!(screen.text().contains("older processed"));
+    assert!(!screen.text().contains("Recent 0"));
+    screen.key(Key::Down);
+    screen.press("quick-history-original");
+    assert!(screen.text().contains("試験%_old"));
+    screen.press("quick-history-day");
+    assert!(!screen.has("quick-history-copy"));
+    screen.press("quick-history-week");
+    assert!(screen.text().contains("older processed"));
+    screen.services.store().delete("older").unwrap();
+    screen.update(|_| ());
+    assert!(
+        !screen.text().contains("older processed"),
+        "do not render stale rows"
+    );
+    screen.update(Main::reconcile_quick_history);
+    assert!(screen.text().contains("newer processed"));
+    assert!(!screen.text().contains("older processed"));
+    screen.services.store().delete_all().unwrap();
+    screen.update(Main::reconcile_quick_history);
+    assert!(!screen.has("quick-history-copy"));
 }
 
 #[test]
@@ -3021,12 +3312,14 @@ fn quick_history_copy_resolves_current_row_and_checks_secure_input_again() {
         evals.set(eval + 1);
         eval == 1
     };
-    let f = |id, version| copy_saved_quick_history(&screen.services, id, version, || false, copy);
+    let f =
+        |id, version| copy_saved_quick_history(&screen.services, id, version, None, || false, copy);
     assert!(
         copy_saved_quick_history(
             &screen.services,
             "recent",
             Version::Original,
+            None,
             deny_second,
             copy
         )
@@ -3044,6 +3337,100 @@ fn quick_history_copy_resolves_current_row_and_checks_secure_input_again() {
 }
 
 #[test]
+fn admitted_quick_copy_cannot_be_overtaken_by_erase_or_another_publication() {
+    use crate::views::quick_history::Version;
+    use murmur_runtime::adapters::store::StoreError;
+    use std::sync::mpsc::sync_channel;
+    let settings = Settings {
+        onboarding_completed: true,
+        quick_history_enabled: true,
+        history_retention: murmur_core::settings::HistoryRetention::Forever,
+        ..Default::default()
+    };
+    let screen = Screen::new(
+        "ordered-picker-copy",
+        settings,
+        &[row("old", 2000, "fixture")],
+    );
+    let app = screen.services.clone();
+    let store = app.store();
+    assert!(
+        copy_saved_quick_history(
+            &app,
+            "old",
+            Version::Processed,
+            Some(1),
+            || false,
+            |_| Ok(())
+        )
+        .is_err()
+    );
+    let (inside, wait_inside) = sync_channel(1);
+    let (resume, wait_resume) = sync_channel(1);
+    let publisher = app.clone();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            copy_saved_quick_history(
+                &publisher,
+                "old",
+                Version::Processed,
+                None,
+                || false,
+                |_| {
+                    inside.send(()).unwrap();
+                    wait_resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                },
+            )
+        });
+        wait_inside.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            store.delete("old"),
+            Err(StoreError::DictationBusy)
+        ));
+        assert!(matches!(store.delete_all(), Err(StoreError::DictationBusy)));
+        let (queued, wait_queued) = sync_channel(1);
+        let retention_app = app.clone();
+        let purge = scope.spawn(move || {
+            queued.send(()).unwrap();
+            murmur_runtime::history::apply_retention(
+                retention_app.store(),
+                murmur_core::settings::HistoryRetention::Days { days: 1 },
+            );
+        });
+        wait_queued.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(store.get("old").unwrap().is_some());
+        assert!(
+            copy_saved_quick_history(
+                &app,
+                "old",
+                Version::Processed,
+                None,
+                || false,
+                |_| panic!("no second publish while first is in flight")
+            )
+            .is_err()
+        );
+        resume.send(()).unwrap();
+        assert!(first.join().unwrap().is_ok());
+        purge.join().unwrap();
+    });
+    assert!(store.get("old").unwrap().is_none());
+    assert!(store.list("", 8, 0).unwrap().is_empty());
+    assert!(
+        copy_saved_quick_history(
+            &app,
+            "old",
+            Version::Processed,
+            None,
+            || false,
+            |_| panic!("no publish after erase")
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn private_meeting_return_supersedes_the_quick_history_picker() {
     let mut screen = meetings_screen("integrated-meeting-return", true, false, SIZE);
     let mut settings = screen.services.settings().as_ref().clone();
@@ -3052,7 +3439,7 @@ fn private_meeting_return_supersedes_the_quick_history_picker() {
     screen.update(|main| main.apply_published_settings(&settings));
     screen.press("nav-meetings");
     assert!(screen.rt.state.showing_meetings());
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.rt.state.showing_meetings());
     screen.update_tx(Main::open_private_meetings);
@@ -3615,9 +4002,9 @@ fn real_import_rune_wav_m4a_consent_error_cancellation_and_delete() {
         let mut settings = (*screen.services.settings()).clone();
         settings.quick_history_enabled = true;
         screen.services.replace_settings(settings.clone());
-        screen.update(|main| {
+        screen.update_tx(|main, tx| {
             main.apply_published_settings(&settings);
-            main.load_quick_history();
+            main.load_quick_history(tx);
         });
         screen.settle();
         assert!(screen.has("quick-history-picker"));
@@ -3823,4 +4210,382 @@ fn import_library_pages_allow_older_record_read_and_delete() {
             .len(),
         50
     );
+}
+
+#[test]
+fn quick_history_replaces_a_meeting_or_a_closed_prompt_on_the_first_frame() {
+    for from_meeting in [true, false] {
+        let mut screen = meetings_screen("private-editor-switch", true, false, SIZE);
+        let settings = Settings {
+            quick_history_enabled: true,
+            ..(*screen.services.settings()).clone()
+        };
+        screen.services.replace_settings(settings.clone());
+        screen.update(|main| main.apply_published_settings(&settings));
+        if from_meeting {
+            seed_meeting(&screen, 2);
+            screen.press("nav-meetings");
+            screen.press("meetings-row-0");
+            assert!(screen.text().contains("the local side"));
+        } else {
+            screen.update_tx(|main, tx| {
+                assert!(main.load_development_prompt(
+                    "private original fixture".into(),
+                    Language::En,
+                    tx,
+                    false
+                ));
+            });
+            screen.press("development-prompt-field-0");
+            screen.rt.ime(Ime::Commit("private edited fixture".into()));
+            screen.settle();
+            assert!(screen.text().contains("private original fixture"));
+            assert_eq!(
+                screen.rt.state.development_prompt_field(0).text,
+                "private edited fixture"
+            );
+        }
+        if !from_meeting {
+            screen.update(Main::close_development_prompt);
+            let dismissed = screen.text();
+            assert!(!dismissed.contains("private original fixture"));
+            assert!(!dismissed.contains("private edited fixture"));
+        }
+        screen.update_tx(Main::load_quick_history);
+        assert!(screen.has("quick-history-picker"));
+        let first = screen.text();
+        assert!(
+            !first.contains("the local side"),
+            "meeting transcript must not exit into picker"
+        );
+        assert!(
+            !first.contains("private original fixture"),
+            "original must not exit into picker"
+        );
+        assert!(
+            !first.contains("private edited fixture"),
+            "edit must not exit into picker"
+        );
+    }
+}
+
+#[test]
+fn settings_find_does_not_steal_a_development_draft_or_discard_a_retention_preview() {
+    let mut screen = meetings_screen("settings-behind-draft", true, false, (1100., 2000.));
+    let id = seed_meeting(&screen, 2 * 24 * 60);
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("segment-1 day");
+    assert!(screen.has("meeting-retention-preview"));
+    screen.update_tx(|main, tx| {
+        assert!(main.load_development_prompt("fixture".into(), Language::En, tx, false));
+    });
+    screen.press("development-prompt-field-0");
+    screen.rt.key(KeyEvent {
+        key: Key::Command('k'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    screen.settle();
+    screen.rt.ime(Ime::Commit("focused".into()));
+    screen.rt.frame(0.);
+    assert_eq!(screen.rt.state.development_prompt_field(0).text, "focused");
+    screen.key(Key::Escape);
+    screen.settle();
+    assert!(!screen.has("development-prompt-picker"));
+    assert!(!screen.has("settings-search-input"));
+    assert!(screen.has("meeting-retention-confirm"));
+    assert!(screen.services.store().meeting(&id).unwrap().is_some());
+}
+
+#[test]
+fn development_prompt_ui_preserves_original_and_requires_explicit_copy() {
+    use murmur_core::{Language, settings::UiLanguage};
+    for (ui_language, language, original, purpose, expected) in [
+        (
+            UiLanguage::Ja,
+            Language::Ja,
+            "foo::bar を確認する。\n--dry-run",
+            "正確性",
+            "## 目的\n正確性\n\n## 発話原文（変更なし）\nfoo::bar を確認する。\n--dry-run",
+        ),
+        (
+            UiLanguage::En,
+            Language::En,
+            "Check foo::bar.\n--dry-run",
+            "Correctness",
+            "## Purpose\nCorrectness\n\n## Original dictation (unchanged)\nCheck foo::bar.\n--dry-run",
+        ),
+    ] {
+        let mut screen = Screen::sized(
+            "development-prompt",
+            Settings {
+                onboarding_completed: true,
+                ui_language,
+                ..Settings::default()
+            },
+            &[],
+            (720.0, 560.0),
+        );
+        screen.update_tx(|main, tx| {
+            assert!(!main.load_development_prompt(original.to_owned(), language, tx, true))
+        });
+        assert!(!screen.has("development-prompt-picker"));
+        screen.update_tx(|main, tx| {
+            assert!(main.load_development_prompt(original.to_owned(), language, tx, false))
+        });
+        assert!(screen.has("development-prompt-picker"));
+        assert!(screen.has("development-prompt-copy"));
+        assert!(!screen.has("nav-history"));
+        assert!(screen.text().contains("foo::bar"));
+        screen.press("development-prompt-field-0");
+        if language == Language::Ja {
+            screen.rt.ime(Ime::Commit(purpose.to_owned()));
+            screen.rt.frame(0.0);
+        } else {
+            for ch in purpose.chars() {
+                screen.key(Key::Text(ch.to_string()));
+            }
+        }
+        assert_eq!(screen.rt.state.development_prompt_field(0).text, purpose);
+        screen.update_tx(|main, tx| {
+            assert!(!main.load_development_prompt("another recording".into(), language, tx, false))
+        });
+        screen.update(|main| {
+            main.copy_development_prompt_with(|| true, |_| panic!("secure input must block copy"))
+        });
+        assert!(screen.has("development-prompt-picker"));
+        screen.update(|main| {
+            main.copy_development_prompt_with(
+                || false,
+                |body| {
+                    assert_eq!(body, expected);
+                    Ok(())
+                },
+            )
+        });
+        assert!(!screen.has("development-prompt-picker"));
+        screen.update_tx(|main, tx| {
+            assert!(main.load_development_prompt(original.to_owned(), language, tx, false))
+        });
+        screen.press("development-prompt-close");
+        screen.settle();
+        assert!(!screen.has("development-prompt-picker"));
+        screen.update_tx(|main, tx| {
+            assert!(main.load_development_prompt(original.to_owned(), language, tx, false))
+        });
+        screen.update_tx(|main, tx| main.quick_history_focus(false, tx));
+        assert!(!screen.has("development-prompt-picker"));
+        screen.update(|main| {
+            main.copy_development_prompt_with(|| false, |_| panic!("closed preview must not copy"))
+        });
+    }
+}
+
+#[test]
+fn outline_and_pending_result_follow_current_retention_and_private_editor_fence() {
+    use murmur_core::{
+        meeting_chapters::Chapter,
+        meetings::{CompletedRetention, TurnId},
+    };
+    let mut screen = meetings_screen("chapter-retention-render", true, false, SIZE);
+    let meetings = screen.services.meetings().unwrap().clone();
+    let extend = meetings
+        .preview_completed_retention(CompletedRetention::Thirty)
+        .unwrap();
+    assert!(meetings.apply_completed_retention(&extend).unwrap());
+    let id = seed_meeting(&screen, 9 * 24 * 60);
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    let epoch = meetings.content_epoch();
+    let rows = vec![Chapter {
+        turn: TurnId(0),
+        title: 0.."the local side".len(),
+        start_ms: 0,
+        end_ms: 60_000,
+    }];
+    screen.update(|m| {
+        m.library
+            .fixture_outline(id.clone(), 0, epoch, rows.clone())
+    });
+    assert!(screen.has("chapters-at-0"));
+    let mut callback = None;
+    screen.update(|m| callback = Some(m.library.fixture_pending_outline(id.clone(), 0, epoch)));
+    screen.update_tx(|m, tx| {
+        assert!(m.load_development_prompt("fixture".into(), Language::En, tx, false));
+    });
+    let late = callback.take().unwrap();
+    screen.update(|m| late(m, rows.clone()));
+    assert!(!screen.has("chapters-at-0"));
+    screen.update(Main::close_development_prompt);
+    assert!(!screen.has("chapters-at-0"));
+    screen.update(|m| m.library.fixture_outline(id.clone(), 0, epoch, rows));
+    assert!(screen.has("chapters-at-0"));
+    let shorten = meetings
+        .preview_completed_retention(CompletedRetention::One)
+        .unwrap();
+    assert!(meetings.apply_completed_retention(&shorten).unwrap());
+    screen.update(Main::meetings_changed);
+    assert!(!screen.has("chapters-at-0"));
+    assert!(!screen.text().contains("the local side"));
+}
+
+#[test]
+fn topic_outline_jumps_to_a_filtered_source_turn_and_disappears_on_private_reopen() {
+    use murmur_core::meeting_chapters::Chapter;
+    use murmur_core::meetings::{TurnId, frame_at};
+    let mut screen = meetings_screen("chapters-jump", true, true, (980., 740.));
+    let id = seed_meeting(&screen, 5);
+    let store = screen.services.store();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let seed = store.meeting_turns(&id).unwrap().remove(0);
+    let turns: Vec<_> = (0..24)
+        .map(|i| murmur_runtime::adapters::store::TurnRow {
+            ordinal: TurnId(i),
+            start_frame: frame_at(u64::from(i) * 2000),
+            end_frame: frame_at(u64::from(i) * 2000 + 900),
+            text: match i {
+                0 => "設計の議題。".into(),
+                20 => "予算を確認。".into(),
+                _ => format!("発言 {i}"),
+            },
+            ..seed.clone()
+        })
+        .collect();
+    store.delete_meeting(&id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
+    screen.press("nav-meetings");
+    screen.press("meetings-search");
+    screen.rt.ime(Ime::Commit("設計".into()));
+    screen.key(Key::Enter);
+    screen.settle();
+    screen.press("meetings-row-0");
+    assert!(screen.has("chapters-models"));
+    assert!(!screen.has("chapters-at-20"));
+    screen.update(move |m| {
+        let epoch = m.meetings().unwrap().content_epoch();
+        m.library.fixture_outline(
+            id.clone(),
+            0,
+            epoch,
+            vec![
+                Chapter {
+                    turn: TurnId(0),
+                    title: 0..turns[0].text.len(),
+                    start_ms: 0,
+                    end_ms: 40_000,
+                },
+                Chapter {
+                    turn: TurnId(20),
+                    title: 0..turns[20].text.len(),
+                    start_ms: 40_000,
+                    end_ms: 60_000,
+                },
+            ],
+        );
+    });
+    screen.settle();
+    assert!(!screen.has("meetings-turn-20"));
+    screen.press("chapters-at-20");
+    let visible = screen
+        .rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("meetings-turn-20"))
+        .unwrap()
+        .visible;
+    assert!(visible[3] > 0., "{visible:?}");
+    let mut settings = screen.services.settings().as_ref().clone();
+    settings.quick_history_enabled = true;
+    screen.services.replace_settings(settings.clone());
+    screen.update(|m| m.apply_published_settings(&settings));
+    screen.update_tx(Main::load_quick_history);
+    assert!(screen.has("quick-history-picker"));
+    assert!(!screen.has("chapters-at-20"));
+    assert!(!screen.text().contains("予算を確認"));
+    screen.update(Main::close_quick_history);
+    assert!(!screen.has("chapters-at-20"));
+    screen.update_tx(Main::open_private_meetings);
+    assert!(!screen.has("chapters-at-20"));
+    assert!(!screen.text().contains("予算を確認"));
+    screen.press("meeting-show-recordings");
+    assert!(!screen.has("chapters-at-20"));
+}
+
+#[test]
+fn quick_history_interrupts_a_pending_outline_and_never_restores_its_private_result() {
+    use murmur_core::{meeting_chapters::Chapter, meetings::TurnId};
+    let mut screen = meetings_screen("chapters-quick-interrupt", true, false, (980., 900.));
+    let mut settings = screen.services.settings().as_ref().clone();
+    settings.quick_history_enabled = true;
+    screen.services.replace_settings(settings.clone());
+    screen.update(|m| m.apply_published_settings(&settings));
+    let id = seed_meeting(&screen, 1);
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    let epoch = screen.rt.state.meetings().unwrap().content_epoch();
+    let mut delayed = None;
+    screen.update(|m| delayed = Some(m.library.fixture_pending_outline(id, 0, epoch)));
+    let late = delayed.unwrap();
+    assert!(screen.has("chapters-cancel"));
+    screen.update_tx(Main::load_quick_history);
+    assert!(screen.has("quick-history-picker"));
+    assert!(!screen.has("chapters-cancel"));
+    screen.update(Main::close_quick_history);
+    screen.update(|m| {
+        late(
+            m,
+            vec![Chapter {
+                turn: TurnId(0),
+                start_ms: 0,
+                end_ms: 1000,
+                title: 0..1,
+            }],
+        )
+    });
+    assert!(!screen.has("chapters-at-0"));
+    assert!(!screen.has("chapters-cancel"));
+    assert!(screen.has("chapters-models"));
+}
+
+/// Optional local-model acceptance on synthetic text only, with the existing sidecar
+/// and a read-only test fixture. A model change that stops obeying the protocol is a failure.
+#[test]
+#[ignore = "requires MURMUR_TEST_VERIFIED_MODELS and the bundled murmur-llm"]
+fn topic_chapters_with_models_generate_from_the_completed_meeting_screen() {
+    let mut screen = meetings_screen("chapters-real-model", true, true, (980., 1000.));
+    let source = std::path::PathBuf::from(std::env::var_os("MURMUR_TEST_VERIFIED_MODELS").unwrap());
+    let model = murmur_core::catalog::refine_model(RefineKind::Clean);
+    for file in [model.file.to_owned(), format!("{}.verified", model.file)] {
+        std::os::unix::fs::symlink(
+            source.join(&file),
+            screen.services.paths().models.join(&file),
+        )
+        .unwrap();
+    }
+    let id = seed_meeting(&screen, 3);
+    let store = screen.services.store();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let mut turns = store.meeting_turns(&id).unwrap();
+    turns[0].text = "交通費の予算について確認します。".into();
+    turns[1].text = "次に製品の発売日を考えましょう。".into();
+    store.delete_meeting(&id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
+    screen.services.meetings().unwrap().reload();
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    screen.press("chapters-create");
+    assert!(screen.has("chapters-at-0"));
+    assert!(
+        screen.has("chapters-at-1"),
+        "expected the explicit change from budget to release date"
+    );
+    screen.press("chapters-at-1");
+    assert!(screen.rt.state.library.full);
+    screen.press("chapters-close");
+    assert!(!screen.has("chapters-at-0"));
+    assert_eq!(screen.services.store().meeting_turns(&id).unwrap(), turns);
+    assert!(screen.has("notes-create")); // never creates or replaces the saved notes
 }

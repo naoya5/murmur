@@ -112,6 +112,10 @@ pub struct HomeText {
 #[derive(Clone, Copy)]
 pub struct HistoryText {
     pub quick_history: &'static str,
+    pub quick_history_all: &'static str,
+    pub quick_history_day: &'static str,
+    pub quick_history_week: &'static str,
+    pub quick_history_metadata: &'static str,
     pub quick_history_hint: &'static str,
     pub quick_history_original: &'static str,
     pub quick_history_processed: &'static str,
@@ -261,6 +265,9 @@ pub struct SettingsText {
     pub toggle: &'static str,
     pub push_to_talk: &'static str,
     pub microphone: &'static str,
+    pub backup_microphone: &'static str,
+    pub backup_microphone_hint: &'static str,
+    pub microphone_offline: &'static str,
     pub system_default: &'static str,
     pub language: &'static str,
     pub language_hint: &'static str,
@@ -323,6 +330,10 @@ pub struct SettingsText {
     pub onboarding_done: &'static str,
     pub save_failed: &'static str,
     pub saving_preferences: &'static str,
+    pub capture_retention: &'static str,
+    pub capture_retention_help: &'static str,
+    pub capture_retention_labels: [&'static str; 4],
+    pub capture_retention_stale: &'static str,
     pub quit_after_save: &'static str,
     pub apply_invalid: &'static str,
     pub apply_hotkey: &'static str,
@@ -412,6 +423,10 @@ pub struct MeetingsText {
     pub closing_mic_scope: &'static str,
     pub reopening_mic_scope: &'static str,
     pub borrowed_mic_scope: &'static str,
+    pub handoff_enable: &'static str,
+    pub handoff_disable: &'static str,
+    pub handoff_hint: &'static str,
+    pub handoff_pending: &'static str,
     pub mic_source: &'static str,
     pub mac_source: &'static str,
     pub mic_scope: &'static str,
@@ -518,6 +533,46 @@ pub struct MeetingsText {
     pub retry_wrong_state: &'static str,
 }
 
+/// An ephemeral topic outline for a saved meeting.
+pub struct ChapterText {
+    pub title: &'static str,
+    pub create: &'static str,
+    pub about: &'static str,
+    pub working: &'static str,
+    pub review: &'static str,
+    pub failed: &'static str,
+    pub too_long: &'static str,
+    pub close: &'static str,
+}
+
+impl Strings {
+    pub fn chapters(&self) -> ChapterText {
+        if self.locale.tight() {
+            ChapterText {
+                title: "話題別の目次",
+                create: "目次を作る",
+                about: "このMacで発言の冒頭を読み、話題の区切りを提案します。目次は保存・共有されません。",
+                working: "このMacで話題の区切りを確認中…",
+                review: "見出しは区切りの発言からの抜粋です。区切りが正しいか、時刻を押して原文で確認できます。",
+                failed: "目次を作れませんでした。録音・他の処理が終了していることとモデルを確認して、もう一度お試しください。",
+                too_long: "この会議の発言数は目次の上限を超えています。一部だけの目次は表示しません。",
+                close: "目次を閉じる",
+            }
+        } else {
+            ChapterText {
+                title: "Topic chapters",
+                create: "Create outline",
+                about: "Suggest topics on this Mac from the openings of saved turns. This preview is not saved or shared.",
+                working: "Finding topic changes on this Mac…",
+                review: "Headings quote the opening turn. Select a time to check the suggested boundary in context.",
+                failed: "Could not create the outline. Check the model and finish recording or other analysis before retrying.",
+                too_long: "This meeting exceeds the outline’s turn limit. No partial outline is shown.",
+                close: "Close outline",
+            }
+        }
+    }
+}
+
 /// Local, optional meeting notes. The labels describe suggestions, not assigned tasks.
 pub struct NotesText {
     pub title: &'static str,
@@ -538,6 +593,13 @@ pub struct NotesText {
 }
 
 pub struct ModeText {
+    pub shortcut_unavailable: &'static str,
+    pub shortcut: &'static str,
+    pub shortcut_hint: &'static str,
+    pub shortcut_error: &'static str,
+    pub output: &'static str,
+    pub outputs: [&'static str; 2],
+    pub prompt_hint: &'static str,
     pub title: &'static str,
     pub active: &'static str,
     pub automatic: &'static str,
@@ -560,6 +622,13 @@ impl Strings {
     pub fn modes(&self) -> ModeText {
         match self.locale {
             Locale::En => ModeText {
+                shortcut_unavailable: "Shortcut unavailable. Edit and save to retry, or choose another key.",
+                shortcut: "Optional shortcut",
+                shortcut_hint: "Type a combination such as Ctrl+Shift+D, or leave empty for manual selection.",
+                shortcut_error: "Couldn't save this shortcut. Release the keys or choose an unused combination.",
+                output: "After recording",
+                outputs: ["Formatted text", "Development prompt"],
+                prompt_hint: "Review the original and add instructions yourself. Nothing is pasted or sent.",
                 title: "Custom dictation modes",
                 active: "Active mode",
                 automatic: "Automatic",
@@ -578,6 +647,13 @@ impl Strings {
                 saving: "Saving mode…",
             },
             Locale::Ja => ModeText {
+                shortcut_unavailable: "専用キーを登録できませんでした。編集して保存で再試行するか、別のキーを選んでください。",
+                shortcut: "専用ショートカット（任意）",
+                shortcut_hint: "Ctrl+Shift+D のように文字で入力します。手動で選ぶ場合は空欄のままにします。",
+                shortcut_error: "キーを設定できません。押しているキーを離すか、使用していない組み合わせを選んでください。",
+                output: "録音後の出力",
+                outputs: ["整形テキスト", "開発プロンプト"],
+                prompt_hint: "原文を確認し、指示を自分で追記します。自動貼り付けや送信はしません。",
                 title: "カスタム音声入力モード",
                 active: "使用するモード",
                 automatic: "自動",
@@ -595,6 +671,42 @@ impl Strings {
                 changed: "モードが更新されています。現在の一覧を確認してから再試行してください。",
                 saving: "モードを保存中…",
             },
+        }
+    }
+}
+
+pub(crate) struct PromptText {
+    pub title: &'static str,
+    pub help: &'static str,
+    pub original: &'static str,
+    pub fields: [&'static str; 4],
+    pub empty: &'static str,
+    pub copy: &'static str,
+    pub error: &'static str,
+}
+
+impl PromptText {
+    pub fn for_language(ja: bool) -> Self {
+        if ja {
+            Self {
+                title: "開発プロンプト",
+                help: "空欄には指示を補わず、発話原文をそのまま残します。コピーするまで他のアプリには送りません。",
+                original: "発話原文（変更なし）",
+                fields: ["目的", "制約", "確認項目", "質問"],
+                empty: "任意：自分で記入",
+                copy: "プロンプトをコピー",
+                error: "コピーできませんでした。セキュア入力やクリップボードの状態を確認してください。",
+            }
+        } else {
+            Self {
+                title: "Development prompt",
+                help: "Nothing is inferred from blank fields. Your original transcript is preserved. Nothing is sent to another app.",
+                original: "Original dictation (unchanged)",
+                fields: ["Purpose", "Constraints", "Checks", "Questions"],
+                empty: "Optional: enter your own text",
+                copy: "Copy prompt",
+                error: "Could not copy. Check secure input or clipboard availability.",
+            }
         }
     }
 }
@@ -1464,6 +1576,10 @@ pub static EN: Strings = Strings {
     history: HistoryText {
         title: "History",
         quick_history: "Quick history",
+        quick_history_all: "All dates",
+        quick_history_day: "Last 24 h",
+        quick_history_week: "Last 7 days",
+        quick_history_metadata: "App and dictation mode are not recorded.",
         quick_history_hint: "Option-Shift-V opens recent dictations. Copy only; never auto-pastes.",
         quick_history_original: "Original",
         quick_history_processed: "Processed",
@@ -1608,6 +1724,9 @@ pub static EN: Strings = Strings {
         toggle: "Press to toggle",
         push_to_talk: "Hold to talk",
         microphone: "Microphone",
+        backup_microphone: "Backup for dictation",
+        backup_microphone_hint: "Select a named primary and a different backup. Used only at dictation start. If the mic disconnects, start a new dictation to continue.",
+        microphone_offline: "Unavailable",
         system_default: "System default",
         language: "Spoken language",
         language_hint: "Fixed for each recording. Pick the one you use most.",
@@ -1669,6 +1788,10 @@ pub static EN: Strings = Strings {
         show_onboarding: "Show the welcome guide again",
         show_onboarding_action: "Show",
         onboarding_done: "Welcome guide completed",
+        capture_retention: "Keep completed recordings",
+        capture_retention_help: "Applies to captured transcripts and their notes and bookmarks. Does not change interrupted audio (24 hours), imports (7 days), or exported files.",
+        capture_retention_labels: ["1 day", "3 days", "7 days", "30 days"],
+        capture_retention_stale: "Not applied. The library changed or is busy. Choose the period again to see a fresh preview.",
         saving_preferences: "Saving… The switches show the last saved settings.",
         quit_after_save: "Murmur is saving settings and hasn’t quit. Choose Quit again after saving.",
         save_failed: "Could not save",
@@ -1741,7 +1864,7 @@ pub static EN: Strings = Strings {
         consent_body: "A short sound check plays before recording. Headphones help keep Mac playback out of the microphone.",
         consent_scope: "Audio is removed after transcription. At startup with Meetings on or when \
                         enabled, Murmur removes interrupted audio older than 24 hours and transcripts \
-                        older than 7 days. Turning Meetings off pauses cleanup.",
+                        past the retention period in Settings (default 7 days). Turning Meetings off pauses cleanup.",
         confirm_scope: "Have you obtained everyone's consent? After a short sound check, Murmur \
                         records the microphone and all audio playing on this Mac. Participants \
                         will not be notified.",
@@ -1773,6 +1896,10 @@ pub static EN: Strings = Strings {
         both_scope: "Recording sources: microphone and all Mac playback.",
         closing_mic_scope: "Waiting for the meeting mic to close. Dictation is unavailable.",
         reopening_mic_scope: "Reopening the meeting mic. Dictation is unavailable.",
+        handoff_enable: "Allow mic switching for this meeting",
+        handoff_disable: "Turn off mic switching",
+        handoff_hint: "When you dictate, only the meeting mic pauses. Wait for the recording pill before speaking. The same mic returns after a clean stop; Mac audio continues.",
+        handoff_pending: "The meeting mic is paused for dictation. Turn off mic switching to keep it muted.",
         borrowed_mic_scope: "Dictation is using the microphone. Finish dictation before resuming the meeting mic.",
         mic_source: "Microphone",
         mac_source: "Mac playback",
@@ -1791,7 +1918,7 @@ pub static EN: Strings = Strings {
         search_hint: "Title, YYYY-MM-DD or text",
         search: "Find",
         no_matches: "No matching meetings",
-        search_help: "Try a phrase or a date like 2026-12-01.",
+        search_help: "Try a date, a phrase or up to 8 words in one utterance.",
         search_error: "Search failed. Try again.",
         match_time: "First match",
         full_text: "Show full transcript",
@@ -1994,6 +2121,10 @@ pub static JA: Strings = Strings {
     history: HistoryText {
         title: "履歴",
         quick_history: "クイック履歴",
+        quick_history_all: "全期間",
+        quick_history_day: "24時間以内",
+        quick_history_week: "7日以内",
+        quick_history_metadata: "入力先アプリ・入力モードは履歴に記録していません。",
         quick_history_hint: "⌥⇧Vで最近の音声入力を開きます。コピーのみで、自動貼り付けは行いません。",
         quick_history_original: "原文",
         quick_history_processed: "整形後",
@@ -2133,6 +2264,9 @@ pub static JA: Strings = Strings {
         toggle: "押すたびに切り替え",
         push_to_talk: "押している間だけ",
         microphone: "マイク",
+        backup_microphone: "音声入力の予備マイク",
+        backup_microphone_hint: "通常のマイクを名前で選び、別の予備マイクを指定します。予備を使うのは音声入力の開始時だけです。録音中に切断されたら、もう一度音声入力を開始してください。",
+        microphone_offline: "利用不可",
         system_default: "システムの初期値",
         language: "話す言語",
         language_hint: "1 回の録音の間は固定です。よく使う方を選んでください。",
@@ -2193,6 +2327,10 @@ pub static JA: Strings = Strings {
         show_onboarding: "はじめての案内をもう一度見る",
         show_onboarding_action: "表示",
         onboarding_done: "はじめての案内は完了",
+        capture_retention: "完了した会議を残す期間",
+        capture_retention_help: "録音した会議の文字起こし・メモ・ブックマークが対象です。中断した音声（24時間）、インポート（7日）、書き出したファイルは変更しません。",
+        capture_retention_labels: ["1日", "3日", "7日", "30日"],
+        capture_retention_stale: "変更しませんでした。会議一覧が変わったか、処理中です。期間を選び直して確認してください。",
         saving_preferences: "保存中です。スイッチには保存済みの状態を表示しています。",
         quit_after_save: "設定を保存中のため終了していません。保存後にもう一度「終了」を選んでください。",
         save_failed: "保存できません",
@@ -2250,7 +2388,7 @@ pub static JA: Strings = Strings {
         close_details: "詳細を閉じる",
         consent_title: "始める前に",
         consent_body: "開始前に短い確認音が鳴ります。再生音のマイクへの回り込みを抑えるには、ヘッドホンを使ってください。",
-        consent_scope: "音声は文字起こしの完了後に削除します。中断した音声は 24 時間、文字起こしは 7 日を過ぎると、会議をオンにしたときか、オンの状態でアプリを起動したときに削除します。オフの間は削除しません。",
+        consent_scope: "音声は文字起こしの完了後に削除します。中断した音声は 24 時間、文字起こしは設定した保存期間（初期値は7日）を過ぎると、会議をオンにしたときか、オンの状態でアプリを起動したときに削除します。オフの間は削除しません。",
         confirm_scope: "参加者全員の同意を得ましたか？ 短い確認音の後、マイクとこの Mac で鳴るすべての音を録音します。参加者には通知されません。",
         consent_consent: "参加者全員の同意を得てください。相手には通知されません。",
         start: "録音を開始",
@@ -2280,6 +2418,10 @@ pub static JA: Strings = Strings {
         both_scope: "録音の対象：マイクとMacのすべての再生音。",
         closing_mic_scope: "会議マイクの停止を確認中です。音声入力はまだ使えません。",
         reopening_mic_scope: "会議マイクを再開しています。音声入力は使えません。",
+        handoff_enable: "この会議でマイクの自動切替を使う",
+        handoff_disable: "マイクの自動切替をオフ",
+        handoff_hint: "音声入力中は会議マイクだけ停止します。録音表示になってから話してください。正常に終了すると同じマイクに戻り、Macの音声は途切れません。",
+        handoff_pending: "音声入力のため会議マイクを停止しています。ミュートを続けるには自動切替をオフにしてください。",
         borrowed_mic_scope: "音声入力がマイクを使用中です。音声入力を終えると、会議マイクを再開できます。",
         mic_source: "マイク",
         mac_source: "Macの再生音",
@@ -2298,7 +2440,7 @@ pub static JA: Strings = Strings {
         search_hint: "タイトル・日付・発言",
         search: "検索",
         no_matches: "一致する会議はありません",
-        search_help: "発言の一部や 2026-12-01 などの日付で検索できます。",
+        search_help: "日付・タイトル・同じ発言内の語句を検索できます（空白区切りで8語まで）。",
         search_error: "検索できませんでした。もう一度お試しください。",
         match_time: "最初の一致",
         full_text: "全文を表示",
@@ -2638,6 +2780,101 @@ pub fn import_error(ja: bool, error: murmur_runtime::meetings::ImportError) -> &
         (false, Recognition) => "Recognition did not complete. Choose the file again.",
         (true, NoSpeech) => "音声から発話を認識できませんでした。",
         (false, NoSpeech) => "No speech was recognized in the audio.",
+    }
+}
+
+pub fn completed_retention_preview(locale: Locale, days: u8, count: usize) -> String {
+    match locale {
+        Locale::Ja => {
+            format!(
+                "{days}日間に変更します。変更によって今すぐ期限切れになる会議：{count}件。削除は取り消せません。"
+            )
+        }
+        Locale::En => format!(
+            "Change to {days} days. Additional meetings that will expire now: {count}. Deletion cannot be undone."
+        ),
+    }
+}
+
+pub(crate) struct RulesText {
+    pub title: &'static str,
+    pub target: &'static str,
+    pub choose: &'static str,
+    pub app: &'static str,
+    pub mode: &'static str,
+    pub hint: &'static str,
+    pub empty: &'static str,
+    pub steps: [&'static str; 3],
+    pub earlier: &'static str,
+    pub add: &'static str,
+    pub sample: &'static str,
+    pub example: [&'static str; 2],
+    pub language: &'static str,
+    pub run: &'static str,
+    pub result: &'static str,
+    pub size: &'static str,
+    pub changed: &'static str,
+    pub off: &'static str,
+}
+
+impl Strings {
+    pub(crate) fn rules(&self) -> RulesText {
+        match self.locale {
+            Locale::En => RulesText {
+                title: "Output rules",
+                target: "Apply to",
+                choose: "Choose a mode or app",
+                app: "App",
+                mode: "Mode",
+                hint: "Run these local steps from top to bottom instead of the usual formatter. Development prompt modes keep the original and temporarily bypass their saved rules. No AI cleanup. Changes apply on the next recording; Try uses only the text you enter.",
+                empty: "Create a named mode or add an app profile above to give it its own rules.",
+                steps: [
+                    "Replace dictionary readings",
+                    "Apply preset style",
+                    "One sentence per line",
+                ],
+                earlier: "Move up",
+                add: "Add step",
+                sample: "Sample input",
+                language: "Sample language",
+                example: [
+                    "えっと、ビルドは成功です。次は確認です。",
+                    "um, check the build. then run the tests.",
+                ],
+                run: "Try rules",
+                result: "Result",
+                size: "Use a sample of 4 KiB or less.",
+                changed: "The target or its rules changed. Reopen the editor.",
+                off: "Off. No steps means the existing output settings are used.",
+            },
+            Locale::Ja => RulesText {
+                title: "出力ルール",
+                target: "適用先",
+                choose: "モードまたはアプリを選択",
+                app: "アプリ",
+                mode: "モード",
+                hint: "通常の整形の代わりに、上から順にローカル処理します。開発プロンプトのモードでは原文を維持し、保存済みルールは一時停止します。AI整形はしません。保存は次の録音から反映。「試す」は入力した例文だけに適用します。",
+                empty: "先にモードを作成するかアプリ別設定を追加すると、適用先を選べます。",
+                steps: [
+                    "辞書の読みを置換",
+                    "プリセットのスタイルで整形",
+                    "文ごとに改行",
+                ],
+                earlier: "上へ",
+                add: "手順を追加",
+                sample: "試す原文",
+                language: "例文の言語",
+                example: [
+                    "えっと、ビルドは成功です。次は確認です。",
+                    "um, check the build. then run the tests.",
+                ],
+                run: "ルールを試す",
+                result: "変換結果",
+                size: "例文は4 KiB以内にしてください。",
+                changed: "適用先かルールが変更されました。編集し直してください。",
+                off: "オフ。手順がない場合は従来の設定で出力します。",
+            },
+        }
     }
 }
 

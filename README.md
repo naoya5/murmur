@@ -110,9 +110,12 @@ Murmur asks only for the permissions it uses, right before it uses them:
 If a text field does not accept the paste (password fields and other secure input), Murmur copies
 the text and tells you to press `Cmd + V`.
 
-Enable **Quick history** in **Settings > Privacy** to open a picker of eight recent dictations
-with `Option + Shift + V`. Choose Original or Processed, then Copy and paste yourself. The shortcut
-stays off by default, and does not open the picker when macOS Secure Input is active.
+Enable **Quick history** in **Settings > Privacy**, then press `Option + Shift + V`.
+Type to search saved dictations (original or processed), eight results per page, or narrow
+the dates to the last 24 hours or seven days. Use ↑/↓ in the search field to preview a result,
+switch Original/Processed, then press Return in the search field or click Copy. Paste it yourself.
+The app and custom mode of old dictations are not recorded or inferred. The picker stays off
+by default and is unavailable during macOS Secure Input.
 
 Vocabulary can be moved between Murmur installations through
 [Dictionary → Transfer vocabulary](docs/dictionary-packs.md), with a local preview before adding words.
@@ -161,6 +164,18 @@ English and alternate-language routing remain independent. See the
 
 ## Experimental features
 
+### Backup microphone for dictation
+
+In **Settings → Recording**, choose a named microphone, then a **Backup for dictation**.
+The backup is off by default. New ordinary dictations prefer the primary; when it is
+absent, the recording pill says **Backup mic**. Both devices are matched by local device
+ID, not interchangeable display names. If neither is available, capture does not start.
+Only **System default** follows macOS; an absent named input no longer silently opens it.
+A disconnect ends the recording and transcribes the audio captured so far. Start a new
+dictation to retry; reconnecting a device never starts another recording. Changing the
+primary clears the backup. This does not change Meetings, translations or annotations
+to the backup device.
+
 ### Custom dictation modes
 
 In **Settings → Output → Custom dictation modes**, choose **New mode**, name it (for example
@@ -174,12 +189,35 @@ screen annotations and Meetings are unchanged. The foreground PID at recording s
 only to guard pasting; if the target is unknown or no longer in front, Murmur copies instead.
 Choose **Automatic** (the default) to restore the app-specific and general settings.
 
+To give a mode its own global shortcut, **type** a combination such as `Ctrl+Shift+D` in its optional shortcut field and save. Conflicts are rejected. Clear the field and save to remove it. Using that shortcut overrides the active mode only for that recording; release the same key for push-to-talk, or press it again for toggle.
+
+Choose **After recording → Development prompt** to open a review instead of pasting. The recognized original is kept verbatim. Add your own purpose, constraints, checks and questions, then explicitly copy the draft if wanted. No inferred instructions, command execution, automatic clipboard write or sending.
+
+### Ordered output rules
+
+Under **Settings → Output → Output rules**, select an existing named mode or an enabled app profile.
+Add dictionary replacements, the target's Plain/Casual/Polished formatter and/or sentence breaks,
+then use **Move up** to change the order. For example, put the style before sentence breaks to keep
+one sentence per line, rather than folding the breaks back into spaces. **Try rules** uses the
+sample and language you enter, not your history, mic or clipboard. It does not save the sample.
+**Save** applies to future dictations for that target. Saving zero steps restores normal output;
+deleting the target removes its assignment. Named modes still take precedence over app profiles.
+Development prompt modes retain the original text and temporarily bypass (but do not delete) saved rules. A mode shortcut uses only that mode’s rule assignment.
+
+These three deterministic steps replace the usual text formatter for assigned targets only;
+they never start AI cleanup, download a model, run scripts, or read the current website. The
+dictionary step uses the Dictionary page's language-scoped readings even if the recognizer
+already uses custom vocabulary. Rules run on recognized words, not on the audio. Detectable
+identifiers, numbers and backticked code are guarded: an unsafe or oversized step is skipped
+rather than cutting text. Try accepts 4 KiB; recordings over 32 KiB of recognized text pass through
+without recipe processing. Meetings, translation, annotations and the existing delivery checks
+are unaffected.
+
 ### App dictation profiles
 
 Enable **Settings → Output → App dictation profiles** and click **Choose app…**. Select an
 installed `.app` in the Mac file picker, check its bundle ID, select a style, and click
-**Add profile**. Picking an app only fills the draft; cancel leaves it unchanged. Only the ID
-and style are saved, not the app's path. You can still enter the exact ID manually.
+**Add profile**. Picking an app only fills the draft; cancel leaves it unchanged. The app's path is never saved; a profile stores its bundle ID and style, and can optionally have output rules. You can still enter the exact ID manually.
 
 - **Plain:** keeps fillers and does not add final punctuation.
 - **Casual:** removes fillers without adding final punctuation.
@@ -216,8 +254,13 @@ The recording opens on **Live transcript**. Showing the pane does not enable cap
 stopping. After **Stop and transcribe**, use **Past recordings** to read the finished transcript
 and generate a local summary with links to its sources. An optional foreground-app
 suggestion may offer to open Meetings for selected calling apps; it never starts capture.
-Saved recordings can be searched by title, date or utterance. Open a completed recording's
-**Recording tags** to add a local tag, then use **Filter by tag** in the recordings list.
+Search completed recordings by title, local date or utterance. For example, **API ガイド**
+also finds **ＡＰＩ がいど** or **ｶﾞｲﾄﾞ for API** in a single turn. Original phrases rank
+first; the list shows the best match's time. Open the result to read the original words
+with their time and source first, or choose **Show full transcript** for chronological order.
+Separate up to 8 terms with spaces (256 characters total). No search index or history is saved.
+CLI/MCP search remains literal; its opt-in and file scope do not change. Open a completed recording's
+**Recording tags** to add a local tag, then use **Filter by tag** on its own or alongside text in the recordings list.
 Tags are not added to exports, CLI/MCP responses or imported audio files.
 
 Already have an authorized local WAV or M4A? Use **Meetings > Audio files > Choose audio…**,
@@ -271,8 +314,10 @@ not a guarantee of erasing all traces in SQLite/WAL or residual audio.
 Choose **Stop and transcribe** within an hour. Successful transcription removes the audio.
 After an interruption, re-open Meetings and retry from the audio that made it to disk. Cleanup
 runs when you enable Meetings or launch with it on: unfinished audio older than 24 hours and
-transcripts older than 7 days are removed. Turning Meetings off pauses cleanup; it does not
+completed transcripts past the selected period are removed. In **Settings → Recording**, choose 1, 3, 7 (default), or 30 days from capture start. Review the additional meetings that would expire before saving. Extending cannot restore expired transcripts. Imports remain at 7 days and exported files are not removed. Use the CLI/MCP helper from this version: older helpers return no meetings after migration. Turning Meetings off pauses cleanup; it does not
 erase your recordings.
+
+In Meetings, select a completed recording and choose **Topic chapters → Create outline**. With the local cleanup model installed, Murmur suggests time ranges from turn openings. Select a time to jump to the original turn. This temporary outline is not saved, copied or shared. No recording starts.
 
 Open a finished meeting to save the full transcript as Markdown, SRT or WebVTT, even when
 search shows only matching lines. Subtitles use recognition-window times, not word timings.

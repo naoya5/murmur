@@ -1,6 +1,7 @@
 //! Services shared by the controller and the IPC commands. Assembly only: no business rules.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use murmur_core::Language;
@@ -155,6 +156,57 @@ pub fn haas_platform_helper_available() -> bool {
     false
 }
 
+/// A capability for the physical input pair approved at recording start. A disable/re-enable
+/// is a new grant even when both devices have identical names and IDs.
+#[derive(Clone)]
+pub(crate) struct MicSelectionGeneration {
+    serial: Arc<AtomicU64>,
+    observed: u64,
+}
+
+impl MicSelectionGeneration {
+    pub(crate) fn current(&self) -> bool {
+        self.serial.load(Ordering::Acquire) == self.observed
+    }
+}
+
+struct PublishedSettings {
+    value: RwLock<Arc<Settings>>,
+    mic_generation: Arc<AtomicU64>,
+}
+
+impl PublishedSettings {
+    fn new(settings: Settings) -> Self {
+        Self {
+            value: RwLock::new(Arc::new(settings)),
+            mic_generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Arc<Settings>> {
+        self.value.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn for_capture(&self) -> (Arc<Settings>, MicSelectionGeneration) {
+        let settings = self.read();
+        let token = MicSelectionGeneration {
+            serial: Arc::clone(&self.mic_generation),
+            observed: self.mic_generation.load(Ordering::Acquire),
+        };
+        (Arc::clone(&settings), token)
+    }
+
+    fn replace(&self, next: Settings) {
+        let mut current = self.value.write().unwrap_or_else(|p| p.into_inner());
+        if current.microphone != next.microphone
+            || current.backup_microphone != next.backup_microphone
+        {
+            self.mic_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        *current = Arc::new(next);
+    }
+}
+
 pub struct App {
     #[cfg(target_os = "macos")]
     haas_focus: crate::haas_focus::FocusManager,
@@ -162,7 +214,7 @@ pub struct App {
     haas_helper: OnceLock<bool>,
     haas_just_installed: OnceLock<PathBuf>,
     paths: Paths,
-    settings: RwLock<Arc<Settings>>,
+    settings: PublishedSettings,
     pub(crate) settings_update: Mutex<()>,
     pub settings_exit: crate::settings_apply::SettingsExitGate,
     store: Arc<Store>,
@@ -197,6 +249,9 @@ impl App {
             }),
         );
         let pill_state = PillSnapshot {
+            using_backup: false,
+            mic_interrupted: false,
+            waiting_for_meeting_mic: false,
             view: PillView::Hidden,
             language: settings.language,
             refine: None,
@@ -209,7 +264,7 @@ impl App {
             haas_helper: OnceLock::new(),
             haas_just_installed: OnceLock::new(),
             paths,
-            settings: RwLock::new(Arc::new(settings)),
+            settings: PublishedSettings::new(settings),
             settings_update: Mutex::new(()),
             settings_exit: Default::default(),
             store: Arc::new(store),
@@ -228,19 +283,16 @@ impl App {
 
     /// A snapshot of the settings. Read right before use, so changes apply at once.
     pub fn settings(&self) -> Arc<Settings> {
-        match self.settings.read() {
-            Ok(guard) => Arc::clone(&guard),
-            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
-        }
+        Arc::clone(&self.settings.read())
     }
 
-    /// Replaces the settings. Only `settings_apply` calls this.
+    pub(crate) fn capture_settings(&self) -> (Arc<Settings>, MicSelectionGeneration) {
+        self.settings.for_capture()
+    }
+
+    /// Replaces the settings. Only `settings_apply` calls this after a successful save.
     pub fn replace_settings(&self, settings: Settings) {
-        let settings = Arc::new(settings);
-        match self.settings.write() {
-            Ok(mut guard) => *guard = settings,
-            Err(poisoned) => *poisoned.into_inner() = settings,
-        }
+        self.settings.replace(settings);
     }
 
     pub fn paths(&self) -> &Paths {
@@ -569,4 +621,44 @@ fn free_bytes(path: &std::path::Path) -> Option<u64> {
     #[allow(clippy::unnecessary_cast)]
     let available = (raw.f_bavail as u64).saturating_mul(raw.f_frsize as u64);
     Some(available)
+}
+
+#[cfg(test)]
+mod mic_grant_tests {
+    use super::*;
+    use murmur_core::settings::BackupMicrophone;
+
+    #[test]
+    fn quick_disable_and_reselect_does_not_resurrect_open_or_live_capture() {
+        let settings = Settings {
+            microphone: Some("Primary".into()),
+            backup_microphone: Some(BackupMicrophone {
+                primary_name: "Primary".into(),
+                primary_id: "p".into(),
+                backup_name: "Backup".into(),
+                backup_id: "b".into(),
+            }),
+            ..Default::default()
+        };
+        let published = PublishedSettings::new(settings.clone());
+        let (before, old_grant) = published.for_capture();
+        let mut unrelated = settings.clone();
+        unrelated.meetings_enabled = !settings.meetings_enabled;
+        published.replace(unrelated.clone());
+        assert!(old_grant.current());
+        let mut off = unrelated.clone();
+        off.backup_microphone = None;
+        published.replace(off);
+        published.replace(unrelated);
+        // Both writes happened before the next owner poll or pending physical open.
+        let (after, new_grant) = published.for_capture();
+        assert_eq!(before.backup_microphone, after.backup_microphone);
+        assert!(!old_grant.current());
+        assert!(new_grant.current());
+        let mut another_primary = settings;
+        another_primary.microphone = None;
+        another_primary.backup_microphone = None;
+        published.replace(another_primary);
+        assert!(!new_grant.current());
+    }
 }

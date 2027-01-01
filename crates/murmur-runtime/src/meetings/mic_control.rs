@@ -27,6 +27,12 @@ pub enum MicMode {
 
 pub(super) struct MicControl {
     pub(super) mode: MicMode,
+    /// Until the first durable prefix after an automatic return. Losing just this
+    /// input must not tear down the still-healthy call audio.
+    pub(super) automatic_warmup: bool,
+    pub(super) handoff_enabled: bool,
+    pub(super) handoff_epoch: u64,
+    pub(super) handoff: Option<super::handoff::Cycle>,
     pub(super) index: u16,
     pub(super) device: Option<String>,
     pub(super) started_at: Instant,
@@ -38,6 +44,10 @@ impl MicControl {
     pub(super) fn new(device: Option<String>) -> Self {
         Self {
             mode: MicMode::Recording,
+            automatic_warmup: false,
+            handoff_enabled: false,
+            handoff_epoch: 0,
+            handoff: None,
             index: 0,
             device,
             started_at: Instant::now(),
@@ -47,6 +57,9 @@ impl MicControl {
     }
 
     pub(super) fn cancel_pending(&self) {
+        if let Some(cycle) = &self.handoff {
+            cycle.abort();
+        }
         if let Some(MicJob::Opening { fence, .. }) = &self.job {
             fence.store(true, Ordering::Release);
         }

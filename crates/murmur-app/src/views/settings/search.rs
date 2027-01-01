@@ -111,6 +111,12 @@ const ENTRIES: &[Entry] = &[
     ),
     entry!(
         Recording,
+        "settings-backup-microphone",
+        backup_microphone,
+        "input backup microphone 予備マイク"
+    ),
+    entry!(
+        Recording,
         "settings-language",
         language,
         "speech language 音声認識"
@@ -236,6 +242,12 @@ const ENTRIES: &[Entry] = &[
         dictionary,
         "vocabulary 単語 辞書"
     ),
+    Entry {
+        tab: Output,
+        key: "settings-output-rules",
+        label: |s| s.rules().title,
+        aliases: "recipe steps preview sample 試す 原文 改行 出力ルール",
+    },
     Entry {
         tab: Output,
         key: "settings-profiles",
@@ -410,6 +422,7 @@ fn jump(main: &mut Main, tx: &mut Tx, entry: Entry) {
 fn open(main: &mut Main, tx: &mut Tx) {
     main.settings_ui.open = None;
     main.settings_ui.listening = None;
+    main.settings_ui.clear_retention_preview();
     main.settings_ui.search.open = true;
     tx.focus("settings-search-input", true);
 }
@@ -421,7 +434,7 @@ fn close(main: &mut Main, tx: &mut Tx) {
 
 pub(crate) fn shortcut(main: &mut Main, event: &KeyEvent, tx: &mut Tx) -> bool {
     if main.tab() != Tab::Settings
-        || main.quick_history.open
+        || main.private_editor_open()
         || !main.settings().onboarding_completed
         || main.confirm().is_some()
         || main.settings_ui.listening.is_some()

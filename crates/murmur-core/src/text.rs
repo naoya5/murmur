@@ -217,6 +217,40 @@ pub fn replace_dictionary(text: &str, lang: Language, dictionary: &[DictionaryEn
 }
 
 fn apply_dictionary(chars: &[char], lang: Language, dictionary: &[DictionaryEntry]) -> Vec<char> {
+    write_dictionary::<false>(chars, lang, dictionary, usize::MAX).unwrap_or_default()
+}
+
+/// Limit recipe output before allocating expansions, not after building an unbounded string.
+pub(crate) fn replace_dictionary_bounded(
+    s: &str,
+    lang: Language,
+    dictionary: &[DictionaryEntry],
+    limit: usize,
+) -> Option<String> {
+    let mut patterns = 0usize;
+    let mut bytes = 0usize;
+    if dictionary.len() > 1024 {
+        return None;
+    }
+    for entry in dictionary.iter().filter(|e| e.scope.includes(lang)) {
+        for word in std::iter::once(&entry.written).chain(&entry.readings) {
+            patterns += 1;
+            bytes = bytes.saturating_add(word.len());
+            if patterns > 2048 || bytes > 96 * 1024 || word.len() > 512 {
+                return None;
+            }
+        }
+    }
+    write_dictionary::<true>(&s.chars().collect::<Vec<_>>(), lang, dictionary, limit)
+        .map(|chars| chars.into_iter().collect())
+}
+
+fn write_dictionary<const BOUNDED: bool>(
+    chars: &[char],
+    lang: Language,
+    dictionary: &[DictionaryEntry],
+    limit: usize,
+) -> Option<Vec<char>> {
     // (what the model wrote, what to write instead), longest first.
     let mut patterns: Vec<(Vec<char>, &str)> = Vec::new();
     for entry in dictionary.iter().filter(|e| e.scope.includes(lang)) {
@@ -235,7 +269,7 @@ fn apply_dictionary(chars: &[char], lang: Language, dictionary: &[DictionaryEntr
         }
     }
     if patterns.is_empty() {
-        return chars.to_vec();
+        return Some(chars.to_vec());
     }
     patterns.sort_by_key(|(pattern, _)| std::cmp::Reverse(pattern.len()));
 
@@ -251,6 +285,7 @@ fn apply_dictionary(chars: &[char], lang: Language, dictionary: &[DictionaryEntr
     }
 
     let mut out = Vec::with_capacity(chars.len());
+    let mut bytes = 0usize;
     let mut i = 0;
     while i < chars.len() {
         let hit = by_first.get(&fold_ascii(chars[i])).and_then(|indices| {
@@ -261,16 +296,28 @@ fn apply_dictionary(chars: &[char], lang: Language, dictionary: &[DictionaryEntr
         });
         match hit {
             Some((len, written)) => {
+                if BOUNDED {
+                    bytes = bytes.checked_add(written.len())?;
+                    if bytes > limit {
+                        return None;
+                    }
+                }
                 out.extend(written.chars());
                 i += len;
             }
             None => {
+                if BOUNDED {
+                    bytes = bytes.checked_add(chars[i].len_utf8())?;
+                    if bytes > limit {
+                        return None;
+                    }
+                }
                 out.push(chars[i]);
                 i += 1;
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// The case the dictionary match ignores: ASCII letters fold to lower case, everything else is

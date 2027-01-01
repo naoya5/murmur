@@ -9,7 +9,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use murmur_core::Language;
@@ -24,6 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::meeting_scratch::MAX_MARKERS;
 
+mod capture_retention;
+pub use capture_retention::RetentionPreview;
 mod imported_meetings;
 mod meeting_notes;
 pub use imported_meetings::{ImportDetail, ImportId, ImportSummary, ImportTurn};
@@ -155,6 +158,17 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY(meeting_id,label)
     ) WITHOUT ROWID;
     CREATE INDEX idx_meeting_tags_label ON meeting_tags(label,meeting_id);",
+    // Keep policy and captured rows in the same transaction. CLI readers can never see a half-applied change.
+    "CREATE TABLE capture_retention (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+      days INTEGER NOT NULL CHECK(days IN (1,3,7,30)),
+      generation INTEGER NOT NULL CHECK(generation>=0));
+     INSERT INTO capture_retention VALUES(1,7,0);
+     CREATE TABLE retired_capture_scratch (id TEXT PRIMARY KEY) WITHOUT ROWID;
+     UPDATE meetings SET schema_version=2 WHERE schema_version=1;
+     CREATE TRIGGER migrate_legacy_capture_insert AFTER INSERT ON meetings
+       WHEN NEW.schema_version=1 BEGIN
+       UPDATE meetings SET schema_version=2 WHERE id=NEW.id;
+     END;",
 ];
 
 macro_rules! annotation_columns {
@@ -238,7 +252,9 @@ macro_rules! meeting_select_columns {
     };
 }
 
+mod meeting_search;
 mod meeting_tags;
+pub use meeting_search::MatchLocation;
 
 /// One stored meeting. No transcript text: the list never needs it, and a `Debug` line never
 /// carries words (G7).
@@ -414,6 +430,8 @@ pub enum StoreError {
     Db(String),
     #[error("file error: {0}")]
     Io(String),
+    #[error("history is in use; try again")]
+    DictationBusy,
     #[error("no such history item")]
     NotFound,
     #[error("database schema version {0} is newer than this app supports")]
@@ -430,7 +448,24 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+/// A quick-history page holds excerpts only, not whole dictations or audio metadata.
+pub struct QuickPreview {
+    pub id: String,
+    pub created_at_ms: i64,
+    pub processed: String,
+    pub original: Option<String>,
+}
+
+pub const QUICK_PAGE_SIZE: usize = 8;
+
+// SQLite trim() defaults to ASCII space. Rust str::trim uses Unicode White_Space.
+const WHITE_SPACE: &str = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+
 pub struct Store {
+    dictation_removal: AtomicU64,
+    dictation_clipboard: RwLock<()>,
+    retention_days: std::sync::atomic::AtomicU8,
+    retention_gate: std::sync::RwLock<()>,
     conn: Mutex<Connection>,
     // Only in-process publication and explicit deletion of the same meeting contend.
     // Weak entries are swept so retention or long-running use cannot grow this map forever.
@@ -456,7 +491,16 @@ impl Store {
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         migrate(&mut conn, migrations)?;
+        let retention = if migrations.len() >= 11 {
+            capture_retention::policy(&conn)?.0
+        } else {
+            Default::default()
+        };
         Ok(Store {
+            dictation_removal: AtomicU64::new(0),
+            dictation_clipboard: RwLock::new(()),
+            retention_days: std::sync::atomic::AtomicU8::new(retention as u8),
+            retention_gate: Default::default(),
             conn: Mutex::new(conn),
             meeting_gates: Mutex::new(HashMap::new()),
         })
@@ -596,25 +640,63 @@ impl Store {
         row.transpose()
     }
 
-    /// Most recent completed dictations eligible for the copy-only history picker.
-    pub fn recent_successes(
+    /// Do not allow deletion or a second publish to finish inside an admitted clipboard
+    /// write. Never hold the global SQLite connection across clipboard I/O or wait on the OS
+    /// pasteboard from a deletion thread: a conflicting operation explicitly asks for a retry.
+    pub fn try_quick_publish<R>(&self, publish: impl FnOnce() -> R) -> Result<R, StoreError> {
+        let _guard = self
+            .dictation_clipboard
+            .try_write()
+            .map_err(|_| StoreError::DictationBusy)?;
+        Ok(publish())
+    }
+
+    /// Cheap visibility fence for in-process dictation deletions; not a persisted identifier.
+    pub fn dictation_removal(&self) -> u64 {
+        self.dictation_removal.load(Ordering::Acquire)
+    }
+
+    /// One page of retained, successful dictations. The timestamp/id cursor remains stable when
+    /// another dictation arrives. The ninth row only indicates that there is another page.
+    pub fn quick_history_page(
         &self,
         cutoff_ms: i64,
-        limit: u32,
-    ) -> Result<Vec<TranscriptRow>, StoreError> {
+        query: &str,
+        before: Option<&(i64, String)>,
+    ) -> Result<(u64, Vec<QuickPreview>), StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare_cached(concat!(
-            "SELECT ",
-            columns!(),
-            " FROM transcripts WHERE status = 'ok' AND text IS NOT NULL AND text != ''
-              AND created_at >= ?1 ORDER BY created_at DESC, id DESC LIMIT ?2"
-        ))?;
-        let rows = stmt.query_map(params![cutoff_ms, limit], read_row)?;
-        let mut result = Vec::new();
-        for row in rows {
-            result.push(row??);
-        }
-        Ok(result)
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, created_at, substr(trim(text, ?5), 1, 221),
+                 substr(trim(original, ?5), 1, 221)
+             FROM (SELECT id, created_at, text, status,
+                 CASE WHEN trim(raw_text, ?5) != '' THEN raw_text ELSE pre_refine_text END AS original
+                 FROM transcripts)
+             WHERE status = 'ok' AND trim(text, ?5) != ''
+             AND created_at >= ?1 AND created_at <= ?2
+             AND (?3 IS NULL OR (created_at, id) < (?2, ?3))
+             AND (?4 IS NULL OR text LIKE ?4 ESCAPE '\\' OR original LIKE ?4 ESCAPE '\\')
+             ORDER BY created_at DESC, id DESC LIMIT ?6"
+        )?;
+        let rows = stmt.query_map(
+            params![
+                cutoff_ms,
+                before.map_or(i64::MAX, |(ms, _)| *ms),
+                before.map(|(_, id)| id.as_str()),
+                like_pattern(query),
+                WHITE_SPACE,
+                (QUICK_PAGE_SIZE + 1) as i64,
+            ],
+            |r| {
+                Ok(QuickPreview {
+                    id: r.get(0)?,
+                    created_at_ms: r.get(1)?,
+                    processed: r.get(2)?,
+                    original: r.get::<_, Option<String>>(3)?.filter(|s| !s.is_empty()),
+                })
+            },
+        )?;
+        let result = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok((self.dictation_removal(), result))
     }
 
     /// Newest first. `query` is a plain substring (empty = everything); `%` and `_` are literal.
@@ -694,6 +776,10 @@ impl Store {
 
     /// Returns the audio path to delete (if the item had one). Totals are untouched.
     pub fn delete(&self, id: &str) -> Result<Option<String>, StoreError> {
+        let _guard = self
+            .dictation_clipboard
+            .try_read()
+            .map_err(|_| StoreError::DictationBusy)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let path: Option<String> = tx
@@ -704,32 +790,52 @@ impl Store {
             )
             .optional()?
             .flatten();
-        tx.execute("DELETE FROM transcripts WHERE id = ?1", [id])?;
+        let changed = tx.execute("DELETE FROM transcripts WHERE id = ?1", [id])?;
         tx.commit()?;
+        if changed != 0 {
+            self.dictation_removal.fetch_add(1, Ordering::Release);
+        }
         Ok(path)
     }
 
     /// Deletes all history; returns the audio paths to delete. Totals are untouched.
     pub fn delete_all(&self) -> Result<Vec<String>, StoreError> {
+        let _guard = self
+            .dictation_clipboard
+            .try_read()
+            .map_err(|_| StoreError::DictationBusy)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let paths = audio_paths_where(&tx, "1 = 1", [])?;
-        tx.execute("DELETE FROM transcripts", [])?;
+        let changed = tx.execute("DELETE FROM transcripts", [])?;
         tx.commit()?;
+        if changed != 0 {
+            self.dictation_removal.fetch_add(1, Ordering::Release);
+        }
         Ok(paths)
     }
 
     /// Retention: deletes `ok` items created before `cutoff_ms`; returns their audio paths (normally none).
     /// Failed and recovered items keep their audio until the user retries or deletes them.
     pub fn purge_before(&self, cutoff_ms: i64) -> Result<Vec<String>, StoreError> {
+        // Unlike an explicit delete, scheduled retention has nobody to click Retry. Queue the
+        // background purge behind an admitted copy, without holding the SQLite connection;
+        // normal reads/writes stay available while the pasteboard completes.
+        let _guard = self
+            .dictation_clipboard
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let paths = audio_paths_where(&tx, "status = 'ok' AND created_at < ?1", [cutoff_ms])?;
-        tx.execute(
+        let changed = tx.execute(
             "DELETE FROM transcripts WHERE status = 'ok' AND created_at < ?1",
             [cutoff_ms],
         )?;
         tx.commit()?;
+        if changed != 0 {
+            self.dictation_removal.fetch_add(1, Ordering::Release);
+        }
         Ok(paths)
     }
 
@@ -990,45 +1096,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Search all retained meetings, not just the recent list. The only transcript data that
-    /// leaves SQLite is the first matching frame. SQLite lower() folds ASCII; other scripts,
-    /// including Japanese, match literally. No LIKE wildcards, FTS copy or search history.
-    pub fn search_meetings(
-        &self,
-        query: &str,
-        cutoff_ms: i64,
-    ) -> Result<Vec<(MeetingRow, Option<u64>)>, StoreError> {
-        let query = query.trim();
-        if query.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn();
-        let mut stmt = conn.prepare_cached(concat!(
-            "WITH hits AS (
-                SELECT meeting_id, MIN(start_frame) AS first_frame
-                FROM meeting_turns WHERE instr(lower(text), lower(?1)) > 0
-                GROUP BY meeting_id
-             )
-             SELECT ",
-            meeting_select_columns!(),
-            ", hits.first_frame FROM meetings LEFT JOIN hits ON hits.meeting_id = meetings.id
-             WHERE started_at_ms >= ?2 AND (hits.first_frame IS NOT NULL
-                OR instr(lower(title), lower(?1)) > 0
-                OR instr(strftime('%Y-%m-%d %H:%M', started_at_ms/1000, 'unixepoch', 'localtime'),
-                         replace(?1, '/', '-')) > 0)
-             ORDER BY started_at_ms DESC, id DESC"
-        ))?;
-        let rows = stmt.query_map(rusqlite::params![query, cutoff_ms], |row| {
-            let frame = row.get::<_, Option<i64>>("first_frame")?.map(to_u64);
-            Ok(meeting_row(row)?.map(|meeting| (meeting, frame)))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row??);
-        }
-        Ok(out)
-    }
-
     pub fn meeting(&self, id: &str) -> Result<Option<MeetingRow>, StoreError> {
         let conn = self.conn();
         let mut stmt = conn.prepare_cached(concat!(
@@ -1087,6 +1154,9 @@ impl Store {
         id: &str,
         job: impl FnOnce() -> Result<T, StoreError>,
     ) -> Result<Option<T>, StoreError> {
+        let Ok(_retention) = self.retention_gate.try_read() else {
+            return Ok(None);
+        };
         let gate = {
             let mut gates = self
                 .meeting_gates
@@ -1211,7 +1281,8 @@ impl Store {
 
     /// Retention: deletes the records that started before `cutoff_ms` and returns their ids, so
     /// the caller can remove their scratch folders.
-    pub fn purge_meetings_before(&self, cutoff_ms: i64) -> Result<Vec<String>, StoreError> {
+    #[cfg(test)]
+    pub(crate) fn purge_meetings_before(&self, cutoff_ms: i64) -> Result<Vec<String>, StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let ids = {
@@ -1236,7 +1307,8 @@ impl Store {
     /// Every meeting id the database still knows (orphan scratch cleanup).
     pub fn meeting_ids(&self) -> Result<HashSet<String>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id FROM meetings")?;
+        let mut stmt =
+            conn.prepare("SELECT id FROM meetings UNION SELECT id FROM retired_capture_scratch")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = HashSet::new();
         for row in rows {
@@ -1613,6 +1685,65 @@ mod tests {
             error: Some("boom".into()),
             ..row(id, created, "")
         }
+    }
+
+    #[test]
+    fn quick_search_only_matches_the_original_that_can_actually_be_copied() {
+        let db = Store::open_in_memory().unwrap();
+        let mut available = row("available", 2, "final");
+        available.raw_text = Some("raw literal".into());
+        available.pre_refine_text = Some("hidden version".into());
+        db.insert(&available).unwrap();
+        let mut fallback = row("fallback", 1, &"表".repeat(5000));
+        fallback.raw_text = Some("\t\u{3000}".into());
+        fallback.pre_refine_text = Some("visible fallback".into());
+        db.insert(&fallback).unwrap();
+        assert!(
+            db.quick_history_page(0, "hidden", None)
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        let matched = db.quick_history_page(0, "visible", None).unwrap().1;
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, "fallback");
+        assert_eq!(matched[0].original.as_deref(), Some("visible fallback"));
+        assert_eq!(matched[0].processed.chars().count(), 221);
+        let matched = db.quick_history_page(0, "raw literal", None).unwrap().1;
+        assert_eq!(matched[0].original.as_deref(), Some("raw literal"));
+    }
+
+    #[test]
+    fn quick_picker_cursor_literal_search_and_retention_do_not_mix_records() {
+        let store = Store::open_in_memory().unwrap();
+        for i in 0..14 {
+            let mut record = row(&format!("id-{i:02}"), 500, "processed");
+            record.raw_text = Some(if i == 2 {
+                "試験%_".into()
+            } else {
+                "pQr".into()
+            });
+            store.insert(&record).unwrap();
+        }
+        store.insert(&failed("failed", 500, "spool")).unwrap();
+        store.insert(&row("expired", 100, "試験%_")).unwrap();
+        let (epoch, first) = store.quick_history_page(200, "", None).unwrap();
+        assert_eq!(first.len(), 9);
+        assert_eq!(first[0].id, "id-13");
+        let cursor = (first[7].created_at_ms, first[7].id.clone());
+        store.insert(&row("future", 600, "new")).unwrap();
+        let (_, second) = store.quick_history_page(200, "", Some(&cursor)).unwrap();
+        assert_eq!(second.len(), 6);
+        assert_eq!(second[0].id, "id-05");
+        let (_, literal) = store.quick_history_page(200, "試験%_", None).unwrap();
+        assert_eq!(literal.len(), 1);
+        assert_eq!(literal[0].id, "id-02");
+        assert_eq!(
+            store.quick_history_page(200, "PQR", None).unwrap().1.len(),
+            9
+        );
+        store.purge_before(200).unwrap();
+        assert_ne!(store.dictation_removal(), epoch);
     }
 
     #[test]

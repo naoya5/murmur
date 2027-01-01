@@ -112,6 +112,25 @@ impl MicLease {
         true
     }
 
+    /// Loan to the gesture that initiated a confirmed close, without opening the public
+    /// manual-mute lending path to a second press.
+    pub(crate) fn lend_exclusively(&self) -> Option<MicLease> {
+        let mut slot = self.slot.lock().ok()?;
+        if self.holder != Holder::Meeting
+            || slot.primary != Some(Holder::Meeting)
+            || slot.dictation_allowed
+            || slot.borrowed
+        {
+            return None;
+        }
+        slot.borrowed = true;
+        Some(MicLease {
+            holder: Holder::Dictation,
+            borrowed: true,
+            slot: self.slot.clone(),
+        })
+    }
+
     /// Atomic unmute check: no admitted dictation can race the device reopening.
     /// A failed check leaves the microphone muted until another explicit user request.
     pub(crate) fn try_block_dictation(&self) -> bool {

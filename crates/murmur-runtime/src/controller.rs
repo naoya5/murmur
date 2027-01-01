@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use murmur_core::Language;
 use murmur_core::annotations as ann;
 use murmur_core::catalog;
+use murmur_core::output_rules::Recipe;
 use murmur_core::ports::{CancelToken, RawTranscript, RefineError};
 use murmur_core::refine::{self, Glossary, RefineKind, RefinePlan, RefineStatus, RunReport};
 use murmur_core::session::{
@@ -30,6 +31,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::adapters::audio::{self, AudioConfig, AudioError, AudioEvent, CapturedAudio, Recorder};
 use crate::adapters::frontmost::{self, FrontApp};
+use crate::adapters::hotkeys::{ModeChord, parse_accelerator};
 use crate::adapters::output::{self, DeliverOptions};
 use crate::adapters::pointer::{self, PointerEvent, PointerFeed};
 use crate::adapters::screen::{
@@ -93,6 +95,10 @@ pub enum Msg {
     TranslateHotkey,
     /// The optional history picker can only take focus between dictation sessions.
     QuickHistoryHotkey,
+    ModeShortcut {
+        chord: ModeChord,
+        pressed: bool,
+    },
     /// The annotations hotkey. The permissions are checked here, right before use (G8).
     AnnotationsHotkey,
     CaptureOpened {
@@ -201,12 +207,16 @@ impl Drop for CaptureAdmission {
 }
 
 struct PendingCapture {
+    backup: Option<audio::PinnedMics>,
+    required_device_id: Option<String>,
     lease: Arc<MicLease>,
     cancel: CancelToken,
 }
 
 /// Per-session data that the pure machine does not hold.
 struct SessionCtx {
+    _mode_lease: Option<Arc<()>>,
+    recipe_settings: Option<Arc<Settings>>,
     profile: Option<ActiveProfile>,
     language: Language,
     haas_offline: murmur_core::settings::HaasOffline,
@@ -218,10 +228,12 @@ struct SessionCtx {
     t_hotkey: Instant,
     t_stop: Option<Instant>,
     recorder: Option<Recorder>,
+    mic_interrupted: bool,
     /// Retain the existing session-wide reservation. The opening task and physical device owner
     /// also hold the same lease, so dropping this context cannot release an open stream.
     _lease: Option<Arc<MicLease>>,
     capture_admission: CaptureAdmission,
+    handoff: Option<crate::meetings::handoff::ReturnGuard>,
     paused: bool,
     stop_requested: bool,
     /// Resolves once the recorder has stopped and the spool is complete.
@@ -253,10 +265,44 @@ enum ProfileSource {
 
 #[derive(Clone, Copy)]
 struct ActiveProfile {
+    shortcut: Option<ModeChord>,
+    development_prompt: bool,
+    recipe: Recipe,
     style: DictationStyle,
     source: ProfileSource,
     /// Missing identity on an explicitly chosen mode means copy-only, never unguarded paste.
     pid: Option<i32>,
+}
+
+/// Carry the rule, style and dictionary from one settings publication through the
+/// hotkey → capture transition, independent of later device or consent settings.
+#[derive(Default)]
+struct PendingProfile {
+    profile: Option<ActiveProfile>,
+    recipe_settings: Option<Arc<Settings>>,
+}
+
+impl PendingProfile {
+    fn resolve(
+        settings: &Arc<Settings>,
+        idle: bool,
+        app_target: impl FnOnce() -> Option<(i32, String)>,
+        manual_pid: impl FnOnce() -> Option<i32>,
+    ) -> Self {
+        Self::new(
+            settings,
+            start_profile(settings, idle, app_target, manual_pid),
+        )
+    }
+
+    fn new(settings: &Arc<Settings>, profile: Option<ActiveProfile>) -> Self {
+        Self {
+            profile,
+            recipe_settings: profile
+                .filter(|p| !p.development_prompt && !p.recipe.empty())
+                .map(|_| Arc::clone(settings)),
+        }
+    }
 }
 
 fn start_profile(
@@ -271,6 +317,9 @@ fn start_profile(
     if let Some(mode) = settings.dictation_modes.active() {
         // A user-selected mode needs only the PID for the delivery fence, never an app ID.
         return Some(ActiveProfile {
+            shortcut: None,
+            development_prompt: mode.development_prompt,
+            recipe: settings.output_rules.mode(mode.id),
             style: mode.style,
             source: ProfileSource::Manual,
             pid: manual_pid(),
@@ -282,9 +331,37 @@ fn start_profile(
     let (pid, bundle_id) = app_target()?;
     let style = settings.dictation_style(&bundle_id)?;
     Some(ActiveProfile {
+        recipe: settings.output_rules.app(&bundle_id),
         style,
         source: ProfileSource::App,
+        shortcut: None,
+        development_prompt: false,
         pid: Some(pid),
+    })
+}
+
+/// Resolve both stable mode ID and physical combination, so a delayed key notification
+/// cannot activate a renamed binding on another key or degrade to Automatic.
+fn shortcut_profile(
+    settings: &Settings,
+    chord: ModeChord,
+    pid: impl FnOnce() -> Option<i32>,
+) -> Option<ActiveProfile> {
+    let entry = settings
+        .dictation_modes
+        .entries
+        .iter()
+        .find(|m| m.id == chord.mode)?;
+    if parse_accelerator(entry.shortcut.as_deref()?).ok()?.id() != chord.physical {
+        return None;
+    }
+    Some(ActiveProfile {
+        shortcut: Some(chord),
+        development_prompt: entry.development_prompt,
+        recipe: settings.output_rules.mode(entry.id),
+        style: entry.style,
+        source: ProfileSource::Manual,
+        pid: pid(),
     })
 }
 
@@ -293,12 +370,37 @@ fn profile_refine(
     language: Language,
     profile: Option<ActiveProfile>,
 ) -> Option<RefinePlan> {
-    if profile
-        .is_some_and(|p| p.source == ProfileSource::Manual || p.style != DictationStyle::Polished)
-    {
+    if profile.is_some_and(|p| {
+        !p.recipe.empty()
+            || p.source == ProfileSource::Manual
+            || p.style != DictationStyle::Polished
+    }) {
         return None;
     }
     settings.dictation_refine(language)
+}
+
+fn format_dictation(
+    raw: &str,
+    language: Language,
+    settings: &Settings,
+    profile: Option<ActiveProfile>,
+    recipe_settings: Option<&Settings>,
+    model_id: &str,
+    has_vocabulary: bool,
+) -> String {
+    if profile.is_some_and(|p| p.development_prompt) {
+        return raw.to_owned();
+    }
+    if let (Some(profile), Some(start)) = (profile, recipe_settings)
+        && !profile.recipe.empty()
+    {
+        return profile
+            .recipe
+            .run(raw, language, profile.style, &start.dictionary);
+    }
+    let opts = dictation_format_options(settings, profile, model_id, has_vocabulary);
+    text::format(raw, language, &opts, &settings.dictionary)
 }
 
 fn dictation_format_options(
@@ -359,7 +461,8 @@ pub struct Controller {
     origin: Instant,
     sessions: HashMap<SessionId, SessionCtx>,
     language_override: Option<Language>,
-    profile_override: Option<ActiveProfile>,
+    profile_override: PendingProfile,
+    mode_lease: Option<Arc<()>>,
     last_language: Language,
     tx: mpsc::UnboundedSender<Msg>,
     /// The app in front at the annotations hotkey, until its session starts the screen.
@@ -378,7 +481,8 @@ pub fn spawn(host: Host, services: Arc<App>) -> ControllerHandle {
         origin: Instant::now(),
         sessions: HashMap::new(),
         language_override: None,
-        profile_override: None,
+        profile_override: PendingProfile::default(),
+        mode_lease: None,
         last_language,
         front_at_hotkey: None,
         tx: tx.clone(),
@@ -407,7 +511,8 @@ impl Controller {
                 }
                 // An alternate-hotkey press the machine ignored must not change a later recording.
                 self.language_override = None;
-                self.profile_override = None;
+                self.profile_override = PendingProfile::default();
+                self.mode_lease = None;
                 self.publish();
             }
         }
@@ -415,18 +520,41 @@ impl Controller {
 
     /// Turns a message into a core event, updating session context on the way.
     fn translate(&mut self, msg: Msg) -> Option<Event> {
+        let active = self.machine.active_session();
+        let owner = active.and_then(|id| self.sessions.get(&id)?.profile?.shortcut);
+        if owner.is_some()
+            && matches!(
+                &msg,
+                Msg::Core(Event::HotkeyDown { .. } | Event::HotkeyUp)
+                    | Msg::HotkeyDownWithLanguage(_)
+                    | Msg::TranslateHotkey
+            )
+        {
+            return None;
+        }
         match msg {
             Msg::Core(mut event) => {
+                if let Event::MicDisconnected { session } = &event
+                    && matches!(
+                        self.machine.view(self.now()),
+                        PillView::Recording { .. } | PillView::CancelPending { .. }
+                    )
+                    && self.machine.active_session() == Some(*session)
+                    && let Some(ctx) = self.sessions.get_mut(session)
+                {
+                    ctx.mic_interrupted = true;
+                }
                 if let Event::HotkeyDown { refine, .. } = &mut event {
                     let settings = self.services.settings();
                     self.language_override = Some(settings.language);
-                    self.profile_override = start_profile(
+                    self.profile_override = PendingProfile::resolve(
                         &settings,
                         self.machine.active_session().is_none(),
                         frontmost::dictation_identity,
                         frontmost::external_active_pid,
                     );
-                    *refine = profile_refine(&settings, settings.language, self.profile_override);
+                    *refine =
+                        profile_refine(&settings, settings.language, self.profile_override.profile);
                 }
                 // A click on the "Screen Recording is needed" notice opens the settings pane.
                 // This lives here, not in the core: it is a window action, not a transition.
@@ -443,7 +571,7 @@ impl Controller {
             Msg::HotkeyDownWithLanguage(language) => {
                 self.language_override = Some(language);
                 let settings = self.services.settings();
-                self.profile_override = start_profile(
+                self.profile_override = PendingProfile::resolve(
                     &settings,
                     self.machine.active_session().is_none(),
                     frontmost::dictation_identity,
@@ -451,7 +579,33 @@ impl Controller {
                 );
                 Some(Event::HotkeyDown {
                     mode: settings.record_mode,
-                    refine: profile_refine(&settings, language, self.profile_override),
+                    refine: profile_refine(&settings, language, self.profile_override.profile),
+                })
+            }
+            Msg::ModeShortcut { chord, pressed } => {
+                let settings = self.services.settings();
+                if active.is_some() {
+                    if owner != Some(chord) {
+                        return None;
+                    }
+                } else {
+                    if !pressed {
+                        return None;
+                    }
+                    let pin = self.services.hotkeys()?.pin_mode(chord)?;
+                    let profile =
+                        shortcut_profile(&settings, chord, frontmost::external_active_pid)?;
+                    self.profile_override = PendingProfile::new(&settings, Some(profile));
+                    self.mode_lease = Some(pin);
+                    self.language_override = Some(settings.language);
+                }
+                Some(if pressed {
+                    Event::HotkeyDown {
+                        mode: settings.record_mode,
+                        refine: None,
+                    }
+                } else {
+                    Event::HotkeyUp
                 })
             }
             Msg::QuickHistoryHotkey => {
@@ -568,6 +722,25 @@ impl Controller {
         };
         match result {
             Ok(recorder) => {
+                let switching = ctx.handoff.is_some();
+                if let Some(handoff) = &ctx.handoff {
+                    if !handoff.opened() {
+                        // A released key, cancel, stop or newer meeting invalidated the queued
+                        // open. Never install that recorder or make its samples deliverable.
+                        task::spawn_blocking(move || {
+                            if let Ok(audio) = recorder.stop() {
+                                let _ = std::fs::remove_file(audio.spool_path);
+                            }
+                        });
+                        return Some(Event::CaptureFailed {
+                            session,
+                            error: CaptureError::Busy,
+                        });
+                    }
+                    if self.services.settings().sounds {
+                        sounds::play(Cue::Start);
+                    }
+                }
                 tracing::info!(
                     session = session.0,
                     open_ms = ctx.t_hotkey.elapsed().as_millis() as u64,
@@ -576,9 +749,16 @@ impl Controller {
                 if ctx.paused {
                     recorder.set_paused(true);
                 }
+                let show_backup = recorder.using_backup() && !ctx.stop_requested;
                 ctx.recorder = Some(recorder);
                 if ctx.stop_requested {
                     Self::stop_recorder(ctx, self.tx.clone(), session);
+                } else if show_backup {
+                    // CaptureOpened is not a machine transition. Publish the actual route now.
+                    self.publish();
+                }
+                if switching {
+                    self.publish();
                 }
                 None
             }
@@ -619,14 +799,15 @@ impl Controller {
                         TranscribeOutcome::Failed(FailureKind::EmptyResult)
                     }
                     Some(raw) => {
-                        let opts = dictation_format_options(
+                        let formatted = format_dictation(
+                            &raw.text,
+                            ctx.language,
                             &settings,
                             ctx.profile,
+                            ctx.recipe_settings.as_deref(),
                             output.model_id,
                             output.custom_vocabulary,
                         );
-                        let formatted =
-                            text::format(&raw.text, ctx.language, &opts, &settings.dictionary);
                         ctx.raw = Some(raw);
                         if formatted.is_empty() {
                             TranscribeOutcome::Failed(FailureKind::EmptyResult)
@@ -689,13 +870,20 @@ impl Controller {
     }
 
     fn execute(&mut self, effect: Effect) {
-        self.cue(&effect);
+        if !matches!(effect, Effect::StartCapture { .. }) {
+            self.cue(&effect);
+        }
         match effect {
             Effect::StartCapture { session, kind } => self.start_capture(session, kind),
             Effect::PauseCapture { session } => self.set_paused(session, true),
             Effect::ResumeCapture { session } => self.set_paused(session, false),
             Effect::StopCapture { session } => {
                 if let Some(ctx) = self.sessions.get_mut(&session) {
+                    if !matches!(self.machine.state(), State::Transcribing(_))
+                        && let Some(guard) = &ctx.handoff
+                    {
+                        guard.abort();
+                    }
                     ctx.t_stop = Some(Instant::now());
                     Self::stop_recorder(ctx, self.tx.clone(), session);
                 }
@@ -888,9 +1076,12 @@ impl Controller {
     }
 
     fn start_capture(&mut self, session: SessionId, kind: SessionKind) {
-        let settings = self.services.settings();
+        let (settings, generation) = self.services.capture_settings();
         let language = self.language_override.take().unwrap_or(settings.language);
-        let profile = self.profile_override.take();
+        let PendingProfile {
+            profile,
+            recipe_settings,
+        } = std::mem::take(&mut self.profile_override);
         self.last_language = language;
         // The microphone is one resource: a meeting holding it refuses this start instead of
         // opening the device beside it. Nothing is warmed or deferred when it is taken.
@@ -904,14 +1095,26 @@ impl Controller {
         let lease = self.services.mic_lease().try_acquire(holder).map(Arc::new);
         let owner_lease = lease.clone();
         let capture_cancel = CancelToken::new();
+        // A manually muted meeting is handled by the ordinary lease above. Only an
+        // explicitly enabled, live meeting can enter the asynchronous close handshake.
+        let handoff = if holder == Holder::Dictation && lease.is_none() {
+            self.services
+                .meetings()
+                .and_then(|m| m.begin_dictation_handoff(capture_cancel.clone()))
+        } else {
+            None
+        };
+        let (grant, guard) = handoff.unzip();
+        let admitted = lease.is_some() || grant.is_some();
+        if grant.is_none() {
+            self.cue(&Effect::StartCapture { session, kind });
+        }
         // Foreground dictation has priority over the shared cleanup sidecar.
-        if lease.is_some()
-            && let Some(meetings) = self.services.meetings()
-        {
+        if admitted && let Some(meetings) = self.services.meetings() {
             meetings.cancel_notes();
         }
         // A refused start warms nothing and opens nothing: it reports at once.
-        let busy = lease.is_none();
+        let busy = !admitted;
         let spool_path = self
             .services
             .paths()
@@ -974,6 +1177,8 @@ impl Controller {
         self.sessions.insert(
             session,
             SessionCtx {
+                _mode_lease: self.mode_lease.take(),
+                recipe_settings,
                 profile,
                 language,
                 haas_offline: settings.haas_v15.offline(),
@@ -985,8 +1190,10 @@ impl Controller {
                 t_hotkey: Instant::now(),
                 t_stop: None,
                 recorder: None,
+                mic_interrupted: false,
                 _lease: lease,
                 capture_admission: CaptureAdmission(capture_cancel.clone()),
+                handoff: guard,
                 paused: false,
                 stop_requested: false,
                 audio_tx: Some(audio_tx),
@@ -1005,7 +1212,7 @@ impl Controller {
             },
         );
         // Refused: the microphone is held by a meeting. Report at once and open nothing.
-        let Some(owner_lease) = owner_lease else {
+        if busy {
             tracing::warn!(
                 session = session.0,
                 "the microphone is held by another capture"
@@ -1028,7 +1235,30 @@ impl Controller {
         let tx = self.tx.clone();
         let host = self.host.clone();
         let device = settings.microphone.clone();
+        // A loan targets the exact meeting microphone, never a fallback device.
+        let backup = if holder == Holder::Dictation && grant.is_none() {
+            settings
+                .backup_microphone
+                .clone()
+                .map(|pair| audio::PinnedMics { pair, generation })
+        } else {
+            None
+        };
         task::spawn(async move {
+            let required_device_id = grant.as_ref().map(|g| g.device_id.clone());
+            let lease = match (owner_lease, grant) {
+                (Some(lease), _) => Some(lease),
+                (_, Some(grant)) => grant.wait().await,
+                _ => None,
+            };
+            let Some(owner_lease) = lease else {
+                capture_cancel.cancel();
+                let _ = tx.send(Msg::CaptureOpened {
+                    session,
+                    result: Err(CaptureError::Busy),
+                });
+                return;
+            };
             let result = open_microphone(
                 host,
                 tx.clone(),
@@ -1037,6 +1267,8 @@ impl Controller {
                 spool_path,
                 tap,
                 PendingCapture {
+                    backup,
+                    required_device_id,
                     lease: owner_lease,
                     cancel: capture_cancel,
                 },
@@ -1056,6 +1288,9 @@ impl Controller {
     fn set_paused(&mut self, session: SessionId, paused: bool) {
         if let Some(ctx) = self.sessions.get_mut(&session) {
             ctx.paused = paused;
+            if paused && let Some(handoff) = &ctx.handoff {
+                handoff.abort();
+            }
             if let Some(recorder) = &ctx.recorder {
                 recorder.set_paused(paused);
             }
@@ -1066,6 +1301,10 @@ impl Controller {
     fn stop_recorder(ctx: &mut SessionCtx, tx: mpsc::UnboundedSender<Msg>, session: SessionId) {
         let Some(recorder) = ctx.recorder.take() else {
             // Still opening: stop as soon as it opens (`on_capture_opened`).
+            if let Some(h) = &ctx.handoff {
+                h.abort();
+                ctx.capture_admission.0.cancel();
+            }
             ctx.stop_requested = true;
             return;
         };
@@ -1073,8 +1312,16 @@ impl Controller {
             return;
         };
         let spool_path = ctx.spool_path.clone();
+        let handoff = ctx.handoff.take();
         task::spawn(async move {
-            let stopped = task::spawn_blocking(move || recorder.stop()).await;
+            let stopped = task::spawn_blocking(move || {
+                let (audio, healthy) = recorder.stop_with_owner_ack()?;
+                if let Some(handoff) = handoff {
+                    handoff.finished(healthy && !audio.pcm.is_empty());
+                }
+                Ok::<_, AudioError>(audio)
+            })
+            .await;
             let captured = match stopped {
                 Ok(Ok(CapturedAudio {
                     pcm,
@@ -1230,6 +1477,24 @@ impl Controller {
                 refine.refine_ms = refine.started.map(|t| t.elapsed().as_millis() as u64);
             }
         }
+        if let Some(ctx) = self.sessions.get(&session)
+            && ctx.profile.is_some_and(|p| p.development_prompt)
+        {
+            let host = self.host.clone();
+            let language = ctx.language;
+            let tx = self.tx.clone();
+            // No clipboard, key event, model cleanup or ordinary delivery fallback on this path.
+            let _preview_job = task::spawn_blocking(move || {
+                let shown = host.show_development_prompt(text.0, language);
+                let outcome = if shown {
+                    DeliveryOutcome::Previewed
+                } else {
+                    DeliveryOutcome::PreviewUnavailable
+                };
+                let _ = tx.send(Msg::Core(Event::Delivered { session, outcome }));
+            });
+            return;
+        }
         let target = delivery_target(self.sessions.get(&session).and_then(|ctx| ctx.profile));
         let tx = self.tx.clone();
         task::spawn(async move {
@@ -1337,6 +1602,7 @@ impl Controller {
             return;
         };
         ctx.capture_admission.0.cancel();
+        drop(ctx.handoff.take());
         self.cancel_stream(&ctx);
         if ctx.recorder.is_some() || ctx.audio_tx.is_some() {
             Self::stop_recorder(&mut ctx, self.tx.clone(), session);
@@ -2121,6 +2387,7 @@ impl Controller {
             return;
         };
         ctx.capture_admission.0.cancel();
+        drop(ctx.handoff.take());
         self.cancel_stream(&ctx);
         ctx.cancel.cancel();
         if ctx.recorder.is_some() || ctx.audio_tx.is_some() {
@@ -2173,8 +2440,21 @@ impl Controller {
                 screen_lost: self.machine.screen_lost(),
             }
         });
+        let capture = self
+            .machine
+            .active_session()
+            .and_then(|s| self.sessions.get(&s));
         let state = PillSnapshot {
+            using_backup: capture
+                .and_then(|c| c.recorder.as_ref())
+                .is_some_and(Recorder::using_backup),
+            mic_interrupted: capture.is_some_and(|c| c.mic_interrupted),
             view,
+            waiting_for_meeting_mic: self
+                .machine
+                .active_session()
+                .and_then(|id| self.sessions.get(&id))
+                .is_some_and(|ctx| ctx.handoff.is_some() && ctx.recorder.is_none()),
             language: self.last_language,
             refine: self.machine.active_refine(),
             annotation,
@@ -2259,11 +2539,13 @@ async fn open_microphone(
         return Err(CaptureError::DeviceError);
     }
     // The debug WAV device is a file, not the microphone: no permission is involved.
-    let wav_device =
-        cfg!(debug_assertions) && device.as_deref().is_some_and(|d| d.starts_with("wav:"));
+    let wav_device = cfg!(debug_assertions)
+        && owner.backup.is_none()
+        && owner.required_device_id.is_none()
+        && device.as_deref().is_some_and(|d| d.starts_with("wav:"));
     let permission = match macos::microphone_permission() {
         _ if wav_device => Permission::Granted,
-        Permission::NotDetermined => {
+        Permission::NotDetermined if owner.required_device_id.is_none() => {
             tokio::time::timeout(PERMISSION_PROMPT_TIMEOUT, macos::request_microphone())
                 .await
                 .unwrap_or(Permission::NotDetermined)
@@ -2290,10 +2572,18 @@ async fn open_microphone(
     };
     let open_cancel = owner.cancel.clone();
     let job = task::spawn_blocking(move || {
-        Recorder::start_with_lease(cfg, on_event, owner.lease, owner.cancel)
+        Recorder::start_with_lease(
+            cfg,
+            on_event,
+            owner.lease,
+            owner.cancel,
+            owner.backup,
+            owner.required_device_id,
+        )
     });
     match tokio::time::timeout(OPEN_TIMEOUT + Duration::from_millis(500), job).await {
         Ok(Ok(Ok(recorder))) => Ok(recorder),
+        Ok(Ok(Err(AudioError::PermissionDenied))) => Err(CaptureError::PermissionDenied),
         Ok(Ok(Err(AudioError::NoDevice))) => Err(CaptureError::NoDevice),
         Ok(Ok(Err(AudioError::OpenTimeout))) | Err(_) => {
             // The blocking job may start late or still be in an OS call. Revoke its
@@ -2310,6 +2600,164 @@ async fn open_microphone(
 mod profile_tests {
     use super::*;
     use murmur_core::settings::AppDictationProfile;
+
+    #[test]
+    fn recipe_uses_start_target_style_and_words_not_late_settings() {
+        use murmur_core::output_rules::{Recipe, Step, Target};
+        use murmur_core::settings::DictionaryScope;
+        let mut s = Settings {
+            dictation_profiles_enabled: true,
+            refine_enabled: true,
+            ..Settings::default()
+        };
+        let target = Target::App("org.example.Editor".into());
+        s.dictation_profiles.push(AppDictationProfile {
+            bundle_id: "org.example.Editor".into(),
+            style: DictationStyle::Polished,
+        });
+        s.output_rules.set(
+            &target,
+            Recipe::try_from(vec![Step::Dictionary, Step::SentenceLines]).unwrap(),
+        );
+        s.dictionary.push(DictionaryEntry {
+            id: "demo".into(),
+            written: "Murmur".into(),
+            readings: vec!["まーまー".into()],
+            scope: DictionaryScope::Ja,
+        });
+        let s = Arc::new(s);
+        let mut late = Arc::clone(&s);
+        let captured = PendingProfile::resolve(
+            &s,
+            true,
+            || {
+                // Simulate another settings writer while resolving the frontmost app.
+                let mut next = (*s).clone();
+                next.output_rules.set(&target, Recipe::default());
+                next.dictionary.clear();
+                late = Arc::new(next);
+                Some((42, "org.example.Editor".into()))
+            },
+            || panic!("not a manual mode"),
+        );
+        assert!(profile_refine(&s, Language::Ja, captured.profile).is_none());
+        assert_eq!(delivery_target(captured.profile), DictationTarget::Only(42));
+        assert!(Arc::ptr_eq(captured.recipe_settings.as_ref().unwrap(), &s));
+        assert!(late.dictionary.is_empty());
+        let raw = "まーまー。次";
+        assert_eq!(
+            format_dictation(
+                raw,
+                Language::Ja,
+                &late,
+                captured.profile,
+                captured.recipe_settings.as_deref(),
+                "haas",
+                true
+            ),
+            "Murmur。\n次"
+        );
+        assert_eq!(
+            format_dictation(raw, Language::Ja, &late, None, None, "haas", true),
+            text::format(
+                raw,
+                Language::Ja,
+                &dictation_format_options(&late, None, "haas", true),
+                &[]
+            )
+        );
+    }
+
+    #[test]
+    fn shortcut_rules_are_scoped_and_development_prompt_keeps_exact_raw() {
+        use murmur_core::output_rules::{Step, Target};
+        use murmur_core::settings::DictionaryScope;
+        let mut settings = Settings::default();
+        let active = settings
+            .dictation_modes
+            .save_mode(None, "Mail", DictationStyle::Polished)
+            .unwrap();
+        let code = settings
+            .dictation_modes
+            .save_mode(None, "Code", DictationStyle::Plain)
+            .unwrap();
+        settings.dictation_modes.select(Some(active));
+        settings.dictation_modes.entries[1].shortcut = Some("Ctrl+Shift+D".into());
+        let chord = ModeChord {
+            mode: code,
+            physical: parse_accelerator("Ctrl+Shift+D").unwrap().id(),
+        };
+        let recipe = Recipe::try_from(vec![Step::Dictionary, Step::SentenceLines]).unwrap();
+        settings.output_rules.set(
+            &Target::Mode(active),
+            Recipe::try_from(vec![Step::Style]).unwrap(),
+        );
+        settings.output_rules.set(&Target::Mode(code), recipe);
+        settings.dictionary.push(DictionaryEntry {
+            id: "demo".into(),
+            written: "Murmur".into(),
+            readings: vec!["まーまー".into()],
+            scope: DictionaryScope::Ja,
+        });
+        let start = Arc::new(settings.clone());
+        let profile = shortcut_profile(&start, chord, || None).unwrap();
+        let pending = PendingProfile::new(&start, Some(profile));
+        assert!(Arc::ptr_eq(
+            pending.recipe_settings.as_ref().unwrap(),
+            &start
+        ));
+        settings
+            .output_rules
+            .set(&Target::Mode(code), Recipe::default());
+        settings.dictionary.clear();
+        let raw = "まーまー。次";
+        assert_eq!(profile.recipe, recipe);
+        assert_eq!(
+            format_dictation(
+                raw,
+                Language::Ja,
+                &settings,
+                pending.profile,
+                pending.recipe_settings.as_deref(),
+                "haas",
+                true
+            ),
+            "Murmur。\n次"
+        );
+        assert_eq!(settings.dictation_modes.active_id, Some(active));
+        assert_eq!(delivery_target(Some(profile)), DictationTarget::CopyOnly);
+        let mut preview_settings = (*start).clone();
+        preview_settings.dictation_modes.entries[1].development_prompt = true;
+        let preview = shortcut_profile(&preview_settings, chord, || None).unwrap();
+        assert!(
+            PendingProfile::new(&Arc::new(preview_settings.clone()), Some(preview))
+                .recipe_settings
+                .is_none()
+        );
+        assert!(profile_refine(&preview_settings, Language::Ja, Some(preview)).is_none());
+        let original = "  まーまー。次  \n--dry-run";
+        assert_eq!(
+            format_dictation(
+                original,
+                Language::Ja,
+                &preview_settings,
+                Some(preview),
+                Some(&start),
+                "haas",
+                true
+            )
+            .as_bytes(),
+            original.as_bytes()
+        );
+        assert!(Target::Mode(code).style(&preview_settings).is_none());
+        preview_settings.prune_output_rules();
+        assert_eq!(preview_settings.output_rules.mode(code), recipe);
+        preview_settings.dictation_modes.entries[1].development_prompt = false;
+        assert_eq!(
+            Target::Mode(code).style(&preview_settings),
+            Some(DictationStyle::Plain)
+        );
+    }
 
     #[test]
     fn pending_permission_cannot_admit_a_dropped_session() {
@@ -2357,6 +2805,42 @@ mod profile_tests {
             (false, false),
             "session is immutable"
         );
+    }
+
+    #[test]
+    fn mode_key_uses_a_single_recording_snapshot_without_mutating_active_or_falling_back() {
+        let mut settings = Settings::default();
+        let mail = settings
+            .dictation_modes
+            .save_mode(None, "メール", DictationStyle::Polished)
+            .unwrap();
+        let dev = settings
+            .dictation_modes
+            .save_mode(None, "Dev", DictationStyle::Plain)
+            .unwrap();
+        settings.dictation_modes.select(Some(mail));
+        let entry = &mut settings.dictation_modes.entries[1];
+        entry.shortcut = Some("Ctrl+Shift+D".into());
+        entry.development_prompt = true;
+        let chord = ModeChord {
+            mode: dev,
+            physical: parse_accelerator("Shift+Ctrl+D").unwrap().id(),
+        };
+        let snapshot = shortcut_profile(&settings, chord, || None).unwrap();
+        assert_eq!(snapshot.shortcut, Some(chord));
+        assert_eq!(settings.dictation_modes.active_id, Some(mail));
+        settings.dictation_modes.entries[1].development_prompt = false;
+        settings.dictation_modes.entries[1].shortcut = Some("F5".into());
+        assert!(snapshot.development_prompt);
+        assert!(
+            shortcut_profile(&settings, chord, || panic!(
+                "stale key should not inspect focus"
+            ))
+            .is_none()
+        );
+        settings.dictation_modes.remove(dev);
+        assert!(shortcut_profile(&settings, chord, || None).is_none());
+        assert_eq!(delivery_target(Some(snapshot)), DictationTarget::CopyOnly);
     }
 
     #[test]
@@ -2421,8 +2905,11 @@ mod profile_tests {
     fn presets_do_not_enable_cleanup_without_global_opt_in_or_for_english() {
         let mut settings = Settings::default();
         let polish = Some(ActiveProfile {
+            recipe: Recipe::default(),
             style: DictationStyle::Polished,
             source: ProfileSource::App,
+            shortcut: None,
+            development_prompt: false,
             pid: Some(42),
         });
         assert!(profile_refine(&settings, Language::Ja, polish).is_none());
@@ -2432,8 +2919,11 @@ mod profile_tests {
         assert!(profile_refine(&settings, Language::En, polish).is_none());
         for style in [DictationStyle::Plain, DictationStyle::Casual] {
             let preset = Some(ActiveProfile {
+                recipe: Recipe::default(),
                 style,
                 source: ProfileSource::App,
+                shortcut: None,
+                development_prompt: false,
                 pid: Some(42),
             });
             assert!(profile_refine(&settings, Language::Ja, preset).is_none());

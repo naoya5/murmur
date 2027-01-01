@@ -117,8 +117,11 @@ pub type ClickHandler = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// The pill's state: the runtime's last snapshot, the levels and the clock.
 pub struct Pill {
+    using_backup: bool,
+    mic_interrupted: bool,
     /// What to show. `Hidden` draws nothing and the panel is not on screen.
     pub view: PillView,
+    waiting_for_meeting_mic: bool,
     /// The recording language, for the round mark (`あ` or `A`).
     pub language: Language,
     /// The model step planned for this session, if any (a translation shows `JA -> EN`).
@@ -149,7 +152,10 @@ impl Pill {
     /// A pill with nothing to show.
     pub fn new(ui_ja: bool) -> Pill {
         Pill {
+            using_backup: false,
+            mic_interrupted: false,
             view: PillView::Hidden,
+            waiting_for_meeting_mic: false,
             language: Language::Ja,
             refine: None,
             annotation: None,
@@ -167,7 +173,10 @@ impl Pill {
     /// Takes a snapshot the runtime pushed. A view that is not a recording starts the wave flat,
     /// so the next recording never begins with the last one's levels.
     pub fn apply(&mut self, snapshot: &PillSnapshot) {
+        self.using_backup = snapshot.using_backup;
+        self.mic_interrupted = snapshot.mic_interrupted;
         self.view = snapshot.view;
+        self.waiting_for_meeting_mic = snapshot.waiting_for_meeting_mic;
         self.language = snapshot.language;
         self.refine = snapshot.refine;
         self.annotation = snapshot.annotation;
@@ -259,10 +268,22 @@ impl Pill {
         let t = self.strings();
         match &self.view {
             PillView::Hidden => String::new(),
+            PillView::Recording { .. } if self.waiting_for_meeting_mic => {
+                self.strings().waiting_meeting_mic.to_owned()
+            }
             PillView::Recording { .. } => {
-                format!("{} {}", t.recording, format_clock(self.elapsed_ms()))
+                format!(
+                    "{} {}",
+                    if self.using_backup {
+                        t.backup_mic
+                    } else {
+                        t.recording
+                    },
+                    format_clock(self.elapsed_ms())
+                )
             }
             PillView::CancelPending { .. } => t.esc_to_undo.to_owned(),
+            PillView::Transcribing if self.mic_interrupted => t.mic_interrupted.to_owned(),
             PillView::Transcribing => t.transcribing.to_owned(),
             PillView::Refining { task } => t.refining(*task).to_owned(),
             PillView::Delivering => t.transcribing.to_owned(),
@@ -352,6 +373,11 @@ fn capsule(pill: &Pill, theme: &Palette, busy: bool) -> El {
     }
     match &pill.view {
         PillView::Hidden => capsule,
+        PillView::Recording { .. } if pill.waiting_for_meeting_mic => capsule.child(
+            text(pill.strings().waiting_meeting_mic)
+                .key("waiting-meeting-mic")
+                .color(theme.ink),
+        ),
         PillView::Recording { .. } => recording_body(pill, theme, capsule, pill.elapsed_ms()),
         PillView::CancelPending { .. } => undo_body(pill, theme, capsule, pill.remaining_ms()),
         PillView::Transcribing | PillView::Refining { .. } | PillView::Delivering => {
@@ -378,6 +404,14 @@ fn recording_body(pill: &Pill, theme: &Palette, capsule: El, elapsed_ms: u64) ->
             .child(el().key("dot").size(8.0, 8.0).radius(4.0).fill(theme.red))
             .child(wave(pill, theme, WAVE_WIDTH, BAR_COUNT)),
     );
+    if pill.using_backup {
+        body = body.child(
+            text(t.backup_mic)
+                .key("backup-mic")
+                .font(TextStyle::new(12.0, 500.0))
+                .color(theme.yellow),
+        );
+    }
     if let Some(annotation) = pill.annotation {
         body = body.child(shot_mark(theme, annotation));
     }
@@ -430,7 +464,14 @@ fn busy_body(pill: &Pill, theme: &Palette, capsule: El) -> El {
     if let Some(mark) = language_mark(pill, theme) {
         body = body.child(mark);
     }
-    if let PillView::Refining { task } = &pill.view {
+    if pill.mic_interrupted {
+        body = body.child(
+            text(t.mic_interrupted)
+                .key("mic-interrupted")
+                .font(TextStyle::new(12.0, 500.0))
+                .color(theme.yellow),
+        );
+    } else if let PillView::Refining { task } = &pill.view {
         body = body.child(
             text(t.refining(*task))
                 .key("hint")
@@ -611,7 +652,10 @@ pub struct Strings {
     /// Whether these are the Japanese labels (the pill's UI language, not the dictation one).
     ja: bool,
     pub recording: &'static str,
+    backup_mic: &'static str,
+    mic_interrupted: &'static str,
     pub transcribing: &'static str,
+    pub waiting_meeting_mic: &'static str,
     pub translating: &'static str,
     pub cleaning: &'static str,
     pub esc_to_undo: &'static str,
@@ -684,7 +728,10 @@ impl Strings {
 const EN: Strings = Strings {
     ja: false,
     recording: "Recording",
+    backup_mic: "Backup mic",
+    mic_interrupted: "Mic stopped",
     transcribing: "Transcribing",
+    waiting_meeting_mic: "Switching microphone…",
     translating: "Translating",
     cleaning: "Cleaning up",
     esc_to_undo: "Esc to undo",
@@ -730,7 +777,10 @@ const EN: Strings = Strings {
 const JA: Strings = Strings {
     ja: true,
     recording: "録音中",
+    backup_mic: "予備マイク",
+    mic_interrupted: "マイク入力が停止",
     transcribing: "文字起こし中",
+    waiting_meeting_mic: "マイクを切替中…",
     translating: "翻訳中",
     cleaning: "整形中",
     esc_to_undo: "Esc で元に戻す",
@@ -859,6 +909,26 @@ fn delivered_text(outcome: DeliveryOutcome, t: &Strings) -> NoticeText {
             text: t.copied_reason(reason).to_owned(),
             sub: None,
         },
+        DeliveryOutcome::Previewed => NoticeText {
+            tone: Tone::Ok,
+            text: if t.is_ja() {
+                "開発プロンプトを確認"
+            } else {
+                "Review development prompt"
+            }
+            .to_owned(),
+            sub: None,
+        },
+        DeliveryOutcome::PreviewUnavailable => NoticeText {
+            tone: Tone::Warn,
+            text: if t.is_ja() {
+                "プレビューを開けませんでした"
+            } else {
+                "Could not open preview"
+            }
+            .to_owned(),
+            sub: None,
+        },
         DeliveryOutcome::Unconfirmed => NoticeText {
             tone: Tone::Info,
             text: t.unconfirmed.to_owned(),
@@ -870,6 +940,12 @@ fn delivered_text(outcome: DeliveryOutcome, t: &Strings) -> NoticeText {
 /// `annotationDelivered`: the words alone are a warning, the pictures and words a success.
 fn annotation_text(outcome: DeliveryOutcome, images: u32, t: &Strings) -> NoticeText {
     let words_only = images == 0;
+    if matches!(
+        outcome,
+        DeliveryOutcome::Previewed | DeliveryOutcome::PreviewUnavailable
+    ) {
+        return delivered_text(outcome, t);
+    }
     if outcome == DeliveryOutcome::Unconfirmed {
         return NoticeText {
             tone: Tone::Info,
@@ -908,7 +984,10 @@ fn annotation_text(outcome: DeliveryOutcome, images: u32, t: &Strings) -> Notice
                 }
                 .to_owned(),
             ),
-            DeliveryOutcome::Pasted | DeliveryOutcome::Unconfirmed => None,
+            DeliveryOutcome::Pasted
+            | DeliveryOutcome::Unconfirmed
+            | DeliveryOutcome::Previewed
+            | DeliveryOutcome::PreviewUnavailable => None,
         }
     };
     NoticeText {
@@ -1035,10 +1114,35 @@ mod tests {
 
     fn snapshot(view: PillView) -> PillSnapshot {
         PillSnapshot {
+            using_backup: false,
+            mic_interrupted: false,
             view,
+            waiting_for_meeting_mic: false,
             language: Language::Ja,
             refine: None,
             annotation: None,
+        }
+    }
+
+    #[test]
+    fn switching_meeting_mic_does_not_claim_we_are_recording() {
+        for japanese in [false, true] {
+            let mut pill = Pill::new(japanese);
+            let mut snap = snapshot(recording(0));
+            snap.waiting_for_meeting_mic = true;
+            pill.apply(&snap);
+            let waiting = pill.spoken();
+            let rt = render(pill);
+            assert_eq!(
+                text_of(&rt, "waiting-meeting-mic").as_deref(),
+                Some(waiting.as_str())
+            );
+            assert!(text_of(&rt, "time").is_none());
+            let mut pill = Pill::new(japanese);
+            snap.waiting_for_meeting_mic = false;
+            pill.apply(&snap);
+            assert_ne!(pill.spoken(), waiting);
+            assert!(text_of(&render(pill), "time").is_some());
         }
     }
 
@@ -1080,6 +1184,28 @@ mod tests {
             rt.elements()
                 .iter()
                 .all(|e| e.key.as_deref() != Some("dot"))
+        );
+    }
+
+    #[test]
+    fn backup_and_interruption_are_visible_without_exposing_a_device_name() {
+        let mut pill = Pill::new(true);
+        let mut snap = snapshot(recording(1000));
+        snap.using_backup = true;
+        pill.apply(&snap);
+        assert!(pill.spoken().contains("予備マイク"));
+        assert_eq!(
+            text_of(&render(pill), "backup-mic").as_deref(),
+            Some("予備マイク")
+        );
+        let mut pill = Pill::new(false);
+        let mut stopped = snapshot(PillView::Transcribing);
+        stopped.mic_interrupted = true;
+        pill.apply(&stopped);
+        assert_eq!(pill.spoken(), "Mic stopped");
+        assert_eq!(
+            text_of(&render(pill), "mic-interrupted").as_deref(),
+            Some("Mic stopped")
         );
     }
 

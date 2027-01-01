@@ -29,8 +29,37 @@ pub const MAX_CAPTURE_MS: Millis = 60 * 60 * 1000;
 pub const SCRATCH_CAP_BYTES: u64 = 256 * 1024 * 1024;
 /// Free disk headroom a start needs, on top of the audio it will write.
 pub const DISK_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
-/// How long a finished transcript is kept.
+/// Fixed retention of imported transcripts (and the historical seven-day capture default).
 pub const TRANSCRIPT_RETENTION_MS: Millis = 7 * 24 * 60 * 60 * 1000;
+/// Completed captured meetings only. Imports and interrupted audio retain their own lifetimes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CompletedRetention {
+    One = 1,
+    Three = 3,
+    #[default]
+    Seven = 7,
+    Thirty = 30,
+}
+impl CompletedRetention {
+    pub const OPTIONS: [Self; 4] = [Self::One, Self::Three, Self::Seven, Self::Thirty];
+    pub fn from_days(days: u8) -> Option<Self> {
+        Self::OPTIONS.into_iter().find(|value| *value as u8 == days)
+    }
+    pub const fn duration_ms(self) -> u64 {
+        self as u64 * 86_400_000
+    }
+    pub fn cutoff(self, now: i64) -> i64 {
+        now.saturating_sub(self.duration_ms() as i64)
+    }
+    pub fn retains(self, state: RecordState, started: i64, ended: i64, now: i64) -> bool {
+        if state == RecordState::Interrupted {
+            ended >= now.saturating_sub(AUDIO_RETENTION_MS as i64)
+        } else {
+            started >= self.cutoff(now)
+        }
+    }
+}
 /// How long recoverable audio (an interrupted draft) is kept.
 pub const AUDIO_RETENTION_MS: Millis = 24 * 60 * 60 * 1000;
 /// Audio the writer may hold before a flush, when the disk keeps up.
@@ -41,8 +70,10 @@ pub const WINDOW_MAX_MS: Millis = 15_000;
 pub const FRAME_HZ: u64 = crate::SAMPLE_RATE_HZ as u64;
 /// Bytes one frame takes on disk (signed 16-bit little endian).
 pub const BYTES_PER_FRAME: u64 = 2;
-/// Version of the scratch manifest and of the stored row shape.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Format/access contract of a captured database row (independent of scratch manifests).
+/// A v1 CLI/MCP helper only accepts row version 1 and cannot honor selectable retention.
+pub const SCHEMA_VERSION: u32 = 2;
+pub const LEGACY_CAPTURE_VERSION: u32 = 1;
 
 /// A persisted utterance ordinal, scoped to the selected meeting. Never a vector index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
