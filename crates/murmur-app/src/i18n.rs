@@ -2641,49 +2641,6 @@ pub fn import_error(ja: bool, error: murmur_runtime::meetings::ImportError) -> &
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn both_tables_answer_the_same_screens() {
-        assert_eq!(EN.nav.settings, "Settings");
-        assert_eq!(JA.nav.settings, "設定");
-        assert_ne!(EN.home.title, JA.home.title);
-        assert_eq!(strings(Locale::Ja).locale, Locale::Ja);
-        assert_eq!(strings(Locale::En).common.app_name, "Murmur");
-    }
-
-    #[test]
-    fn the_counted_sentences_agree_with_their_locale() {
-        assert_eq!(EN.today(1), "1 today");
-        assert_eq!(EN.today(4), "4 today");
-        assert_eq!(JA.today(4), "今日 4 回");
-        assert_eq!(EN.entry_count(1), "1 word");
-        assert_eq!(EN.entry_count(3), "3 words");
-        assert_eq!(JA.entry_count(3), "3 語");
-        assert_eq!(EN.page_of(1, 20, 340), "1 to 20 of 340");
-        assert_eq!(JA.page_of(1, 20, 340), "340 件中 1 から 20");
-    }
-
-    #[test]
-    fn a_language_is_named_in_the_ui_language() {
-        assert_eq!(EN.language_name(Language::Ja), "Japanese");
-        assert_eq!(JA.language_name(Language::Ja), "日本語");
-        assert_eq!(JA.language_name(Language::En), "英語");
-    }
-
-    #[test]
-    fn the_ui_language_picks_the_table() {
-        assert_eq!(for_ui_language(UiLanguage::En).locale, Locale::En);
-        assert_eq!(for_ui_language(UiLanguage::Ja).locale, Locale::Ja);
-        // `System` resolves to one of the two, whatever the machine says.
-        assert!(matches!(
-            for_ui_language(UiLanguage::System).locale,
-            Locale::En | Locale::Ja
-        ));
-    }
-}
 pub(crate) struct RulesText {
     pub title: &'static str,
     pub target: &'static str,
@@ -2763,5 +2720,49 @@ impl Strings {
                 off: "オフ。手順がない場合は従来の設定で出力します。",
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_tables_answer_the_same_screens() {
+        assert_eq!(EN.nav.settings, "Settings");
+        assert_eq!(JA.nav.settings, "設定");
+        assert_ne!(EN.home.title, JA.home.title);
+        assert_eq!(strings(Locale::Ja).locale, Locale::Ja);
+        assert_eq!(strings(Locale::En).common.app_name, "Murmur");
+    }
+
+    #[test]
+    fn the_counted_sentences_agree_with_their_locale() {
+        assert_eq!(EN.today(1), "1 today");
+        assert_eq!(EN.today(4), "4 today");
+        assert_eq!(JA.today(4), "今日 4 回");
+        assert_eq!(EN.entry_count(1), "1 word");
+        assert_eq!(EN.entry_count(3), "3 words");
+        assert_eq!(JA.entry_count(3), "3 語");
+        assert_eq!(EN.page_of(1, 20, 340), "1 to 20 of 340");
+        assert_eq!(JA.page_of(1, 20, 340), "340 件中 1 から 20");
+    }
+
+    #[test]
+    fn a_language_is_named_in_the_ui_language() {
+        assert_eq!(EN.language_name(Language::Ja), "Japanese");
+        assert_eq!(JA.language_name(Language::Ja), "日本語");
+        assert_eq!(JA.language_name(Language::En), "英語");
+    }
+
+    #[test]
+    fn the_ui_language_picks_the_table() {
+        assert_eq!(for_ui_language(UiLanguage::En).locale, Locale::En);
+        assert_eq!(for_ui_language(UiLanguage::Ja).locale, Locale::Ja);
+        // `System` resolves to one of the two, whatever the machine says.
+        assert!(matches!(
+            for_ui_language(UiLanguage::System).locale,
+            Locale::En | Locale::Ja
+        ));
     }
 }
