@@ -167,6 +167,8 @@ private func bench() throws {
             }
         }
     }
+    // A silent OCR no-op must not pass. Exact counts and performance may vary by host.
+    try check(helped > 0 && totals.count == cases.count * 3)
     func percentile(_ data: [Double], _ fraction: Double) -> Double {
         data.sorted()[Int(ceil(Double(data.count) * fraction)) - 1]
     }

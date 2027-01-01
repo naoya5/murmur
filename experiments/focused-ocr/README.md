@@ -25,8 +25,9 @@ experiments/focused-ocr/run.sh
 
 The script builds with `swiftc -O -warnings-as-errors` in a temporary directory,
 runs the probe with a 120-second wall-clock cap and removes the executable.
-Normal Murmur builds and hosted workspace/sidecar CI are unchanged. The Swift
-fixture is verified separately using the command above.
+Normal Murmur builds and release packaging are unchanged. On Apple silicon
+macOS, the existing `scripts/check.sh` test entry point also runs this fixture
+(including hosted workspace CI). The independent sidecar check is unchanged.
 
 ## What is being tested?
 
