@@ -2622,6 +2622,87 @@ mod profile_tests {
     }
 
     #[test]
+    fn shortcut_rules_are_scoped_and_development_prompt_keeps_exact_raw() {
+        use murmur_core::output_rules::{Step, Target};
+        use murmur_core::settings::DictionaryScope;
+        let mut settings = Settings::default();
+        let active = settings
+            .dictation_modes
+            .save_mode(None, "Mail", DictationStyle::Polished)
+            .unwrap();
+        let code = settings
+            .dictation_modes
+            .save_mode(None, "Code", DictationStyle::Plain)
+            .unwrap();
+        settings.dictation_modes.select(Some(active));
+        settings.dictation_modes.entries[1].shortcut = Some("Ctrl+Shift+D".into());
+        let chord = ModeChord {
+            mode: code,
+            physical: parse_accelerator("Ctrl+Shift+D").unwrap().id(),
+        };
+        let recipe = Recipe::try_from(vec![Step::Dictionary, Step::SentenceLines]).unwrap();
+        settings.output_rules.set(
+            &Target::Mode(active),
+            Recipe::try_from(vec![Step::Style]).unwrap(),
+        );
+        settings.output_rules.set(&Target::Mode(code), recipe);
+        settings.dictionary.push(DictionaryEntry {
+            id: "demo".into(),
+            written: "Murmur".into(),
+            readings: vec!["まーまー".into()],
+            scope: DictionaryScope::Ja,
+        });
+        let profile = shortcut_profile(&settings, chord, || None).unwrap();
+        let start = settings.clone();
+        settings
+            .output_rules
+            .set(&Target::Mode(code), Recipe::default());
+        settings.dictionary.clear();
+        let raw = "まーまー。次";
+        assert_eq!(profile.recipe, recipe);
+        assert_eq!(
+            format_dictation(
+                raw,
+                Language::Ja,
+                &settings,
+                Some(profile),
+                Some(&start),
+                "haas",
+                true
+            ),
+            "Murmur。\n次"
+        );
+        assert_eq!(settings.dictation_modes.active_id, Some(active));
+        assert_eq!(delivery_target(Some(profile)), DictationTarget::CopyOnly);
+        let mut preview_settings = start.clone();
+        preview_settings.dictation_modes.entries[1].development_prompt = true;
+        let preview = shortcut_profile(&preview_settings, chord, || None).unwrap();
+        assert!(profile_refine(&preview_settings, Language::Ja, Some(preview)).is_none());
+        let original = "  まーまー。次  \n--dry-run";
+        assert_eq!(
+            format_dictation(
+                original,
+                Language::Ja,
+                &preview_settings,
+                Some(preview),
+                Some(&start),
+                "haas",
+                true
+            )
+            .as_bytes(),
+            original.as_bytes()
+        );
+        assert!(Target::Mode(code).style(&preview_settings).is_none());
+        preview_settings.prune_output_rules();
+        assert_eq!(preview_settings.output_rules.mode(code), recipe);
+        preview_settings.dictation_modes.entries[1].development_prompt = false;
+        assert_eq!(
+            Target::Mode(code).style(&preview_settings),
+            Some(DictationStyle::Plain)
+        );
+    }
+
+    #[test]
     fn pending_permission_cannot_admit_a_dropped_session() {
         let token = CancelToken::new();
         let admission = CaptureAdmission(token.clone());

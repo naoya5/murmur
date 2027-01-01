@@ -4385,6 +4385,54 @@ fn development_prompt_ui_preserves_original_and_requires_explicit_copy() {
 }
 
 #[test]
+fn outline_and_pending_result_follow_current_retention_and_private_editor_fence() {
+    use murmur_core::{
+        meeting_chapters::Chapter,
+        meetings::{CompletedRetention, TurnId},
+    };
+    let mut screen = meetings_screen("chapter-retention-render", true, false, SIZE);
+    let meetings = screen.services.meetings().unwrap().clone();
+    let extend = meetings
+        .preview_completed_retention(CompletedRetention::Thirty)
+        .unwrap();
+    assert!(meetings.apply_completed_retention(&extend).unwrap());
+    let id = seed_meeting(&screen, 9 * 24 * 60);
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    let epoch = meetings.content_epoch();
+    let rows = vec![Chapter {
+        turn: TurnId(0),
+        title: 0.."the local side".len(),
+        start_ms: 0,
+        end_ms: 60_000,
+    }];
+    screen.update(|m| {
+        m.library
+            .fixture_outline(id.clone(), 0, epoch, rows.clone())
+    });
+    assert!(screen.has("chapters-at-0"));
+    let mut callback = None;
+    screen.update(|m| callback = Some(m.library.fixture_pending_outline(id.clone(), 0, epoch)));
+    screen.update_tx(|m, tx| {
+        assert!(m.load_development_prompt("fixture".into(), Language::En, tx, false));
+    });
+    let late = callback.take().unwrap();
+    screen.update(|m| late(m, rows.clone()));
+    assert!(!screen.has("chapters-at-0"));
+    screen.update(Main::close_development_prompt);
+    assert!(!screen.has("chapters-at-0"));
+    screen.update(|m| m.library.fixture_outline(id.clone(), 0, epoch, rows));
+    assert!(screen.has("chapters-at-0"));
+    let shorten = meetings
+        .preview_completed_retention(CompletedRetention::One)
+        .unwrap();
+    assert!(meetings.apply_completed_retention(&shorten).unwrap());
+    screen.update(Main::meetings_changed);
+    assert!(!screen.has("chapters-at-0"));
+    assert!(!screen.text().contains("the local side"));
+}
+
+#[test]
 fn topic_outline_jumps_to_a_filtered_source_turn_and_disappears_on_private_reopen() {
     use murmur_core::meeting_chapters::Chapter;
     use murmur_core::meetings::{TurnId, frame_at};
@@ -4453,7 +4501,7 @@ fn topic_outline_jumps_to_a_filtered_source_turn_and_disappears_on_private_reope
     settings.quick_history_enabled = true;
     screen.services.replace_settings(settings.clone());
     screen.update(|m| m.apply_published_settings(&settings));
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.has("chapters-at-20"));
     assert!(!screen.text().contains("予算を確認"));
@@ -4485,7 +4533,7 @@ fn quick_history_interrupts_a_pending_outline_and_never_restores_its_private_res
         .fixture_pending_outline(id, 0, epoch);
     screen.rt.frame(0.);
     assert!(screen.has("chapters-cancel"));
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.has("chapters-cancel"));
     screen.update(Main::close_quick_history);

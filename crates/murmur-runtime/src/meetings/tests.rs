@@ -2995,6 +2995,52 @@ fn expired_outline_never_sends_even_a_single_turn_to_the_model() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn chapters_honor_thirty_days_and_reject_model_response_after_shortening() {
+    use chapters::Error;
+    use murmur_core::{meetings::CompletedRetention, ports::Generated};
+    let root = temp_root("chapter-retention-integration");
+    let (m, store) = coordinator(&root, true);
+    m.set_enabled(true);
+    let p = m
+        .preview_completed_retention(CompletedRetention::Thirty)
+        .unwrap();
+    assert!(m.apply_completed_retention(&p).unwrap());
+    let row = finished_row_for(&manifest(
+        &uuid::Uuid::new_v4().to_string(),
+        wall_now_ms() - 9 * 86_400_000,
+        64_000,
+    ));
+    store
+        .insert_meeting(&row, &[turn(Source::Microphone, 0, 16_000, "ＡＰＩ　ﾊﾟﾈﾙ")])
+        .unwrap();
+    m.reload();
+    m.select(Some(row.id.clone()));
+    assert_eq!(m.search("API パネル").unwrap().len(), 1);
+    let p = m.begin_chapters(&row.id, 0, m.content_epoch()).unwrap();
+    let response = || Generated {
+        text: "1:1".into(),
+        truncated: false,
+    };
+    let outline = p.run_using(|_, _| Ok(response())).unwrap();
+    assert_eq!(outline[0].turn, meetings::TurnId(0));
+    let job = m.begin_chapters(&row.id, 0, m.content_epoch()).unwrap();
+    assert_eq!(
+        job.run_using(|_, _| {
+            let shorten = m
+                .preview_completed_retention(CompletedRetention::One)
+                .unwrap();
+            assert_eq!(shorten.count(), 1);
+            assert!(m.apply_completed_retention(&shorten).unwrap());
+            Ok(response())
+        }),
+        Err(Error::Changed)
+    );
+    assert!(m.search("API パネル").unwrap().is_empty());
+    assert!(m.detail(&row.id).unwrap().is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 mod auto_handoff {
     use super::*;
     use crate::adapters::audio::{SyntheticMeetingInput, synthetic_meeting_mic};

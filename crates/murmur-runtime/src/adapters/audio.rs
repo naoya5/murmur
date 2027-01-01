@@ -626,6 +626,25 @@ fn pinned_input<T>(
         .ok_or(AudioError::NoDevice)
 }
 
+/// An automatic loan must check the exact released input, not consult a fallback pair.
+fn capture_input<T>(
+    required_id: Option<&str>,
+    pair: Option<&BackupMicrophone>,
+    named: impl FnOnce() -> Result<T, AudioError>,
+    uid: impl FnOnce(&T) -> Option<String>,
+    pinned: impl FnOnce(&BackupMicrophone) -> Result<(T, bool), AudioError>,
+) -> Result<(T, bool), AudioError> {
+    if let Some(id) = required_id {
+        let device = named()?;
+        require_same_input(id, uid(&device).as_deref())?;
+        Ok((device, false))
+    } else if let Some(pair) = pair {
+        pinned(pair)
+    } else {
+        Ok((named()?, false))
+    }
+}
+
 fn open_device(
     name: Option<&str>,
     pin: Option<&PinnedMics>,
@@ -641,32 +660,28 @@ fn open_device(
     }
     let pair = pin.map(|p| &p.pair);
     let host = cpal::default_host();
-    let (device, using_backup) = if let Some(id) = required_id {
-        // Never consult the backup pair for a loan; check the original hardware UID.
-        let selected = select_named_input(&host, name)?;
-        let actual = selected.id().ok().map(|id| id.to_string());
-        require_same_input(id, actual.as_deref())?;
-        (selected, false)
-    } else {
-        match pair {
-            Some(pair) if pair.valid_for(name) => {
-                // input_devices() drops devices whose supported-config probe returns an error.
-                // A present but busy primary is not an unplug: select by ID first, then let the
-                // chosen physical device's input configuration succeed or fail exactly once.
-                let devices = host.devices().map_err(|e| device_err(&e))?;
-                pinned_input(
-                    devices.map(|d| {
-                        d.id()
-                            .map(|id| (id.to_string(), d))
-                            .map_err(|e| device_err(&e))
-                    }),
-                    pair,
-                )?
+    let (device, using_backup) = capture_input(
+        required_id,
+        pair,
+        || select_named_input(&host, name),
+        |selected| selected.id().ok().map(|id| id.to_string()),
+        |pair| {
+            if !pair.valid_for(name) {
+                return Err(AudioError::NoDevice);
             }
-            Some(_) => return Err(AudioError::NoDevice),
-            None => (select_named_input(&host, name)?, false),
-        }
-    };
+            // A present but busy primary is not an unplug. Select the identity before
+            // probing its configuration and open exactly that device once.
+            let devices = host.devices().map_err(|e| device_err(&e))?;
+            pinned_input(
+                devices.map(|d| {
+                    d.id()
+                        .map(|id| (id.to_string(), d))
+                        .map_err(|e| device_err(&e))
+                }),
+                pair,
+            )
+        },
+    )?;
     if let Some(pin) = pin {
         shared
             .pinned
@@ -1952,6 +1967,41 @@ mod tests {
             select(&["usb-1", "built-in"]).unwrap(),
             ("usb-1".into(), false)
         );
+    }
+
+    #[test]
+    fn meeting_loan_never_consults_an_enabled_backup_pair() {
+        let pair = BackupMicrophone {
+            primary_id: "original".into(),
+            backup_id: "other".into(),
+            primary_name: "Primary".into(),
+            backup_name: "Backup".into(),
+        };
+        for actual in [Some("original"), Some("other"), None] {
+            let opened = capture_input(
+                Some("original"),
+                Some(&pair),
+                || actual.ok_or(AudioError::NoDevice),
+                |uid| Some(uid.to_string()),
+                |_| panic!("a meeting loan must not open a backup"),
+            );
+            if actual == Some("original") {
+                assert!(matches!(opened, Ok(("original", false))));
+            } else {
+                assert!(matches!(opened, Err(AudioError::NoDevice)));
+            }
+        }
+        // The same configured pair is still usable by an independent ordinary dictation.
+        assert!(matches!(
+            capture_input(
+                None,
+                Some(&pair),
+                || panic!("pinned capture must not consult the default"),
+                |_| None,
+                |_| Ok(("other", true))
+            ),
+            Ok(("other", true))
+        ));
     }
 
     #[test]
