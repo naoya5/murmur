@@ -20,8 +20,9 @@
 //! `meeting_scratch.rs`.
 
 mod library;
+pub use crate::adapters::store::RetentionPreview;
 pub use crate::meeting_scratch::MAX_MARKERS;
-pub use library::{ExportError, ExportFormat, SearchHit, recording_retained_at};
+pub use library::{ExportError, ExportFormat, MatchLocation, SearchHit};
 pub mod notes;
 
 use std::ops::Range;
@@ -145,6 +146,7 @@ pub enum Activity {
 /// Everything the Meetings screen draws, read in one go from memory.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
+    pub completed_retention: meetings::CompletedRetention,
     pub content_epoch: u64,
     pub supported: bool,
     pub enabled: bool,
@@ -602,6 +604,13 @@ impl Meetings {
         }
     }
 
+    /// A slow detail read must still describe the current selection, even if no
+    /// recording was edited and both reads therefore share a content epoch.
+    pub fn is_current_view(&self, epoch: u64, selected: Option<&str>) -> bool {
+        let inner = self.lock();
+        self.content_epoch() == epoch && inner.selected.as_deref() == selected
+    }
+
     /// Only consume the notice the screen actually saw. A stale refresh must not erase
     /// a newer error, and two identical refused starts must each explain themselves.
     pub fn take_notice_if(&self, shown: Notice) -> bool {
@@ -643,14 +652,16 @@ impl Meetings {
             }
             _ => 0,
         };
-        let cutoff = library::cutoff(wall_now_ms());
+        let now = wall_now_ms();
+        let retention = self.completed_retention();
         let records = inner
             .records
             .iter()
-            .filter(|row| row.started_at_ms >= cutoff)
+            .filter(|row| retention.retains(row.state, row.started_at_ms, row.ended_at_ms, now))
             .map(summary)
             .collect();
         Snapshot {
+            completed_retention: retention,
             content_epoch: self.content_epoch(),
             supported: inner.supported,
             enabled: inner.enabled,
@@ -725,7 +736,12 @@ impl Meetings {
         let Some(row) = self.store.meeting(id)? else {
             return Ok(None);
         };
-        if row.started_at_ms < library::cutoff(wall_now_ms()) {
+        if !self.completed_retention().retains(
+            row.state,
+            row.started_at_ms,
+            row.ended_at_ms,
+            wall_now_ms(),
+        ) {
             return Ok(None);
         }
         let turns = self.store.meeting_turns(id)?;
@@ -735,11 +751,15 @@ impl Meetings {
             markers: self.store.meeting_markers(id)?,
             turns,
         };
-        if self
-            .store
-            .meeting(id)?
-            .is_none_or(|current| current.content_revision != row.content_revision)
-        {
+        if self.store.meeting(id)?.is_none_or(|current| {
+            current.content_revision != row.content_revision
+                || !self.completed_retention().retains(
+                    current.state,
+                    current.started_at_ms,
+                    current.ended_at_ms,
+                    wall_now_ms(),
+                )
+        }) {
             return Ok(None);
         }
         Ok(Some(detail))
@@ -773,7 +793,7 @@ impl Meetings {
                     id,
                     revision,
                     ordinals,
-                    library::cutoff(wall_now_ms()),
+                    self.completed_retention().cutoff(wall_now_ms()),
                 )?;
                 if removed {
                     inner.cancel_notes();
@@ -809,7 +829,7 @@ impl Meetings {
                     && self.store.can_publish_meeting(
                         id,
                         revision,
-                        library::cutoff(wall_now_ms()),
+                        self.completed_retention().cutoff(wall_now_ms()),
                     )?;
                 drop(inner);
                 Ok(allowed.then(output))
@@ -843,8 +863,12 @@ impl Meetings {
         {
             return Ok(false);
         }
-        self.store
-            .name_meeting_marker(id, marker, name, library::cutoff(wall_now_ms()))
+        self.store.name_meeting_marker(
+            id,
+            marker,
+            name,
+            self.completed_retention().cutoff(wall_now_ms()),
+        )
     }
 
     /// Bookmark the current moment; a delayed click from another recording is a no-op.
@@ -877,7 +901,7 @@ impl Meetings {
             .store
             .meeting(id)
             .map_err(|error| error.to_string())?
-            .filter(|row| row.started_at_ms >= library::cutoff(wall_now_ms()))
+            .filter(|row| row.started_at_ms >= self.completed_retention().cutoff(wall_now_ms()))
             .ok_or_else(|| "no such meeting".to_owned())?;
         let turns = self.ordered_turns(id).map_err(|error| error.to_string())?;
         let labels = if japanese {
@@ -2151,7 +2175,6 @@ impl Meetings {
         self.store.meeting(id).ok().flatten().is_some_and(|row| {
             row.state == RecordState::Interrupted
                 && row.content_revision == 0
-                && row.started_at_ms >= library::cutoff(now)
                 && now.saturating_sub(row.ended_at_ms) <= meetings::AUDIO_RETENTION_MS as i64
         })
     }
@@ -2882,7 +2905,10 @@ fn manifest_warnings(manifest: &Manifest) -> Vec<Warning> {
 /// the folders a committed record no longer needs. Idempotent: a second run changes nothing.
 fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) -> bool {
     let audio_cutoff = now - i64::try_from(meetings::AUDIO_RETENTION_MS).unwrap_or(0);
-    let retained = store.meeting_ids().unwrap_or_default();
+    let _ = store.clear_retired_scratch(scratch);
+    let Ok(retained) = store.meeting_ids() else {
+        return false;
+    };
     for mut manifest in scratch.drafts() {
         if retained.contains(&manifest.id) {
             continue;
@@ -2920,11 +2946,8 @@ fn scan_drafts(store: &Store, scratch: &Scratch, now: i64) -> bool {
     let import_changed = store
         .purge_imports_before(transcript_cutoff)
         .unwrap_or(false);
-    if let Ok(ids) = store.purge_meetings_before(transcript_cutoff) {
-        for id in ids {
-            let _ = scratch.delete(&id);
-        }
-    }
+    let _ = store.purge_completed(now);
+    let _ = store.clear_retired_scratch(scratch);
     // A committed record needs no audio: a folder left by a crash is debris.
     for manifest in scratch.drafts() {
         if let Ok(Some(row)) = store.meeting(&manifest.id)

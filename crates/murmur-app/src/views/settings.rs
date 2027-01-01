@@ -31,6 +31,7 @@ use crate::theme::{Tokens, space, text as type_};
 use crate::ui::{self, Confirm, Recorded};
 use crate::updater;
 
+mod completed_retention;
 mod modes;
 mod profiles;
 pub(crate) mod search;
@@ -109,6 +110,7 @@ pub struct State {
     /// The input devices, read on the first look at the Recording tab.
     devices: OnceLock<Vec<InputDevice>>,
     modes: modes::Editor,
+    completed_retention: completed_retention::Editor,
 }
 
 impl Default for State {
@@ -124,11 +126,15 @@ impl Default for State {
             profile_style: Default::default(),
             devices: OnceLock::new(),
             modes: Default::default(),
+            completed_retention: Default::default(),
         }
     }
 }
 
 impl State {
+    pub(crate) fn clear_retention_preview(&mut self) {
+        self.completed_retention.clear()
+    }
     /// A delayed native choice must never replace a newer draft, or one abandoned on navigation.
     pub(crate) fn invalidate_profile_pick(&mut self) {
         self.profile_pick_generation = self.profile_pick_generation.wrapping_add(1);
@@ -141,6 +147,7 @@ impl State {
     pub(crate) fn select_tab(&mut self, tab: SettingsTab) {
         if self.tab != tab {
             self.invalidate_profile_pick();
+            self.clear_retention_preview();
             self.tab = tab;
         }
     }
@@ -917,6 +924,7 @@ fn meetings_group(main: &Main, t: Tokens) -> El {
                 })
             }),
         ));
+        rows.push(completed_retention::view(main, t));
         rows.push(meetings_export_folder_row(main, t));
     }
     rows.push(ui::note_row(

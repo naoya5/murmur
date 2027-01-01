@@ -541,6 +541,7 @@ fn record_row(
     let s = main.t();
     let ja = s.locale.tight();
     let selected = snapshot.selected.as_deref() == Some(record.id.as_str());
+    let revision = record.content_revision;
     let id = record.id.clone();
     let when = format_when(record.started_at_ms, ja);
     let title = record.title.as_deref().unwrap_or(&when);
@@ -612,10 +613,7 @@ fn record_row(
         } else {
             t.fill_hover
         })
-        .on_press(move |main: &mut Main| {
-            main.library.full = false;
-            main.meetings_select(Some(id.clone()));
-        })
+        .on_press_tx(move |main: &mut Main, tx| main.select_result(id.clone(), revision, tx))
         .child(line)
         .child(
             text(caption)
@@ -644,7 +642,10 @@ fn detail_pane(
     };
     let Some((summary, detail)) = selected
         .zip(view.detail.as_ref())
-        .filter(|(summary, detail)| summary.id == detail.summary.id)
+        .filter(|(summary, detail)| {
+            summary.id == detail.summary.id
+                && summary.content_revision == detail.summary.content_revision
+        })
     else {
         return col()
             .key("meetings-detail")
@@ -656,8 +657,8 @@ fn detail_pane(
     let snapshot = &view.snapshot;
     let id = summary.id.clone();
     let mut turns = col().key("meetings-turns").w_full().gap(space::S2);
-    let query = main.library.turn_query(&id);
-    if query.is_some() {
+    let matches = main.library.turn_matches(&id, summary.content_revision);
+    if matches.is_some() {
         turns = turns.child(ui::button(
             t,
             "meetings-toggle-matches",
@@ -671,14 +672,17 @@ fn detail_pane(
             |main: &mut Main| main.library.full = !main.library.full,
         ));
     }
-    for turn in &detail.turns {
-        if !main.library.full
-            && query
-                .as_ref()
-                .is_some_and(|q| !turn.text.to_ascii_lowercase().contains(q))
-        {
-            continue;
-        }
+    // On selection the best match is the first visible turn (not the first
+    // chronological approximate hit). Full text always restores original order.
+    let filtered = matches.filter(|_| !main.library.full);
+    let first = filtered.and_then(|m| m.first()).map(|(id, _)| id);
+    let best = first.and_then(|id| detail.turns.iter().find(|t| t.ordinal == id));
+    for turn in best.into_iter().chain(
+        detail
+            .turns
+            .iter()
+            .filter(|t| Some(t.ordinal) != first && filtered.is_none_or(|m| m.includes(t.ordinal))),
+    ) {
         turns = turns.child(
             col()
                 .key(format!("meetings-turn-{}", turn.ordinal.0))
@@ -815,59 +819,59 @@ fn detail_pane(
             main.ask(overlay, ConfirmAction::DeleteMeeting(delete_target.clone()));
         },
     ));
+    let controls = |panel: El| {
+        panel
+            .child(handoff::panel(main, t, summary, snapshot.state))
+            .child(tags::editor(main, t, summary))
+            .child(actions)
+            .child(active::review_memo(main, t, &id))
+            .child(markers::review(main, t, detail))
+    };
+    let notes = notes::panel(main, t, detail, view.snapshot.state);
+    let panel = ui::panel(t).child(
+        row()
+            .key("meetings-detail-head")
+            .w_full()
+            .items_center()
+            .gap(space::S2)
+            .child(
+                text(library::local_time(summary.started_at_ms, "%Y-%m-%d %H:%M"))
+                    .key("meetings-detail-when")
+                    .font(type_::BODY_STRONG)
+                    .color(t.ink)
+                    .grow(1.0),
+            )
+            .child(
+                text(format_duration(summary.duration_ms, s))
+                    .key("meetings-detail-duration")
+                    .font(type_::NUMERIC_SMALL)
+                    .color(t.ink2),
+            )
+            .child(ui::badge(
+                t,
+                "meetings-detail-status",
+                s.meeting_status(summary.state),
+                if summary.state == RecordState::Interrupted {
+                    Tone::Warn
+                } else {
+                    Tone::Ok
+                },
+            )),
+    );
+    let panel = if first.is_some() {
+        controls(panel.child(turns)).child(notes)
+    } else if main.library.active() {
+        controls(panel).child(col().child(turns).child(notes))
+    } else {
+        controls(panel).child(col().child(notes).child(turns))
+    };
     col()
         .key("meetings-detail")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(rune::ScrollSpec::default())
-        .child(
-            ui::panel(t)
-                .child(
-                    row()
-                        .key("meetings-detail-head")
-                        .w_full()
-                        .items_center()
-                        .gap(space::S2)
-                        .child(
-                            text(library::local_time(summary.started_at_ms, "%Y-%m-%d %H:%M"))
-                                .key("meetings-detail-when")
-                                .font(type_::BODY_STRONG)
-                                .color(t.ink)
-                                .grow(1.0),
-                        )
-                        .child(
-                            text(format_duration(summary.duration_ms, s))
-                                .key("meetings-detail-duration")
-                                .font(type_::NUMERIC_SMALL)
-                                .color(t.ink2),
-                        )
-                        .child(ui::badge(
-                            t,
-                            "meetings-detail-status",
-                            s.meeting_status(summary.state),
-                            if summary.state == RecordState::Interrupted {
-                                Tone::Warn
-                            } else {
-                                Tone::Ok
-                            },
-                        )),
-                )
-                .child(handoff::panel(main, t, summary, snapshot.state))
-                .child(tags::editor(main, t, summary))
-                .child(actions)
-                .child(active::review_memo(main, t, &id))
-                .child(markers::review(main, t, detail))
-                .child(if main.library.active() {
-                    col()
-                        .child(turns)
-                        .child(notes::panel(main, t, detail, view.snapshot.state))
-                } else {
-                    col()
-                        .child(notes::panel(main, t, detail, view.snapshot.state))
-                        .child(turns)
-                }),
-        )
+        .child(panel)
 }
 
 #[cfg(test)]

@@ -90,6 +90,11 @@ pub trait RuntimeHost: Send + Sync + 'static {
     fn show_main(&self);
     /// Opens the opt-in, copy-only dictation history; headless hosts have no window.
     fn show_quick_history(&self) {}
+    /// Offers the exact transcription to a local, copy-only editor. Never writes to the clipboard.
+    /// False means no editor accepted the draft (for example, secure input or a headless host).
+    fn show_development_prompt(&self, _original: String, _language: Language) -> bool {
+        false
+    }
     /// Creates the annotations drawing layer (the feature just went on).
     fn create_overlay(&self) -> Result<(), String>;
     /// Destroys the annotations drawing layer (the feature was turned off).

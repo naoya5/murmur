@@ -11,6 +11,11 @@ pub struct NamedDictationMode {
     pub id: u64,
     pub name: String,
     pub style: DictationStyle,
+    /// Opt-in. Old catalogs do not reserve any additional system shortcuts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
+    #[serde(default)]
+    pub development_prompt: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,7 +85,13 @@ impl DictationModes {
             Ok(id)
         } else {
             let id = self.last_id.checked_add(1).ok_or(ModeError::Limit)?;
-            self.entries.push(NamedDictationMode { id, name, style });
+            self.entries.push(NamedDictationMode {
+                id,
+                name,
+                style,
+                shortcut: None,
+                development_prompt: false,
+            });
             self.last_id = id;
             Ok(id)
         }
@@ -152,6 +163,46 @@ mod tests {
                 > id
         );
         assert!(modes.valid());
+    }
+
+    #[test]
+    fn optional_shortcuts_respect_all_active_registrations_in_both_directions() {
+        let mut s = Settings::default();
+        s.dictation_modes
+            .save_mode(None, "Mail", DictationStyle::Plain)
+            .unwrap();
+        s.dictation_modes
+            .save_mode(None, "Dev", DictationStyle::Plain)
+            .unwrap();
+        s.alternate_language_hotkey = Some("Ctrl+F2".into());
+        s.quick_history_enabled = true;
+        s.annotations_enabled = true;
+        s.translate_enabled = true;
+        for key in [
+            s.hotkey.clone(),
+            s.alternate_language_hotkey.clone().unwrap(),
+            s.annotations_hotkey.clone(),
+            s.translate_hotkey.clone(),
+            crate::settings::QUICK_HISTORY_HOTKEY.into(),
+            "Escape".into(),
+        ] {
+            s.dictation_modes.entries[0].shortcut = Some(key);
+            assert!(s.validate().is_err());
+        }
+        s.dictation_modes.entries[0].shortcut = Some("Ctrl+Shift+D".into());
+        assert!(s.validate().is_ok());
+        s.dictation_modes.entries[1].shortcut = Some("Shift+Control+KeyD".into());
+        assert!(s.validate().is_err());
+        s.dictation_modes.entries[0].shortcut = None;
+        assert!(s.validate().is_ok());
+        s.hotkey = "Ctrl+Shift+D".into();
+        assert!(
+            s.validate().is_err(),
+            "changing the main key cannot steal a mode shortcut"
+        );
+        let legacy: NamedDictationMode =
+            serde_json::from_str(r#"{"id":1,"name":"Mail","style":"plain"}"#).unwrap();
+        assert!(!legacy.development_prompt && legacy.shortcut.is_none());
     }
 
     #[test]

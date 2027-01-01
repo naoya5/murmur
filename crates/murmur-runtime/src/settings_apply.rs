@@ -119,15 +119,14 @@ fn update_with(
         Err(poisoned) => poisoned.into_inner(),
     };
     let old = services.settings();
-    let requested = build(&old)?;
+    let mut requested = build(&old)?;
+    // Validate against durable modes, not an unrelated UI control's stale catalog.
+    requested.dictation_modes.clone_from(&old.dictation_modes);
     if let Some(error) = hotkey_clash(&old, &requested) {
         return Err(error);
     }
     requested.validate()?;
     let mut next = requested;
-    // Named modes are edited through the field-scoped transaction, never by a whole
-    // settings snapshot from an unrelated control or the tray. Do not restore stale modes.
-    next.dictation_modes.clone_from(&old.dictation_modes);
     // Re-enabling Meetings must not silently resume foreground-app sampling.
     if !next.meetings_enabled {
         next.meeting_app_suggestions = false;
@@ -398,6 +397,7 @@ pub fn apply_at_start(host: &dyn RuntimeHost, services: &Arc<App>) {
         {
             tracing::warn!(%error, "could not register the translation hotkey at start");
         }
+        hotkeys.restore_modes(&settings.dictation_modes);
     }
     // Off: no window, no hotkey, no permission check, no folder (spec rule for experiments).
     if settings.annotations_enabled {

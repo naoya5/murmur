@@ -1,5 +1,5 @@
 //! Explicit local-only actions for the recording library, outside the capture and sharing paths.
-use super::{Meetings, SearchHit, StoreError, library::cutoff, summary, wall_now_ms};
+use super::{Meetings, SearchHit, StoreError, summary, wall_now_ms};
 use murmur_core::meetings::MeetingTag;
 
 pub const TAG_PAGE_SIZE: u32 = 5;
@@ -17,8 +17,11 @@ impl Meetings {
             return Ok(vec![]);
         }
         drop(inner);
-        self.store
-            .recording_tag_page(offset, TAG_PAGE_SIZE + 1, cutoff(wall_now_ms()))
+        self.store.recording_tag_page(
+            offset,
+            TAG_PAGE_SIZE + 1,
+            self.completed_retention().cutoff(wall_now_ms()),
+        )
     }
 
     pub fn filter_recording_tag(&self, tag: &MeetingTag) -> Result<Vec<SearchHit>, StoreError> {
@@ -27,11 +30,11 @@ impl Meetings {
         }
         Ok(self
             .store
-            .by_recording_tag(tag, cutoff(wall_now_ms()))?
+            .by_recording_tag(tag, self.completed_retention().cutoff(wall_now_ms()))?
             .into_iter()
             .map(|row| SearchHit {
                 record: summary(&row),
-                first_frame: None,
+                location: Default::default(),
             })
             .collect())
     }
@@ -48,8 +51,11 @@ impl Meetings {
         {
             return Ok(None);
         }
-        self.store
-            .recording_tags(id, revision, cutoff(wall_now_ms()))
+        self.store.recording_tags(
+            id,
+            revision,
+            self.completed_retention().cutoff(wall_now_ms()),
+        )
     }
 
     /// Bind the click to its selected, retained record and both observed metadata and
@@ -81,7 +87,7 @@ impl Meetings {
                     expected,
                     tag,
                     matches!(action, TagAction::Add),
-                    cutoff(wall_now_ms()),
+                    self.completed_retention().cutoff(wall_now_ms()),
                 )?;
                 if changed {
                     self.content_epoch

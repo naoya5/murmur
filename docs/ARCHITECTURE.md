@@ -347,7 +347,7 @@ alignment. Recovery never transcribes by itself; a retry owns the processing lan
 recording and uses the recovered language, not the last recording's model.
 
 Rows live in their own tables (`meetings`, `meeting_turns`), never in the dictation history or its
-totals. Completed transcripts age out after 7 days and interrupted audio after 24 hours; both
+totals. Completed captures age out at their chosen 1/3/7/30-day window (default 7 days, inclusive start-time boundary). Interrupted audio independently expires after 24 hours; both
 are pruned by the scan
 that runs when the experiment is enabled, never while it is off. Deleting a record deletes its audio
 with it. The Markdown the copy button puts on the clipboard is built in the core from the stored
@@ -408,3 +408,5 @@ and on request the DMG and the updater tarball. No Tauri CLI and no Node are inv
   (`SOT: design-tokens`, `crates/murmur-app/src/theme.rs`) and the UI strings (`SOT: ui-strings`,
   `crates/murmur-app/src/i18n.rs`) are now the only copies; they were ported value for value from
   `src/styles.css` and `src/i18n.ts`.
+
+Schema 11 stores the completed-capture policy and generation alongside its data. Shrinking compares identities and revisions at confirmation, then removes newly expired captured rows and cascades their local children atomically. Extension first removes already-expired captures. Imports, unfinished audio, settings-file consent, and exports are independent. Captured rows migrate from format 1 to 2, so even a running, previously authorized legacy CLI/MCP cannot apply the old seven-day visibility rule to this database. Scratch manifest formats do not change. The bundled CLI/MCP reads the same policy inside its short read-only snapshots and revalidates before publication.

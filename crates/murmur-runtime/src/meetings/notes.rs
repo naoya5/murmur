@@ -139,7 +139,7 @@ impl Job {
             .map_err(|_| Failure::Storage)?
             .ok_or(Failure::Storage)?;
         if row.state == RecordState::Interrupted
-            || row.started_at_ms < super::library::cutoff(super::wall_now_ms())
+            || row.started_at_ms < store.completed_retention().cutoff(super::wall_now_ms())
             || self.cancel.is_cancelled()
         {
             return Err(Failure::Unavailable);
@@ -169,7 +169,7 @@ impl Job {
         }) {
             return Err(Failure::Unverified);
         }
-        if row.started_at_ms < super::library::cutoff(super::wall_now_ms()) {
+        if row.started_at_ms < store.completed_retention().cutoff(super::wall_now_ms()) {
             return Err(Failure::Unavailable);
         }
         store

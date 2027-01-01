@@ -2,6 +2,53 @@ use super::*;
 use murmur_core::settings::DictationStyle;
 
 #[test]
+fn development_output_is_explicit_and_conflicting_shortcut_preserves_editor_in_both_locales() {
+    for lang in [UiLanguage::Ja, UiLanguage::En] {
+        let initial = Settings {
+            onboarding_completed: true,
+            ui_language: lang,
+            ..Default::default()
+        };
+        let reserved = initial.hotkey.clone();
+        let mut screen = Screen::sized("mode-preview-setup", initial, &[], (1080.0, 2000.0));
+        screen.press("nav-settings");
+        screen.press(&format!("tab-{}", screen.rt.state.t().settings.output));
+        screen.press("settings-mode-new");
+        screen.press("settings-mode-name");
+        screen.rt.ime(Ime::Commit("Dev".into()));
+        let words = screen.rt.state.t().modes();
+        screen.press(&format!(
+            "settings-mode-output/segments/segment-{}",
+            words.outputs[1]
+        ));
+        assert!(screen.text().contains(words.prompt_hint));
+        assert!(!screen.has("settings-mode-style"));
+        screen.press("settings-mode-shortcut");
+        screen.rt.ime(Ime::Commit(reserved.clone()));
+        screen.press("settings-mode-save");
+        assert!(screen.text().contains(words.shortcut_error));
+        assert!(
+            screen
+                .services
+                .settings()
+                .dictation_modes
+                .entries
+                .is_empty()
+        );
+        screen.press("settings-mode-shortcut");
+        screen.key(Key::End);
+        for _ in reserved.chars() {
+            screen.key(Key::Backspace);
+        }
+        screen.press("settings-mode-save");
+        let saved = screen.services.settings();
+        assert_eq!(saved.dictation_modes.active_id, None);
+        assert!(saved.dictation_modes.entries[0].development_prompt);
+        assert!(saved.dictation_modes.entries[0].shortcut.is_none());
+    }
+}
+
+#[test]
 fn create_select_edit_and_remove_modes_through_output_settings() {
     for lang in [UiLanguage::Ja, UiLanguage::En] {
         let mut screen = Screen::sized(

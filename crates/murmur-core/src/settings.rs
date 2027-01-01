@@ -690,6 +690,38 @@ impl Settings {
                 return invalid(SettingKey::Dictionary, "written form is empty");
             }
         }
+        for (i, mode) in self.dictation_modes.entries.iter().enumerate() {
+            let Some(key) = mode.shortcut.as_deref() else {
+                continue;
+            };
+            let reserved = [
+                Some(self.hotkey.as_str()),
+                self.alternate_language_hotkey.as_deref(),
+                self.annotations_enabled
+                    .then_some(self.annotations_hotkey.as_str()),
+                self.translate_enabled
+                    .then_some(self.translate_hotkey.as_str()),
+                self.quick_history_enabled.then_some(QUICK_HISTORY_HOTKEY),
+                Some("Escape"),
+            ];
+            if key.is_empty()
+                || key.len() > 80
+                || reserved
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        self.dictation_modes.entries[..i]
+                            .iter()
+                            .filter_map(|m| m.shortcut.as_deref()),
+                    )
+                    .any(|other| same_accelerator(key, other))
+            {
+                return invalid(
+                    SettingKey::DictationModes,
+                    "mode shortcut is empty, too long or already in use",
+                );
+            }
+        }
         if !self.dictation_modes.valid() {
             return invalid(SettingKey::DictationModes, "invalid mode list or selection");
         }
