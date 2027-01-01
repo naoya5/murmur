@@ -59,6 +59,16 @@ pub trait NoticePort {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Choice(u64);
+// The private picker pins the revision while it is visible. A deleted/recreated or
+// edited meeting is not the one the user selected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PickedMeeting {
+    pub id: u64,
+    pub revision: u64,
+}
+pub trait MeetingPort {
+    fn still_exists(&self, pick: PickedMeeting) -> bool;
+}
 pub struct Link {
     pub meeting: u64,
     pub occurrence: Occurrence,
@@ -70,6 +80,7 @@ pub struct Reminders {
     live: BTreeMap<Occurrence, Choice>,
     used: BTreeSet<Occurrence>,
     last_choice: u64,
+    high_water: Option<Instant>,
     visible: bool,
 }
 
@@ -85,6 +96,7 @@ impl Reminders {
     pub fn disconnect(&mut self, notice: &mut impl NoticePort) {
         self.calendars.clear();
         self.used.clear();
+        self.high_water = None;
         self.clear_choices(notice);
     }
 
@@ -121,6 +133,12 @@ impl Reminders {
         if !self.can_read(port, notice) {
             return;
         }
+        // A rewound wall clock must not resurrect an occurrence whose dedup state expired.
+        if self.high_water.is_some_and(|last| now < last) {
+            self.clear_choices(notice);
+            return;
+        }
+        self.high_water = Some(now);
         let first = now.saturating_sub(LATE_GRACE);
         let last = now.saturating_add(MAX_LEAD);
         self.used.retain(|k| k.start >= first && k.start <= last);
@@ -186,20 +204,24 @@ impl Reminders {
     pub fn explicitly_associate(
         &mut self,
         choice: Choice,
-        existing_meeting: u64,
+        picked: PickedMeeting,
+        meetings: &impl MeetingPort,
         now: Instant,
         port: &mut impl CalendarPort,
         notice: &mut impl NoticePort,
     ) -> Option<Link> {
         self.refresh(now, port, notice);
         let key = *self.live.iter().find(|(_, c)| **c == choice)?.0;
+        if !meetings.still_exists(picked) {
+            return None;
+        }
         self.used.insert(key);
         self.live.remove(&key);
         if self.live.is_empty() {
             self.clear_choices(notice);
         }
         Some(Link {
-            meeting: existing_meeting,
+            meeting: picked.id,
             occurrence: key,
         })
     }

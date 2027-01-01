@@ -1,5 +1,9 @@
 use super::*;
 
+fn meetings() -> FixtureMeetings {
+    FixtureMeetings(BTreeMap::from([(1, 1), (42, 1)]))
+}
+
 fn setup(rows: Vec<Row>) -> (Reminders, Fixture, Banner) {
     let mut policy = Reminders::default();
     let mut notice = Banner::default();
@@ -50,7 +54,7 @@ fn revoke_disconnect_and_switch_clear_old_notification_actions() {
         }
         src.access = Access::ReadGranted;
         assert!(
-            p.explicitly_associate(old, 1, 0, &mut src, &mut b)
+            p.explicitly_associate(old, pick(1), &meetings(), 0, &mut src, &mut b)
                 .is_none()
         );
         assert_eq!(src.reads, if action == 2 { 2 } else { 1 });
@@ -58,7 +62,7 @@ fn revoke_disconnect_and_switch_clear_old_notification_actions() {
         p.select(&[1], &mut b);
         p.refresh(0, &mut src, &mut b);
         assert!(
-            p.explicitly_associate(old, 1, 0, &mut src, &mut b)
+            p.explicitly_associate(old, pick(1), &meetings(), 0, &mut src, &mut b)
                 .is_none()
         );
     }
@@ -128,14 +132,14 @@ fn duplicate_conflicts_ambiguous_times_and_recurrences() {
     p.refresh(0, &mut src, &mut b);
     assert_eq!(b.shown, 1);
     let link = p
-        .explicitly_associate(old, 42, 5, &mut src, &mut b)
+        .explicitly_associate(old, pick(42), &meetings(), 5, &mut src, &mut b)
         .unwrap();
     assert_eq!(
         (link.meeting, link.occurrence.series, link.occurrence.start),
         (42, 1, 100)
     );
     assert!(
-        p.explicitly_associate(old, 42, 5, &mut src, &mut b)
+        p.explicitly_associate(old, pick(42), &meetings(), 5, &mut src, &mut b)
             .is_none()
     );
     assert_eq!(p.choices().len(), 1);
@@ -159,7 +163,7 @@ fn zone_offsets_describe_one_instant_dst_repeated_hours_describe_two() {
     p.refresh(ny_winter - 60, &mut src, &mut b);
     assert_eq!(p.choices()[0].0, ny_winter);
     assert!(
-        p.explicitly_associate(old, 1, ny_winter - 60, &mut src, &mut b)
+        p.explicitly_associate(old, pick(1), &meetings(), ny_winter - 60, &mut src, &mut b)
             .is_none()
     );
 }
@@ -178,7 +182,7 @@ fn stale_offline_oversized_or_newly_declined_event_is_not_actionable() {
             _ => src.rows = Some(vec![row(1, 110, Response::Accepted)]),
         }
         assert!(
-            p.explicitly_associate(old, 1, 0, &mut src, &mut b)
+            p.explicitly_associate(old, pick(1), &meetings(), 0, &mut src, &mut b)
                 .is_none()
         );
         if reason < 4 {
@@ -210,4 +214,61 @@ fn revoke_during_query_never_publishes_returned_rows() {
     p.refresh(0, &mut Revoking(false), &mut b);
     assert!(p.choices().is_empty());
     assert_eq!(b.shown, 0);
+}
+
+#[test]
+fn missing_deleted_or_changed_meeting_cannot_consume_a_suggestion() {
+    let (mut p, mut src, mut b) = setup(vec![row(1, 100, Response::Accepted)]);
+    p.refresh(0, &mut src, &mut b);
+    let choice = p.choices()[0].1;
+    let mut db = meetings();
+    let selected = pick(42);
+    db.0.remove(&42);
+    for missing in [pick(u64::MAX), selected] {
+        assert!(
+            p.explicitly_associate(choice, missing, &db, 0, &mut src, &mut b)
+                .is_none()
+        );
+    }
+    db.0.insert(42, 2);
+    assert!(
+        p.explicitly_associate(choice, selected, &db, 0, &mut src, &mut b)
+            .is_none()
+    );
+    assert!(
+        p.explicitly_associate(
+            choice,
+            PickedMeeting {
+                id: 42,
+                revision: 2
+            },
+            &db,
+            0,
+            &mut src,
+            &mut b
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn clock_rollback_does_not_reoffer_an_associated_occurrence() {
+    let (mut p, mut src, mut b) = setup(vec![
+        row(1, 100, Response::Accepted),
+        row(2, 500, Response::Accepted),
+    ]);
+    p.refresh(0, &mut src, &mut b);
+    let choice = p.choices()[0].1;
+    assert!(
+        p.explicitly_associate(choice, pick(1), &meetings(), 0, &mut src, &mut b)
+            .is_some()
+    );
+    p.refresh(-1000, &mut src, &mut b);
+    p.refresh(0, &mut src, &mut b);
+    assert!(p.choices().is_empty());
+    p.refresh(400, &mut src, &mut b); // expires the dedup state and offers a different event
+    assert_eq!(p.choices().len(), 1);
+    p.refresh(0, &mut src, &mut b);
+    assert!(p.choices().is_empty());
+    assert_eq!(b.withdrawn, 2);
 }

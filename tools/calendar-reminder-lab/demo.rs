@@ -4,7 +4,17 @@ mod policy;
 mod tests;
 
 use policy::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+struct FixtureMeetings(BTreeMap<u64, u64>);
+impl MeetingPort for FixtureMeetings {
+    fn still_exists(&self, pick: PickedMeeting) -> bool {
+        self.0.get(&pick.id) == Some(&pick.revision)
+    }
+}
+fn pick(id: u64) -> PickedMeeting {
+    PickedMeeting { id, revision: 1 }
+}
 
 struct Fixture {
     access: Access,
@@ -76,7 +86,14 @@ fn main() {
     }
     if let Some((_, choice)) = p.choices().first().copied() {
         let linked = p
-            .explicitly_associate(choice, 7, 60, &mut source, &mut b)
+            .explicitly_associate(
+                choice,
+                pick(7),
+                &FixtureMeetings(BTreeMap::from([(7, 1)])),
+                60,
+                &mut source,
+                &mut b,
+            )
             .is_some_and(|link| link.meeting == 7 && link.occurrence.series == 1);
         println!("Explicit fixture selection associated: {linked}. No recording started.");
     }

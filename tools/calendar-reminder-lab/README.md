@@ -16,7 +16,8 @@ request permissions, or read Murmur's database.
    are scheduled. The only preview copy is "Open Murmur to review a suggestion."
 3. The private picker offers a time, not a title. The demo simulates the user explicitly choosing
    that suggestion and an existing synthetic meeting. It checks the grant and fetches the
-   candidate again before returning an in-memory association. This cannot start recording,
+   candidate again and verifies the selected meeting still exists at its selected revision before
+   returning an in-memory association. This cannot start recording,
    join a call, send an invitation, or publish a link. Recording would still require the
    existing, separate manual action and participant consent.
 4. Revocation clears the selection and invalidates all choices. Re-grant alone does not opt
@@ -44,7 +45,8 @@ request permissions, or read Murmur's database.
 - Conflicting duplicate responses are suppressed. The same stable series at another UTC start
   is a different occurrence, including a repeated local hour during fall-back. A same-start
   collision with unrelated eligible meetings is ambiguous without titles: the lab offers neither.
-  No heuristic matching by title or URL. The privacy-first picker thus intentionally misses some meetings.
+  Within a selection session, clock rollback withdraws suggestions until the absolute time
+  catches up; explicit reselection starts a new session. No heuristic matching by title or URL. The privacy-first picker thus intentionally misses some meetings.
 - Unknown/restricted/denied/write-only access disconnects; unavailable or incomplete sources
   remove stale choices while retaining opt-in. No remote fetch or guessed offline data. The demo
   has no caches across launches and persists no association; a real product would need retention,
@@ -60,7 +62,7 @@ request permissions, or read Murmur's database.
 
 Optimized Rust tests cover the off switch, re-grant, pre/post-read checks, unavailable/stale
 snapshots, conflicting responses, duplicate/recurring events, time-zone equivalence, DST,
-out-of-scope rows, exact time limits, ambiguous or expired choices, and repeat clicks.
+out-of-scope rows, exact time limits, ambiguous or expired choices, repeat clicks, meeting deletion/revision changes, and clock rollback.
 There has been no real invitation, Calendar prompt, notification delivery, meeting link or
 device recording in this experiment. Real-device testing with a dedicated test calendar and the
 owner's consent is a separate decision, not a consequence of running the lab.
