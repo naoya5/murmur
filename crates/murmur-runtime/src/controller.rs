@@ -262,6 +262,31 @@ struct ActiveProfile {
     pid: Option<i32>,
 }
 
+/// Carry the rule, style and dictionary from one settings publication through the
+/// hotkey → capture transition, independent of later device or consent settings.
+#[derive(Default)]
+struct PendingProfile {
+    profile: Option<ActiveProfile>,
+    recipe_settings: Option<Arc<Settings>>,
+}
+
+impl PendingProfile {
+    fn resolve(
+        settings: &Arc<Settings>,
+        idle: bool,
+        app_target: impl FnOnce() -> Option<(i32, String)>,
+        manual_pid: impl FnOnce() -> Option<i32>,
+    ) -> Self {
+        let profile = start_profile(settings, idle, app_target, manual_pid);
+        Self {
+            profile,
+            recipe_settings: profile
+                .filter(|p| !p.recipe.empty())
+                .map(|_| Arc::clone(settings)),
+        }
+    }
+}
+
 fn start_profile(
     settings: &Settings,
     idle: bool,
@@ -386,7 +411,7 @@ pub struct Controller {
     origin: Instant,
     sessions: HashMap<SessionId, SessionCtx>,
     language_override: Option<Language>,
-    profile_override: Option<ActiveProfile>,
+    profile_override: PendingProfile,
     last_language: Language,
     tx: mpsc::UnboundedSender<Msg>,
     /// The app in front at the annotations hotkey, until its session starts the screen.
@@ -405,7 +430,7 @@ pub fn spawn(host: Host, services: Arc<App>) -> ControllerHandle {
         origin: Instant::now(),
         sessions: HashMap::new(),
         language_override: None,
-        profile_override: None,
+        profile_override: PendingProfile::default(),
         last_language,
         front_at_hotkey: None,
         tx: tx.clone(),
@@ -434,7 +459,7 @@ impl Controller {
                 }
                 // An alternate-hotkey press the machine ignored must not change a later recording.
                 self.language_override = None;
-                self.profile_override = None;
+                self.profile_override = PendingProfile::default();
                 self.publish();
             }
         }
@@ -447,13 +472,14 @@ impl Controller {
                 if let Event::HotkeyDown { refine, .. } = &mut event {
                     let settings = self.services.settings();
                     self.language_override = Some(settings.language);
-                    self.profile_override = start_profile(
+                    self.profile_override = PendingProfile::resolve(
                         &settings,
                         self.machine.active_session().is_none(),
                         frontmost::dictation_identity,
                         frontmost::external_active_pid,
                     );
-                    *refine = profile_refine(&settings, settings.language, self.profile_override);
+                    *refine =
+                        profile_refine(&settings, settings.language, self.profile_override.profile);
                 }
                 // A click on the "Screen Recording is needed" notice opens the settings pane.
                 // This lives here, not in the core: it is a window action, not a transition.
@@ -470,7 +496,7 @@ impl Controller {
             Msg::HotkeyDownWithLanguage(language) => {
                 self.language_override = Some(language);
                 let settings = self.services.settings();
-                self.profile_override = start_profile(
+                self.profile_override = PendingProfile::resolve(
                     &settings,
                     self.machine.active_session().is_none(),
                     frontmost::dictation_identity,
@@ -478,7 +504,7 @@ impl Controller {
                 );
                 Some(Event::HotkeyDown {
                     mode: settings.record_mode,
-                    refine: profile_refine(&settings, language, self.profile_override),
+                    refine: profile_refine(&settings, language, self.profile_override.profile),
                 })
             }
             Msg::QuickHistoryHotkey => {
@@ -918,7 +944,10 @@ impl Controller {
     fn start_capture(&mut self, session: SessionId, kind: SessionKind) {
         let settings = self.services.settings();
         let language = self.language_override.take().unwrap_or(settings.language);
-        let profile = self.profile_override.take();
+        let PendingProfile {
+            profile,
+            recipe_settings,
+        } = std::mem::take(&mut self.profile_override);
         self.last_language = language;
         // The microphone is one resource: a meeting holding it refuses this start instead of
         // opening the device beside it. Nothing is warmed or deferred when it is taken.
@@ -1002,9 +1031,7 @@ impl Controller {
         self.sessions.insert(
             session,
             SessionCtx {
-                recipe_settings: profile
-                    .filter(|p| !p.recipe.empty())
-                    .map(|_| Arc::clone(&settings)),
+                recipe_settings,
                 profile,
                 language,
                 haas_offline: settings.haas_v15.offline(),
@@ -2366,20 +2393,36 @@ mod profile_tests {
             readings: vec!["まーまー".into()],
             scope: DictionaryScope::Ja,
         });
-        let captured = start_profile(
+        let s = Arc::new(s);
+        let mut late = Arc::clone(&s);
+        let captured = PendingProfile::resolve(
             &s,
             true,
-            || Some((42, "org.example.Editor".into())),
+            || {
+                // Simulate another settings writer while resolving the frontmost app.
+                let mut next = (*s).clone();
+                next.output_rules.set(&target, Recipe::default());
+                next.dictionary.clear();
+                late = Arc::new(next);
+                Some((42, "org.example.Editor".into()))
+            },
             || panic!("not a manual mode"),
         );
-        assert!(profile_refine(&s, Language::Ja, captured).is_none());
-        assert_eq!(delivery_target(captured), DictationTarget::Only(42));
-        let mut late = s.clone();
-        late.output_rules.set(&target, Recipe::default());
-        late.dictionary.clear();
+        assert!(profile_refine(&s, Language::Ja, captured.profile).is_none());
+        assert_eq!(delivery_target(captured.profile), DictationTarget::Only(42));
+        assert!(Arc::ptr_eq(captured.recipe_settings.as_ref().unwrap(), &s));
+        assert!(late.dictionary.is_empty());
         let raw = "まーまー。次";
         assert_eq!(
-            format_dictation(raw, Language::Ja, &late, captured, Some(&s), "haas", true),
+            format_dictation(
+                raw,
+                Language::Ja,
+                &late,
+                captured.profile,
+                captured.recipe_settings.as_deref(),
+                "haas",
+                true
+            ),
             "Murmur。\n次"
         );
         assert_eq!(
