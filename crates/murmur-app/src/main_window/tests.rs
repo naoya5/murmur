@@ -3890,11 +3890,60 @@ fn topic_outline_jumps_to_a_filtered_source_turn_and_disappears_on_private_reope
         .unwrap()
         .visible;
     assert!(visible[3] > 0., "{visible:?}");
+    let mut settings = screen.services.settings().as_ref().clone();
+    settings.quick_history_enabled = true;
+    screen.services.replace_settings(settings.clone());
+    screen.update(|m| m.apply_published_settings(&settings));
+    screen.update(Main::load_quick_history);
+    assert!(screen.has("quick-history-picker"));
+    assert!(!screen.has("chapters-at-20"));
+    assert!(!screen.text().contains("予算を確認"));
+    screen.update(Main::close_quick_history);
+    assert!(!screen.has("chapters-at-20"));
     screen.update_tx(Main::open_private_meetings);
     assert!(!screen.has("chapters-at-20"));
     assert!(!screen.text().contains("予算を確認"));
     screen.press("meeting-show-recordings");
     assert!(!screen.has("chapters-at-20"));
+}
+
+#[test]
+fn quick_history_interrupts_a_pending_outline_and_never_restores_its_private_result() {
+    use murmur_core::{meeting_chapters::Chapter, meetings::TurnId};
+    let mut screen = meetings_screen("chapters-quick-interrupt", true, false, (980., 900.));
+    let mut settings = screen.services.settings().as_ref().clone();
+    settings.quick_history_enabled = true;
+    screen.services.replace_settings(settings.clone());
+    screen.update(|m| m.apply_published_settings(&settings));
+    let id = seed_meeting(&screen, 1);
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    let epoch = screen.rt.state.meetings().unwrap().content_epoch();
+    let late = screen
+        .rt
+        .state
+        .library
+        .fixture_pending_outline(id, 0, epoch);
+    screen.rt.frame(0.);
+    assert!(screen.has("chapters-cancel"));
+    screen.update(Main::load_quick_history);
+    assert!(screen.has("quick-history-picker"));
+    assert!(!screen.has("chapters-cancel"));
+    screen.update(Main::close_quick_history);
+    screen.update(|m| {
+        late(
+            m,
+            vec![Chapter {
+                turn: TurnId(0),
+                start_ms: 0,
+                end_ms: 1000,
+                title: 0..1,
+            }],
+        )
+    });
+    assert!(!screen.has("chapters-at-0"));
+    assert!(!screen.has("chapters-cancel"));
+    assert!(screen.has("chapters-models"));
 }
 
 /// Optional local-model acceptance on synthetic text only, with the existing sidecar

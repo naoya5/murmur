@@ -48,8 +48,12 @@ impl Library {
         self.handoff.clear();
     }
 
-    pub fn clear_private_forms(&mut self) {
+    pub(crate) fn clear_chapters(&mut self) {
         self.chapters = None;
+    }
+
+    pub fn clear_private_forms(&mut self) {
+        self.clear_chapters();
         self.clear_handoff();
         self.marker_editor.clear();
         self.removal = Default::default();

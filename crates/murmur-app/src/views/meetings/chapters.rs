@@ -82,16 +82,35 @@ fn create(main: &mut Main, target: &Target) {
     let target = target.clone();
     main.run(
         move || job.run(),
-        move |main, result| {
-            if !cancel.is_cancelled()
-                && current(main, &target).is_some()
-                && let Some(preview) = &mut main.library.chapters
-                && preview.target == target
-            {
-                preview.result = Some(result);
-            }
-        },
+        move |main, result| deliver(main, &target, &cancel, result),
     );
+}
+
+fn deliver(
+    main: &mut Main,
+    target: &Target,
+    cancel: &CancelToken,
+    result: Result<Vec<Chapter>, Error>,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    if current(main, target).is_none() {
+        if main
+            .library
+            .chapters
+            .as_ref()
+            .is_some_and(|p| &p.target == target)
+        {
+            main.library.clear_chapters();
+        }
+        return;
+    }
+    if let Some(preview) = &mut main.library.chapters
+        && &preview.target == target
+    {
+        preview.result = Some(result);
+    }
 }
 
 fn title<'a>(detail: &'a Detail, chapter: &Chapter) -> Option<&'a str> {
@@ -119,6 +138,8 @@ pub(super) fn panel(main: &Main, t: Tokens, detail: &Detail) -> El {
     let words = s.chapters();
     let mut card = col()
         .key("meeting-chapters")
+        .instant_changes()
+        .transition(rune::Transition::none())
         .w_full()
         .padding(space::S3)
         .gap(space::S2)
@@ -253,6 +274,26 @@ pub(super) fn panel(main: &Main, t: Tokens, detail: &Detail) -> El {
 
 #[cfg(test)]
 impl super::Library {
+    pub(crate) fn fixture_pending_outline(
+        &mut self,
+        id: String,
+        revision: u32,
+        epoch: u64,
+    ) -> impl FnOnce(&mut Main, Vec<Chapter>) + use<> {
+        let cancel = CancelToken::new();
+        let target = Target {
+            id,
+            revision,
+            epoch,
+        };
+        self.chapters = Some(Preview {
+            target: target.clone(),
+            cancel: cancel.clone(),
+            result: None,
+        });
+        move |main, chapters| deliver(main, &target, &cancel, Ok(chapters))
+    }
+
     pub(crate) fn fixture_outline(
         &mut self,
         id: String,
