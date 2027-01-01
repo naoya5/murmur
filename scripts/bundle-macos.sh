@@ -231,7 +231,14 @@ if ! [[ "$codec_hash" =~ ^[[:xdigit:]]{40}$ ]]; then
   printf 'Missing import decoder CDHash\n' >&2; exit 1
 fi
 /usr/libexec/PlistBuddy -c "Add :MurmurImportCodecCDHash string $codec_hash" "$app/Contents/Info.plist"
-sign "$app/Contents/MacOS/murmur"
+# The standalone CLI is not the main app. Bind its live code identity to the
+# expected decoder, without granting the CLI any app entitlements.
+cli_id="io.github.naoya5.murmur.cli.$codec_hash"
+if [ -n "$SIGN_IDENTITY" ]; then
+  codesign --force --identifier "$cli_id" --timestamp --options runtime --sign "$SIGN_IDENTITY" "$app/Contents/MacOS/murmur"
+else
+  codesign --force --identifier "$cli_id" --sign - "$app/Contents/MacOS/murmur"
+fi
 sign "$app/Contents/MacOS/$SIDECAR"
 if [ "$WITH_HAAS" -eq 1 ]; then
   # This helper reads stdin and approved local model assets, never microphone or screen.

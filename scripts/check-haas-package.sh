@@ -44,6 +44,7 @@ check_bundle() {
   codec_hash=$(/usr/libexec/PlistBuddy -c "Print :MurmurImportCodecCDHash" "$app/Contents/Info.plist")
   [[ "$codec_hash" =~ ^[[:xdigit:]]{40}$ ]]
   codesign --verify --strict -R "=cdhash H\"$codec_hash\"" "$codec"
+  codesign --verify --strict -R "=identifier \"io.github.naoya5.murmur.cli.$codec_hash\"" "$app/Contents/MacOS/murmur"
   cmp "$license" "$app/Contents/Resources/Haas-ASR-LICENSE"
   codesign --verify --deep --strict "$app"
   codesign --verify --strict "$helper"

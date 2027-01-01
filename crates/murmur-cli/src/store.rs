@@ -22,7 +22,7 @@ pub const DENIED: &str =
 const UNAVAILABLE: &str = "Meeting store unavailable or query timed out.";
 const MAX_PAGE_BYTES: usize = 128 * 1024;
 
-fn data_dir() -> Option<PathBuf> {
+pub(crate) fn data_dir() -> Option<PathBuf> {
     if cfg!(debug_assertions)
         && let Some(dir) = std::env::var_os("MURMUR_DATA_DIR")
     {
