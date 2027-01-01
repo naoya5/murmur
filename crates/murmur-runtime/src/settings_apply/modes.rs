@@ -130,6 +130,7 @@ fn apply_edit(
             modes.remove(id);
         }
     }
+    next.prune_output_rules();
     Ok(next)
 }
 

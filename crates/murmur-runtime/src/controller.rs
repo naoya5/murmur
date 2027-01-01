@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use murmur_core::Language;
 use murmur_core::annotations as ann;
 use murmur_core::catalog;
+use murmur_core::output_rules::Recipe;
 use murmur_core::ports::{CancelToken, RawTranscript, RefineError};
 use murmur_core::refine::{self, Glossary, RefineKind, RefinePlan, RefineStatus, RunReport};
 use murmur_core::session::{
@@ -214,6 +215,7 @@ struct PendingCapture {
 /// Per-session data that the pure machine does not hold.
 struct SessionCtx {
     _mode_lease: Option<Arc<()>>,
+    recipe_settings: Option<Arc<Settings>>,
     profile: Option<ActiveProfile>,
     language: Language,
     haas_offline: murmur_core::settings::HaasOffline,
@@ -263,6 +265,7 @@ enum ProfileSource {
 struct ActiveProfile {
     shortcut: Option<ModeChord>,
     development_prompt: bool,
+    recipe: Recipe,
     style: DictationStyle,
     source: ProfileSource,
     /// Missing identity on an explicitly chosen mode means copy-only, never unguarded paste.
@@ -283,6 +286,7 @@ fn start_profile(
         return Some(ActiveProfile {
             shortcut: None,
             development_prompt: mode.development_prompt,
+            recipe: settings.output_rules.mode(mode.id),
             style: mode.style,
             source: ProfileSource::Manual,
             pid: manual_pid(),
@@ -294,6 +298,7 @@ fn start_profile(
     let (pid, bundle_id) = app_target()?;
     let style = settings.dictation_style(&bundle_id)?;
     Some(ActiveProfile {
+        recipe: settings.output_rules.app(&bundle_id),
         style,
         source: ProfileSource::App,
         shortcut: None,
@@ -320,6 +325,7 @@ fn shortcut_profile(
     Some(ActiveProfile {
         shortcut: Some(chord),
         development_prompt: entry.development_prompt,
+        recipe: settings.output_rules.mode(entry.id),
         style: entry.style,
         source: ProfileSource::Manual,
         pid: pid(),
@@ -331,12 +337,37 @@ fn profile_refine(
     language: Language,
     profile: Option<ActiveProfile>,
 ) -> Option<RefinePlan> {
-    if profile
-        .is_some_and(|p| p.source == ProfileSource::Manual || p.style != DictationStyle::Polished)
-    {
+    if profile.is_some_and(|p| {
+        !p.recipe.empty()
+            || p.source == ProfileSource::Manual
+            || p.style != DictationStyle::Polished
+    }) {
         return None;
     }
     settings.dictation_refine(language)
+}
+
+fn format_dictation(
+    raw: &str,
+    language: Language,
+    settings: &Settings,
+    profile: Option<ActiveProfile>,
+    recipe_settings: Option<&Settings>,
+    model_id: &str,
+    has_vocabulary: bool,
+) -> String {
+    if profile.is_some_and(|p| p.development_prompt) {
+        return raw.to_owned();
+    }
+    if let (Some(profile), Some(start)) = (profile, recipe_settings)
+        && !profile.recipe.empty()
+    {
+        return profile
+            .recipe
+            .run(raw, language, profile.style, &start.dictionary);
+    }
+    let opts = dictation_format_options(settings, profile, model_id, has_vocabulary);
+    text::format(raw, language, &opts, &settings.dictionary)
 }
 
 fn dictation_format_options(
@@ -714,17 +745,15 @@ impl Controller {
                         TranscribeOutcome::Failed(FailureKind::EmptyResult)
                     }
                     Some(raw) => {
-                        let opts = dictation_format_options(
+                        let formatted = format_dictation(
+                            &raw.text,
+                            ctx.language,
                             &settings,
                             ctx.profile,
+                            ctx.recipe_settings.as_deref(),
                             output.model_id,
                             output.custom_vocabulary,
                         );
-                        let formatted = if ctx.profile.is_some_and(|p| p.development_prompt) {
-                            raw.text.clone()
-                        } else {
-                            text::format(&raw.text, ctx.language, &opts, &settings.dictionary)
-                        };
                         ctx.raw = Some(raw);
                         if formatted.is_empty() {
                             TranscribeOutcome::Failed(FailureKind::EmptyResult)
@@ -1073,6 +1102,9 @@ impl Controller {
             session,
             SessionCtx {
                 _mode_lease: self.mode_lease.take(),
+                recipe_settings: profile
+                    .filter(|p| !p.development_prompt && !p.recipe.empty())
+                    .map(|_| Arc::clone(&settings)),
                 profile,
                 language,
                 haas_offline: settings.haas_v15.offline(),
@@ -2449,6 +2481,57 @@ mod profile_tests {
     use murmur_core::settings::AppDictationProfile;
 
     #[test]
+    fn recipe_uses_start_target_style_and_words_not_late_settings() {
+        use murmur_core::output_rules::{Recipe, Step, Target};
+        use murmur_core::settings::DictionaryScope;
+        let mut s = Settings {
+            dictation_profiles_enabled: true,
+            refine_enabled: true,
+            ..Settings::default()
+        };
+        let target = Target::App("org.example.Editor".into());
+        s.dictation_profiles.push(AppDictationProfile {
+            bundle_id: "org.example.Editor".into(),
+            style: DictationStyle::Polished,
+        });
+        s.output_rules.set(
+            &target,
+            Recipe::try_from(vec![Step::Dictionary, Step::SentenceLines]).unwrap(),
+        );
+        s.dictionary.push(DictionaryEntry {
+            id: "demo".into(),
+            written: "Murmur".into(),
+            readings: vec!["まーまー".into()],
+            scope: DictionaryScope::Ja,
+        });
+        let captured = start_profile(
+            &s,
+            true,
+            || Some((42, "org.example.Editor".into())),
+            || panic!("not a manual mode"),
+        );
+        assert!(profile_refine(&s, Language::Ja, captured).is_none());
+        assert_eq!(delivery_target(captured), DictationTarget::Only(42));
+        let mut late = s.clone();
+        late.output_rules.set(&target, Recipe::default());
+        late.dictionary.clear();
+        let raw = "まーまー。次";
+        assert_eq!(
+            format_dictation(raw, Language::Ja, &late, captured, Some(&s), "haas", true),
+            "Murmur。\n次"
+        );
+        assert_eq!(
+            format_dictation(raw, Language::Ja, &late, None, None, "haas", true),
+            text::format(
+                raw,
+                Language::Ja,
+                &dictation_format_options(&late, None, "haas", true),
+                &[]
+            )
+        );
+    }
+
+    #[test]
     fn pending_permission_cannot_admit_a_dropped_session() {
         let token = CancelToken::new();
         let admission = CaptureAdmission(token.clone());
@@ -2594,6 +2677,7 @@ mod profile_tests {
     fn presets_do_not_enable_cleanup_without_global_opt_in_or_for_english() {
         let mut settings = Settings::default();
         let polish = Some(ActiveProfile {
+            recipe: Recipe::default(),
             style: DictationStyle::Polished,
             source: ProfileSource::App,
             shortcut: None,
@@ -2607,6 +2691,7 @@ mod profile_tests {
         assert!(profile_refine(&settings, Language::En, polish).is_none());
         for style in [DictationStyle::Plain, DictationStyle::Casual] {
             let preset = Some(ActiveProfile {
+                recipe: Recipe::default(),
                 style,
                 source: ProfileSource::App,
                 shortcut: None,

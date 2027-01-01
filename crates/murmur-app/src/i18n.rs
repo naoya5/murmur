@@ -2744,6 +2744,88 @@ pub fn completed_retention_preview(locale: Locale, days: u8, count: usize) -> St
     }
 }
 
+pub(crate) struct RulesText {
+    pub title: &'static str,
+    pub target: &'static str,
+    pub choose: &'static str,
+    pub app: &'static str,
+    pub mode: &'static str,
+    pub hint: &'static str,
+    pub empty: &'static str,
+    pub steps: [&'static str; 3],
+    pub earlier: &'static str,
+    pub add: &'static str,
+    pub sample: &'static str,
+    pub example: [&'static str; 2],
+    pub language: &'static str,
+    pub run: &'static str,
+    pub result: &'static str,
+    pub size: &'static str,
+    pub changed: &'static str,
+    pub off: &'static str,
+}
+
+impl Strings {
+    pub(crate) fn rules(&self) -> RulesText {
+        match self.locale {
+            Locale::En => RulesText {
+                title: "Output rules",
+                target: "Apply to",
+                choose: "Choose a mode or app",
+                app: "App",
+                mode: "Mode",
+                hint: "Run these local steps from top to bottom instead of the usual formatter. Development prompt modes keep the original and temporarily bypass their saved rules. No AI cleanup. Changes apply on the next recording; Try uses only the text you enter.",
+                empty: "Create a named mode or add an app profile above to give it its own rules.",
+                steps: [
+                    "Replace dictionary readings",
+                    "Apply preset style",
+                    "One sentence per line",
+                ],
+                earlier: "Move up",
+                add: "Add step",
+                sample: "Sample input",
+                language: "Sample language",
+                example: [
+                    "えっと、ビルドは成功です。次は確認です。",
+                    "um, check the build. then run the tests.",
+                ],
+                run: "Try rules",
+                result: "Result",
+                size: "Use a sample of 4 KiB or less.",
+                changed: "The target or its rules changed. Reopen the editor.",
+                off: "Off. No steps means the existing output settings are used.",
+            },
+            Locale::Ja => RulesText {
+                title: "出力ルール",
+                target: "適用先",
+                choose: "モードまたはアプリを選択",
+                app: "アプリ",
+                mode: "モード",
+                hint: "通常の整形の代わりに、上から順にローカル処理します。開発プロンプトのモードでは原文を維持し、保存済みルールは一時停止します。AI整形はしません。保存は次の録音から反映。「試す」は入力した例文だけに適用します。",
+                empty: "先にモードを作成するかアプリ別設定を追加すると、適用先を選べます。",
+                steps: [
+                    "辞書の読みを置換",
+                    "プリセットのスタイルで整形",
+                    "文ごとに改行",
+                ],
+                earlier: "上へ",
+                add: "手順を追加",
+                sample: "試す原文",
+                language: "例文の言語",
+                example: [
+                    "えっと、ビルドは成功です。次は確認です。",
+                    "um, check the build. then run the tests.",
+                ],
+                run: "ルールを試す",
+                result: "変換結果",
+                size: "例文は4 KiB以内にしてください。",
+                changed: "適用先かルールが変更されました。編集し直してください。",
+                off: "オフ。手順がない場合は従来の設定で出力します。",
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

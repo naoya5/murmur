@@ -371,6 +371,27 @@ impl Main {
         );
     }
 
+    pub(crate) fn write_recipe(
+        &mut self,
+        target: murmur_core::output_rules::Target,
+        style: murmur_core::settings::DictationStyle,
+        expected: murmur_core::output_rules::Recipe,
+        recipe: murmur_core::output_rules::Recipe,
+    ) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        self.run_settings(
+            move || settings_apply::save_recipe(&services, &target, style, expected, recipe),
+            |main, result| {
+                main.settings_changed();
+                if let Err(error) = result {
+                    main.toast(apply_error_text(&error, main.strings));
+                }
+            },
+        );
+    }
+
     /// The kit `rune-kit`'s text fields paint with, in Murmur's colours.
     pub fn kit(&self) -> Kit {
         ui::kit(self.tokens())
@@ -412,6 +433,7 @@ impl Main {
         }
         if self.tab == Tab::Settings {
             self.settings_ui.search.close();
+            self.settings_ui.rules.close();
             self.settings_ui.invalidate_profile_pick();
             self.settings_ui.clear_retention_preview();
         }
@@ -710,6 +732,7 @@ impl Main {
 
     // Used for both the optimistic switch click and the eventual persistence acknowledgement.
     fn display_settings(&mut self, settings: &Settings) {
+        self.settings_ui.rules.reconcile(&self.settings, settings);
         if self.settings.dictation_profiles_enabled && !settings.dictation_profiles_enabled {
             self.settings_ui.invalidate_profile_pick();
         }
@@ -2139,6 +2162,7 @@ fn remove_audio(path: Option<String>) {
 fn apply_error_text(error: &ApplyError, t: &Strings) -> String {
     let head = match error {
         ApplyError::Invalid(_) => t.settings.apply_invalid,
+        ApplyError::RecipeChanged => return t.rules().changed.to_owned(),
         ApplyError::DictionaryChanged => return t.dictionary.pack_changed.to_owned(),
         ApplyError::Hotkey(_) => t.settings.apply_hotkey,
         ApplyError::Autostart(_) => t.settings.apply_autostart,

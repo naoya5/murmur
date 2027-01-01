@@ -20,8 +20,10 @@ use crate::task;
 
 mod exit;
 mod modes;
+mod recipes;
 pub use exit::{PendingWrite, SettingsExitGate};
 pub use modes::{ModeChange, ModeSaveError, edit_dictation_modes};
+pub use recipes::save_recipe;
 
 #[derive(Debug, thiserror::Error, Serialize)]
 #[serde(tag = "kind", content = "message", rename_all = "snake_case")]
@@ -30,6 +32,8 @@ pub enum ApplyError {
     Invalid(String),
     #[error("the dictionary changed since it was displayed")]
     DictionaryChanged,
+    #[error("the output rule or its target changed")]
+    RecipeChanged,
     #[error("hotkey: {0}")]
     Hotkey(String),
     #[error("launch at login: {0}")]
@@ -120,8 +124,11 @@ fn update_with(
     };
     let old = services.settings();
     let mut requested = build(&old)?;
-    // Validate against durable modes, not an unrelated UI control's stale catalog.
+    // Only the field-specific editors change modes and recipes. Deleting their target
+    // also drops an assignment in the same durable transaction.
     requested.dictation_modes.clone_from(&old.dictation_modes);
+    requested.output_rules.clone_from(&old.output_rules);
+    requested.prune_output_rules();
     if let Some(error) = hotkey_clash(&old, &requested) {
         return Err(error);
     }
@@ -560,6 +567,7 @@ fn apply(
         SettingKey::RefineLists => Ok(()),
         SettingKey::DictationProfilesEnabled
         | SettingKey::DictationProfiles
+        | SettingKey::OutputRules
         | SettingKey::DictationModes
         | SettingKey::HistoryReformatEnabled => Ok(()),
         // The shell starts or drops its focus sampler after the settings are durable.

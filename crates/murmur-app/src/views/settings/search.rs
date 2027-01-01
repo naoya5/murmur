@@ -244,6 +244,12 @@ const ENTRIES: &[Entry] = &[
     ),
     Entry {
         tab: Output,
+        key: "settings-output-rules",
+        label: |s| s.rules().title,
+        aliases: "recipe steps preview sample 試す 原文 改行 出力ルール",
+    },
+    Entry {
+        tab: Output,
         key: "settings-profiles",
         label: |s| s.profiles().title,
         aliases: "app profile per app application アプリ別 プロファイル",

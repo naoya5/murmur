@@ -310,6 +310,8 @@ pub struct Settings {
     pub dictation_profiles_enabled: bool,
     pub dictation_profiles: Vec<AppDictationProfile>,
     pub dictation_modes: DictationModes,
+    #[serde(default, deserialize_with = "crate::output_rules::decode")]
+    pub output_rules: crate::output_rules::Assignments,
     pub typing_wpm_en: u32,
     pub typing_cpm_ja: u32,
     pub history_retention: HistoryRetention,
@@ -387,6 +389,7 @@ impl Default for Settings {
             dictation_profiles_enabled: false,
             dictation_profiles: Vec::new(),
             dictation_modes: DictationModes::default(),
+            output_rules: Default::default(),
             typing_wpm_en: 40,
             typing_cpm_ja: 80,
             history_retention: HistoryRetention::Forever,
@@ -433,6 +436,7 @@ pub enum SettingKey {
     DictationProfilesEnabled,
     DictationProfiles,
     DictationModes,
+    OutputRules,
     TypingWpmEn,
     TypingCpmJa,
     HistoryRetention,
@@ -528,6 +532,7 @@ impl Settings {
             dictation_profiles_enabled,
             dictation_profiles,
             dictation_modes,
+            output_rules,
             typing_wpm_en,
             typing_cpm_ja,
             history_retention,
@@ -594,6 +599,7 @@ impl Settings {
             *dictation_modes != new.dictation_modes,
             SettingKey::DictationModes,
         );
+        check(*output_rules != new.output_rules, SettingKey::OutputRules);
         check(*typing_wpm_en != new.typing_wpm_en, SettingKey::TypingWpmEn);
         check(*typing_cpm_ja != new.typing_cpm_ja, SettingKey::TypingCpmJa);
         check(
@@ -776,6 +782,9 @@ impl Settings {
                     "mode shortcut is empty, too long or already in use",
                 );
             }
+        }
+        if !self.valid_output_rules() {
+            return invalid(SettingKey::OutputRules, "unknown output rule target");
         }
         if !self.dictation_modes.valid() {
             return invalid(SettingKey::DictationModes, "invalid mode list or selection");

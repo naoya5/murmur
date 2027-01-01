@@ -193,12 +193,31 @@ To give a mode its own global shortcut, **type** a combination such as `Ctrl+Shi
 
 Choose **After recording → Development prompt** to open a review instead of pasting. The recognized original is kept verbatim. Add your own purpose, constraints, checks and questions, then explicitly copy the draft if wanted. No inferred instructions, command execution, automatic clipboard write or sending.
 
+### Ordered output rules
+
+Under **Settings → Output → Output rules**, select an existing named mode or an enabled app profile.
+Add dictionary replacements, the target's Plain/Casual/Polished formatter and/or sentence breaks,
+then use **Move up** to change the order. For example, put the style before sentence breaks to keep
+one sentence per line, rather than folding the breaks back into spaces. **Try rules** uses the
+sample and language you enter, not your history, mic or clipboard. It does not save the sample.
+**Save** applies to future dictations for that target. Saving zero steps restores normal output;
+deleting the target removes its assignment. Named modes still take precedence over app profiles.
+Development prompt modes retain the original text and temporarily bypass (but do not delete) saved rules. A mode shortcut uses only that mode’s rule assignment.
+
+These three deterministic steps replace the usual text formatter for assigned targets only;
+they never start AI cleanup, download a model, run scripts, or read the current website. The
+dictionary step uses the Dictionary page's language-scoped readings even if the recognizer
+already uses custom vocabulary. Rules run on recognized words, not on the audio. Detectable
+identifiers, numbers and backticked code are guarded: an unsafe or oversized step is skipped
+rather than cutting text. Try accepts 4 KiB; recordings over 32 KiB of recognized text pass through
+without recipe processing. Meetings, translation, annotations and the existing delivery checks
+are unaffected.
+
 ### App dictation profiles
 
 Enable **Settings → Output → App dictation profiles** and click **Choose app…**. Select an
 installed `.app` in the Mac file picker, check its bundle ID, select a style, and click
-**Add profile**. Picking an app only fills the draft; cancel leaves it unchanged. Only the ID
-and style are saved, not the app's path. You can still enter the exact ID manually.
+**Add profile**. Picking an app only fills the draft; cancel leaves it unchanged. The app's path is never saved; a profile stores its bundle ID and style, and can optionally have output rules. You can still enter the exact ID manually.
 
 - **Plain:** keeps fillers and does not add final punctuation.
 - **Casual:** removes fillers without adding final punctuation.

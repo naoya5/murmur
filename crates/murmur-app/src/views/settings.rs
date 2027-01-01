@@ -35,6 +35,7 @@ mod completed_retention;
 mod microphone;
 mod modes;
 mod profiles;
+pub(crate) mod rules;
 pub(crate) mod search;
 
 /// The idle minutes the "unload the model" dropdown offers.
@@ -111,6 +112,7 @@ pub struct State {
     pub(crate) device_fixture: Option<Vec<InputDevice>>,
     modes: modes::Editor,
     completed_retention: completed_retention::Editor,
+    pub(crate) rules: rules::Editor,
 }
 
 impl Default for State {
@@ -129,6 +131,7 @@ impl Default for State {
             device_fixture: None,
             modes: Default::default(),
             completed_retention: Default::default(),
+            rules: Default::default(),
         }
     }
 }
@@ -150,6 +153,7 @@ impl State {
         if self.tab != tab {
             self.invalidate_profile_pick();
             self.clear_retention_preview();
+            self.rules.close();
             self.tab = tab;
             if tab == SettingsTab::Recording {
                 self.devices.take();
@@ -1116,6 +1120,7 @@ fn output(main: &Main, t: Tokens) -> El {
         .child(ui::group(t, Some(s.settings.text), rows))
         .child(profiles::panel(main, t))
         .child(modes::panel(main, t))
+        .child(rules::panel(main, t))
 }
 
 /// The Privacy tab: how long the history is kept, the permissions, the data folder.

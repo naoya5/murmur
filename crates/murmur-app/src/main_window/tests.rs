@@ -992,6 +992,7 @@ fn recording_screen_pins_backup_uids_and_changing_primary_withdraws_them() {
 }
 
 mod named_modes;
+mod output_rules;
 
 #[test]
 fn app_profile_settings_add_validate_toggle_and_remove_through_rune() {
