@@ -157,7 +157,13 @@ impl Meetings {
     /// a pending open or automatic return; an already-active dictation can finish normally.
     pub fn set_dictation_handoff(&self, id: &str, epoch: u64, enabled: bool) -> bool {
         let mut inner = self.lock();
-        if !inner.enabled || inner.machine.state() != State::Recording {
+        if !inner.enabled
+            || inner.machine.state() != State::Recording
+            || (enabled
+                && Source::ALL
+                    .iter()
+                    .any(|s| inner.machine.source_state(*s) != meetings::SourceState::Ready))
+        {
             return false;
         }
         let Some(s) = inner.session.as_mut().filter(|s| s.id == id) else {
@@ -201,14 +207,11 @@ impl Meetings {
             || !s.manifest.has_pair_capacity()
             || mic.lost()
             || mic.stalled(s.mic_control.started_at.elapsed())
-            || !s
-                .mac
-                .as_ref()
-                .is_some_and(|mac| !mac.stalled(s.started_at.elapsed()))
+            || !s.mac_healthy()
         {
             return None;
         }
-        let id = mic.device_id.clone()?;
+        let id = mic.device_id.as_ref().filter(|id| !id.is_empty())?.clone();
         let (cycle, grant, guard) = Cycle::new(admission, id);
         if !s.start_mic_close() {
             return None;

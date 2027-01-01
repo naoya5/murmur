@@ -120,6 +120,7 @@ struct Shared {
     paused: AtomicBool,
     stop_owner: AtomicBool,
     capture_cancel: CancelToken,
+    strict_input: AtomicBool,
     stop_converter: AtomicBool,
     /// Set by the stream error callback (or never, for the WAV device).
     failed: AtomicBool,
@@ -142,6 +143,7 @@ impl Shared {
             paused: AtomicBool::new(false),
             stop_owner: AtomicBool::new(false),
             capture_cancel: CancelToken::new(),
+            strict_input: AtomicBool::new(false),
             stop_converter: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
@@ -476,6 +478,9 @@ fn owner_main(
     started: Instant,
     open_tx: &mpsc::Sender<Result<Opened, AudioError>>,
 ) {
+    shared
+        .strict_input
+        .store(required_id.is_some(), Ordering::Release);
     if shared.owner_stopped() {
         let _ = open_tx.send(Err(cancelled_open()));
         return;
@@ -496,7 +501,18 @@ fn owner_main(
             if open_tx.send(Ok(opened)).is_err() {
                 return; // `start` gave up (timeout); drop the stream.
             }
-            park_until_stopped(shared);
+            if required_id.is_some() {
+                while !shared.owner_stopped() && !shared.failed.load(Ordering::Acquire) {
+                    thread::park_timeout(Duration::from_millis(250));
+                    if crate::platform::macos::microphone_permission()
+                        != crate::platform::macos::Permission::Granted
+                    {
+                        shared.failed.store(true, Ordering::Release);
+                    }
+                }
+            } else {
+                park_until_stopped(shared);
+            }
             drop(stream);
         }
         Err(e) => {
@@ -593,6 +609,9 @@ fn open_device(
     {
         return Err(cancelled_open());
     }
+    if shared.owner_stopped() {
+        return Err(cancelled_open());
+    }
     stream.play().map_err(|e| device_err(&e))?;
     Ok((
         stream,
@@ -622,7 +641,7 @@ where
         config,
         // Real-time callback: no locks, no allocation, no logging.
         move |data: &[T], _| {
-            if shared.capture_cancel.is_cancelled() {
+            if shared.capture_cancel.is_cancelled() || shared.failed.load(Ordering::Acquire) {
                 return;
             }
             shared.mark_first_callback(started);
@@ -632,7 +651,9 @@ where
             on_data(data);
         },
         move |e: cpal::Error| {
-            if e.kind() != cpal::ErrorKind::DeviceChanged {
+            if e.kind() != cpal::ErrorKind::DeviceChanged
+                || err_shared.strict_input.load(Ordering::Acquire)
+            {
                 err_shared.failed.store(true, Ordering::Release);
             }
         },
@@ -1582,6 +1603,9 @@ fn meeting_mic_owner(
         let _ = open_tx.send(Err(cancelled_open()));
         return;
     }
+    if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
     if let Err(error) = stream.play() {
         let _ = open_tx.send(Err(device_err(&error)));
         return;
@@ -1638,7 +1662,9 @@ fn build_meeting_stream(
 ) -> Result<Stream, cpal::Error> {
     let (stop_owner, armed) = gates;
     use crate::adapters::track::host_now_ns;
+    let error_fence = Arc::clone(&stop_owner);
     let error_callback = move |_e: cpal::Error| {
+        error_fence.store(true, Ordering::Release);
         lost.store(true, Ordering::Release);
     };
     // Real-time callback: one host clock read, one lock-free push.

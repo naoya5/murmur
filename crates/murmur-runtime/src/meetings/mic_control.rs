@@ -27,6 +27,9 @@ pub enum MicMode {
 
 pub(super) struct MicControl {
     pub(super) mode: MicMode,
+    /// Until the first durable prefix after an automatic return. Losing just this
+    /// input must not tear down the still-healthy call audio.
+    pub(super) automatic_warmup: bool,
     pub(super) handoff_enabled: bool,
     pub(super) handoff_epoch: u64,
     pub(super) handoff: Option<super::handoff::Cycle>,
@@ -41,6 +44,7 @@ impl MicControl {
     pub(super) fn new(device: Option<String>) -> Self {
         Self {
             mode: MicMode::Recording,
+            automatic_warmup: false,
             handoff_enabled: false,
             handoff_epoch: 0,
             handoff: None,

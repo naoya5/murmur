@@ -230,6 +230,11 @@ struct Session {
 }
 
 impl Session {
+    fn mac_healthy(&self) -> bool {
+        let age = self.pause.opened_at.unwrap_or(self.started_at).elapsed();
+        self.mac.as_ref().is_some_and(|m| !m.stalled(age))
+    }
+
     fn start_mic_close(&mut self) -> bool {
         if !self.prepare_mic_mute() {
             return false;
@@ -1761,12 +1766,7 @@ impl Meetings {
         if session.pause.mode != PauseMode::Live {
             return Ok(());
         }
-        let healthy = session.mic_control.handoff.is_some()
-            && healthy
-            && session
-                .mac
-                .as_ref()
-                .is_some_and(|m| !m.stalled(session.started_at.elapsed()));
+        let healthy = session.mic_control.handoff.is_some() && healthy && session.mac_healthy();
         if let Some(cycle) = &session.mic_control.handoff {
             if !healthy || !session.mic_control.handoff_enabled {
                 cycle.abort();
@@ -1917,6 +1917,7 @@ impl Meetings {
                     }
                     if let Some(mut cycle) = session.mic_control.handoff.take() {
                         cycle.accept_return();
+                        session.mic_control.automatic_warmup = true;
                     }
                     mic.arm();
                     session.mic = Some(mic);
@@ -1991,10 +1992,7 @@ impl Meetings {
                     .is_some_and(|h| h.returned() && Arc::ptr_eq(&h.fence(), fence))
                 || fence.load(Ordering::Acquire)
                 || !permitted()
-                || !session
-                    .mac
-                    .as_ref()
-                    .is_some_and(|m| !m.stalled(session.started_at.elapsed())))
+                || !session.mac_healthy())
         {
             session.mic_control.handoff = None;
             session.mic_control.mode = MicMode::Muted;
@@ -2083,7 +2081,7 @@ impl Meetings {
                     0
                 },
             ];
-            let lost = [
+            let mut lost = [
                 mic.is_some_and(|m| {
                     m.lost() || m.stalled(session.mic_control.started_at.elapsed())
                 }),
@@ -2099,17 +2097,22 @@ impl Meetings {
                     )
                 }),
             ];
-            if session.mic_control.mode == MicMode::Resuming && session.mic.is_some() {
-                if lost[0] {
+            if session.mic_control.mode == MicMode::Resuming
+                && let Some(warming_mic) = mic
+            {
+                let no_prefix = session.mic_control.started_at.elapsed() >= Duration::from_secs(8)
+                    && warming_mic.checkpoint().is_none();
+                if session.mic_control.automatic_warmup && (lost[0] || no_prefix) {
+                    // The returned input failed before its first durable prefix. Fence the
+                    // owner, preserve the handle for sealing, and keep the independent tap.
+                    warming_mic.stop_input();
+                    session.mic_control.automatic_warmup = false;
+                    session.mic_control.handoff_enabled = false;
+                    session.mic_control.mode = MicMode::Muted;
+                    lost[0] = true;
+                } else if lost[0] {
                     return Err(ErrorCode::SourceLost);
-                }
-                if session.mic_control.started_at.elapsed() >= Duration::from_secs(8)
-                    && session
-                        .mic
-                        .as_ref()
-                        .and_then(MeetingMic::checkpoint)
-                        .is_none()
-                {
+                } else if no_prefix {
                     return Err(ErrorCode::Storage);
                 }
             }
@@ -2198,6 +2201,7 @@ impl Meetings {
                 if let Some(session) = inner.session.as_mut().filter(|s| {
                     s.id == id && s.mic_control.mode == MicMode::Resuming && s.mic.is_some()
                 }) {
+                    session.mic_control.automatic_warmup = false;
                     session.mic_control.mode = MicMode::Recording;
                 }
             }

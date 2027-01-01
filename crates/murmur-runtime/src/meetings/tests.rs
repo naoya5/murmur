@@ -2922,6 +2922,40 @@ mod auto_handoff {
     }
 
     #[test]
+    fn loss_after_arm_before_the_first_prefix_keeps_the_mac_tap_recording() {
+        let mut f = Fixture::new();
+        let (lease, guard) = f.close_and_grant();
+        assert!(guard.opened());
+        drop(lease);
+        guard.finished(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        f.owner
+            .poll_mic_control_with(&f.id, move |cfg, lease, fence| {
+                let (mic, input) = synthetic_meeting_mic(cfg.path, lease, fence, false);
+                tx.send(input).unwrap();
+                Ok(mic)
+            })
+            .unwrap();
+        let input = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        wait_until(|| {
+            poll_without_open(&f.owner, &f.id).unwrap();
+            f.owner.lock().session.as_ref().unwrap().mic.is_some()
+        });
+        input.lost.store(true, Ordering::Release);
+        assert!(!f.owner.check_sources(&f.id, &mut 0).unwrap());
+        assert_eq!(f.owner.snapshot().state, State::Recording);
+        assert_eq!(f.owner.snapshot().mic_mode, Some(MicMode::Muted));
+        assert!(!f.owner.snapshot().mic_control_ready);
+        assert!(!f.owner.snapshot().dictation_handoff_enabled);
+        f.mac.push(&[0.5; 320], f.origin + 1_000_000_000);
+        let s = f.owner.lock().session.take().unwrap();
+        let FinishOutcome::Sealed { manifest } = seal_session(&f.owner.scratch, s, None) else {
+            panic!("playback interrupted")
+        };
+        assert_eq!(manifest.track(Source::MacAudio).frames, 640);
+    }
+
+    #[test]
     fn key_released_while_waiting_never_receives_a_loan() {
         let f = Fixture::new();
         let token = CancelToken::new();
