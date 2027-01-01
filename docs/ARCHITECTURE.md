@@ -408,3 +408,21 @@ and on request the DMG and the updater tarball. No Tauri CLI and no Node are inv
   (`SOT: design-tokens`, `crates/murmur-app/src/theme.rs`) and the UI strings (`SOT: ui-strings`,
   `crates/murmur-app/src/i18n.rs`) are now the only copies; they were ported value for value from
   `src/styles.css` and `src/i18n.ts`.
+
+### Dictating during a meeting (per-recording opt-in)
+
+In an active meeting, turn on **Allow mic switching for this meeting**. Press the ordinary
+dictation hotkey and wait for the recording pill, not the switching indicator, before speaking.
+The Mac playback track stays live. This excludes the microphone track, not a copy of your voice
+that a conferencing app may play through the Mac. The option resets for every new meeting.
+Manual mic mute keeps its original semantics: dictation may borrow a manually muted mic but
+never unmutes it.
+
+A switch fences incoming meeting mic frames first. Only the OS owner close acknowledgment plus
+a durable segment checkpoint grants a single loan to that gesture. Release before admission,
+cancel, source failure, withdrawing consent, a stopped meeting or a lost session never grants an
+automatic return. Normal dictation stop must release the physical owner and flush healthy audio.
+The return uses the still-live meeting and its original input device ID, current permission and
+a fresh disarmed segment. No shared preferences, clipboard state, agent access or transcript
+metadata are added. A failed automatic device open cannot retry or lend an uncertain device:
+the Mac track continues alone. Use the meeting's controls to see which sources remain active.

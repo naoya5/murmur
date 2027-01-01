@@ -27,6 +27,7 @@ pub type Host = Arc<dyn RuntimeHost>;
 #[derive(Debug, Clone)]
 pub struct PillSnapshot {
     pub view: PillView,
+    pub waiting_for_meeting_mic: bool,
     pub language: Language,
     /// Present while the session has a model step (the pill shows "JA -> EN" for a translation).
     pub refine: Option<RefineKind>,

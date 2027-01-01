@@ -325,29 +325,36 @@ impl Recorder {
 
     /// Closes the stream and flushes the spool. Returns what was captured, also after a disconnect.
     pub fn stop(self) -> Result<CapturedAudio, AudioError> {
+        self.stop_inner(CLOSE_TIMEOUT).map(|(audio, _)| audio)
+    }
+
+    /// Captured samples may survive a disconnected device or a timed-out owner. Neither
+    /// is sufficient evidence for automatically giving a microphone back to a meeting.
+    pub(crate) fn stop_with_owner_ack(self) -> Result<(CapturedAudio, bool), AudioError> {
         self.stop_inner(CLOSE_TIMEOUT)
     }
 
-    fn stop_inner(mut self, owner_timeout: Duration) -> Result<CapturedAudio, AudioError> {
+    fn stop_inner(mut self, owner_timeout: Duration) -> Result<(CapturedAudio, bool), AudioError> {
         self.shared.stop_owner.store(true, Ordering::Release);
-        if let Some(owner) = self.owner.take() {
+        let closed = self.owner.take().is_some_and(|owner| {
             owner.thread().unpark();
-            // Join only when the owner confirmed; a stuck OS call must not hang the caller (G5).
-            if self.owner_done.recv_timeout(owner_timeout).is_ok() {
-                let _ = owner.join();
-            }
-        }
+            self.owner_done.recv_timeout(owner_timeout).is_ok() && owner.join().is_ok()
+        });
         // Everything the stream produced is in the ring now; the converter drains it and finishes.
         // Wake it at once: its poll interval would otherwise add up to `CONVERTER_POLL` to the
         // stop-to-paste latency.
         self.stop_converter();
         let pcm = finish_converter(&self.shared, &self.converter_done, CLOSE_TIMEOUT)?;
         let duration_ms = pcm.len() as u64 * 1000 / u64::from(TARGET_RATE);
-        Ok(CapturedAudio {
-            pcm,
-            spool_path: self.spool_path.clone(),
-            duration_ms,
-        })
+        let healthy = closed && !self.shared.failed.load(Ordering::Acquire);
+        Ok((
+            CapturedAudio {
+                pcm,
+                spool_path: self.spool_path.clone(),
+                duration_ms,
+            },
+            healthy,
+        ))
     }
 
     /// Sets the converter's stop flag under its wake lock and notifies it. The lock closes the
@@ -1182,6 +1189,7 @@ const MEETING_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where a meeting's microphone track goes, and which device feeds it.
 pub struct MeetingMicConfig {
+    pub(crate) required_device_id: Option<String>,
     /// The configured microphone, or the system default.
     pub device: Option<String>,
     /// The raw s16le file the track writes (created by the caller's scratch folder).
@@ -1197,10 +1205,18 @@ pub(crate) struct MeetingMicStop {
 
 /// One open meeting microphone. The cpal stream lives on the owner thread; `stop` seals the
 /// track and reports whether the hardware owner acknowledged closure.
+struct OpenedMeetingMic {
+    track: crate::adapters::track::Track,
+    rate: u32,
+    channels: usize,
+    device_id: Option<String>,
+}
+
 pub struct MeetingMic {
     stop_owner: Arc<AtomicBool>,
     armed: Arc<AtomicBool>,
     configured_device: Option<String>,
+    pub(crate) device_id: Option<String>,
     lost: Arc<AtomicBool>,
     owner: Option<JoinHandle<()>>,
     owner_done: mpsc::Receiver<()>,
@@ -1323,31 +1339,45 @@ fn open_meeting_microphone_impl(
     on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
     initially_armed: bool,
 ) -> Result<MeetingMic, AudioError> {
-    use crate::adapters::track::Track;
     if stop_owner.load(Ordering::Acquire) {
         return Err(AudioError::OpenTimeout);
     }
     let lost = Arc::new(AtomicBool::new(false));
     let armed = Arc::new(AtomicBool::new(initially_armed));
-    let (open_tx, open_rx) = mpsc::channel::<Result<(Track, u32, usize), AudioError>>();
+    let (open_tx, open_rx) = mpsc::channel::<Result<OpenedMeetingMic, AudioError>>();
     let (done_tx, done) = mpsc::channel::<()>();
     let owner = {
         let stop_owner = Arc::clone(&stop_owner);
         let lost = Arc::clone(&lost);
         let armed = Arc::clone(&armed);
         let device = cfg.device.clone();
+        let required_id = cfg.required_device_id;
         let path = cfg.path.clone();
         thread::Builder::new()
             .name("murmur-meeting-mic".into())
             .spawn(move || {
                 meeting_owner_with_lease(lease, done_tx, || {
-                    meeting_mic_owner(device, path, &stop_owner, &armed, &lost, &open_tx, on_event);
+                    meeting_mic_owner(
+                        (device, required_id),
+                        path,
+                        &stop_owner,
+                        &armed,
+                        &lost,
+                        &open_tx,
+                        on_event,
+                    );
                 });
             })
             .map_err(|e| AudioError::Device(e.to_string()))?
     };
     match open_rx.recv_timeout(MEETING_OPEN_TIMEOUT) {
-        Ok(Ok((track, rate, channels))) => Ok(MeetingMic {
+        Ok(Ok(OpenedMeetingMic {
+            track,
+            rate,
+            channels,
+            device_id,
+        })) => Ok(MeetingMic {
+            device_id,
             stop_owner,
             armed,
             configured_device: cfg.device,
@@ -1427,12 +1457,12 @@ fn unique_meeting_input<T>(mut matching: impl Iterator<Item = T>) -> Result<T, A
 
 /// The owner thread: open the device, create the track, run the stream, then drop it.
 fn meeting_mic_owner(
-    device: Option<String>,
+    (device, required_id): (Option<String>, Option<String>),
     path: PathBuf,
     stop_owner: &Arc<AtomicBool>,
     armed: &Arc<AtomicBool>,
     lost: &Arc<AtomicBool>,
-    open_tx: &mpsc::Sender<Result<(crate::adapters::track::Track, u32, usize), AudioError>>,
+    open_tx: &mpsc::Sender<Result<OpenedMeetingMic, AudioError>>,
     on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
 ) {
     use crate::adapters::track::Track;
@@ -1448,6 +1478,11 @@ fn meeting_mic_owner(
         }
     };
     if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
+    let device_id = selected.id().ok().map(|id| id.to_string());
+    if required_id.is_some() && required_id != device_id {
+        let _ = open_tx.send(Err(AudioError::NoDevice));
         return;
     }
     let supported = match selected.default_input_config() {
@@ -1508,7 +1543,15 @@ fn meeting_mic_owner(
     if stop_owner.load(Ordering::Acquire) {
         return;
     }
-    if open_tx.send(Ok((track, rate, channels))).is_err() {
+    if open_tx
+        .send(Ok(OpenedMeetingMic {
+            track,
+            rate,
+            channels,
+            device_id,
+        }))
+        .is_err()
+    {
         return; // the caller gave up
     }
     // Keep the stream (and the track) alive until the coordinator stops the session.
@@ -1645,6 +1688,7 @@ pub(crate) fn synthetic_meeting_mic(
         stop_owner: Arc::clone(&stop_owner),
         armed: Arc::clone(&armed),
         configured_device: None,
+        device_id: Some("synthetic-input".into()),
         lost: Arc::default(),
         owner: Some(owner),
         owner_done,
@@ -2406,6 +2450,7 @@ mod tests {
         let path = dir.join("mic.pcm");
         let result = open_meeting_microphone(
             MeetingMicConfig {
+                required_device_id: None,
                 device: None,
                 path: path.clone(),
             },
@@ -2470,6 +2515,7 @@ mod tests {
             stop_owner: Arc::default(),
             armed: Arc::new(AtomicBool::new(true)),
             configured_device: None,
+            device_id: Some("synthetic-input".into()),
             lost: Arc::default(),
             owner: Some(owner),
             owner_done,

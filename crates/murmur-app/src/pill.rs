@@ -119,6 +119,7 @@ pub type ClickHandler = std::sync::Arc<dyn Fn() + Send + Sync>;
 pub struct Pill {
     /// What to show. `Hidden` draws nothing and the panel is not on screen.
     pub view: PillView,
+    waiting_for_meeting_mic: bool,
     /// The recording language, for the round mark (`あ` or `A`).
     pub language: Language,
     /// The model step planned for this session, if any (a translation shows `JA -> EN`).
@@ -150,6 +151,7 @@ impl Pill {
     pub fn new(ui_ja: bool) -> Pill {
         Pill {
             view: PillView::Hidden,
+            waiting_for_meeting_mic: false,
             language: Language::Ja,
             refine: None,
             annotation: None,
@@ -168,6 +170,7 @@ impl Pill {
     /// so the next recording never begins with the last one's levels.
     pub fn apply(&mut self, snapshot: &PillSnapshot) {
         self.view = snapshot.view;
+        self.waiting_for_meeting_mic = snapshot.waiting_for_meeting_mic;
         self.language = snapshot.language;
         self.refine = snapshot.refine;
         self.annotation = snapshot.annotation;
@@ -259,6 +262,9 @@ impl Pill {
         let t = self.strings();
         match &self.view {
             PillView::Hidden => String::new(),
+            PillView::Recording { .. } if self.waiting_for_meeting_mic => {
+                self.strings().waiting_meeting_mic.to_owned()
+            }
             PillView::Recording { .. } => {
                 format!("{} {}", t.recording, format_clock(self.elapsed_ms()))
             }
@@ -352,6 +358,11 @@ fn capsule(pill: &Pill, theme: &Palette, busy: bool) -> El {
     }
     match &pill.view {
         PillView::Hidden => capsule,
+        PillView::Recording { .. } if pill.waiting_for_meeting_mic => capsule.child(
+            text(pill.strings().waiting_meeting_mic)
+                .key("waiting-meeting-mic")
+                .color(theme.ink),
+        ),
         PillView::Recording { .. } => recording_body(pill, theme, capsule, pill.elapsed_ms()),
         PillView::CancelPending { .. } => undo_body(pill, theme, capsule, pill.remaining_ms()),
         PillView::Transcribing | PillView::Refining { .. } | PillView::Delivering => {
@@ -612,6 +623,7 @@ pub struct Strings {
     ja: bool,
     pub recording: &'static str,
     pub transcribing: &'static str,
+    pub waiting_meeting_mic: &'static str,
     pub translating: &'static str,
     pub cleaning: &'static str,
     pub esc_to_undo: &'static str,
@@ -685,6 +697,7 @@ const EN: Strings = Strings {
     ja: false,
     recording: "Recording",
     transcribing: "Transcribing",
+    waiting_meeting_mic: "Switching microphone…",
     translating: "Translating",
     cleaning: "Cleaning up",
     esc_to_undo: "Esc to undo",
@@ -731,6 +744,7 @@ const JA: Strings = Strings {
     ja: true,
     recording: "録音中",
     transcribing: "文字起こし中",
+    waiting_meeting_mic: "マイクを切替中…",
     translating: "翻訳中",
     cleaning: "整形中",
     esc_to_undo: "Esc で元に戻す",
@@ -1036,9 +1050,32 @@ mod tests {
     fn snapshot(view: PillView) -> PillSnapshot {
         PillSnapshot {
             view,
+            waiting_for_meeting_mic: false,
             language: Language::Ja,
             refine: None,
             annotation: None,
+        }
+    }
+
+    #[test]
+    fn switching_meeting_mic_does_not_claim_we_are_recording() {
+        for japanese in [false, true] {
+            let mut pill = Pill::new(japanese);
+            let mut snap = snapshot(recording(0));
+            snap.waiting_for_meeting_mic = true;
+            pill.apply(&snap);
+            let waiting = pill.spoken();
+            let rt = render(pill);
+            assert_eq!(
+                text_of(&rt, "waiting-meeting-mic").as_deref(),
+                Some(waiting.as_str())
+            );
+            assert!(text_of(&rt, "time").is_none());
+            let mut pill = Pill::new(japanese);
+            snap.waiting_for_meeting_mic = false;
+            pill.apply(&snap);
+            assert_ne!(pill.spoken(), waiting);
+            assert!(text_of(&render(pill), "time").is_some());
         }
     }
 

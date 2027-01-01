@@ -2656,3 +2656,222 @@ fn retry_admission_rejects_a_draft_deleted_during_scratch_read() {
     assert!(store.meeting(&row.id).unwrap().is_none());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+mod auto_handoff {
+    use super::*;
+    use crate::adapters::audio::{SyntheticMeetingInput, synthetic_meeting_mic};
+    use crate::adapters::system_audio::{SyntheticSystemInput, synthetic_system_audio};
+    use crate::mic_lease::MicArbiter;
+
+    struct Fixture {
+        owner: Arc<Meetings>,
+        id: String,
+        arbiter: Arc<MicArbiter>,
+        mic: SyntheticMeetingInput,
+        mac: SyntheticSystemInput,
+        origin: u64,
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = temp_root("auto-handoff");
+            let (owner, id, arbiter, mut mic, origin) = mic_control_fixture(&root);
+            let (tap, mut mac) = synthetic_system_audio(
+                owner.scratch.track_path(&id, Source::MacAudio),
+                Arc::default(),
+                true,
+                true,
+            );
+            owner.lock().session.as_mut().unwrap().mac = Some(tap);
+            mic.push(&[0.25; 320], origin);
+            mac.push(&[0.5; 320], origin);
+            assert!(owner.begin_dictation_handoff(CancelToken::new()).is_none());
+            assert!(owner.set_dictation_handoff(&id, 0, true));
+            Self {
+                owner,
+                id,
+                arbiter,
+                mic,
+                mac,
+                origin,
+                root,
+            }
+        }
+
+        fn close_and_grant(&self) -> (Arc<MicLease>, handoff::ReturnGuard) {
+            let (grant, guard) = self
+                .owner
+                .begin_dictation_handoff(CancelToken::new())
+                .unwrap();
+            assert!(self.arbiter.try_acquire(Holder::Dictation).is_none());
+            wait_until(|| {
+                poll_without_open(&self.owner, &self.id).unwrap();
+                self.owner.snapshot().mic_mode == Some(MicMode::Muted)
+            });
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let lease = runtime.block_on(grant.wait()).unwrap();
+            assert!(self.arbiter.try_acquire(Holder::Dictation).is_none());
+            assert!(self.owner.snapshot().mic_dictation_active);
+            (lease, guard)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Some(s) = self.owner.lock().session.take() {
+                drop(s);
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn clean_close_returns_only_to_the_original_mic_and_mac_playback_never_stops() {
+        let mut f = Fixture::new();
+        let (lease, guard) = f.close_and_grant();
+        assert!(guard.opened());
+        assert!(
+            f.owner
+                .begin_dictation_handoff(CancelToken::new())
+                .is_none()
+        );
+        let during = f.origin + 1_000_000_000;
+        f.mic.push(&[-0.75; 320], during);
+        f.mac.push(&[0.5; 320], during);
+        assert_eq!(
+            f.owner
+                .scratch
+                .read(&f.id)
+                .unwrap()
+                .track(Source::Microphone)
+                .frames,
+            320
+        );
+        drop(lease);
+        // No public lending between a normal dictation stop and the ticketed return.
+        assert!(f.arbiter.try_acquire(Holder::Dictation).is_none());
+        guard.finished(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        f.owner
+            .poll_mic_control_with(&f.id, move |cfg, lease, fence| {
+                assert_eq!(cfg.required_device_id.as_deref(), Some("synthetic-input"));
+                let (mic, input) = synthetic_meeting_mic(cfg.path, lease, fence, false);
+                tx.send(input).unwrap();
+                Ok(mic)
+            })
+            .unwrap();
+        let mut next = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        next.push(&[-0.75; 320], during);
+        wait_until(|| {
+            poll_without_open(&f.owner, &f.id).unwrap();
+            f.owner.lock().session.as_ref().unwrap().mic.is_some()
+        });
+        next.push(&[0.25; 320], during + 1_000_000_000);
+        f.mac.push(&[0.5; 320], during + 1_000_000_000);
+        let mut n = 0;
+        wait_until(|| {
+            f.owner.check_sources(&f.id, &mut n).unwrap();
+            f.owner.snapshot().mic_mode == Some(MicMode::Recording)
+        });
+        let session = f.owner.lock().session.take().unwrap();
+        let FinishOutcome::Sealed { manifest } = seal_session(&f.owner.scratch, session, None)
+        else {
+            panic!("not sealed")
+        };
+        let segments: Vec<_> = manifest.segments(Source::Microphone).collect();
+        assert_eq!(segments.len(), 2);
+        for segment in segments {
+            let pcm = f
+                .owner
+                .scratch
+                .read_segment_frames(&f.id, &segment, 0, 320)
+                .unwrap();
+            assert_eq!(pcm.len(), 320);
+            assert!(pcm.iter().all(|s| *s >= 0.0));
+        }
+        assert_eq!(manifest.track(Source::MacAudio).frames, 960);
+    }
+
+    #[test]
+    fn cancellation_permission_loss_and_changed_consent_do_not_reopen() {
+        for reason in [
+            "cancel",
+            "failed-close",
+            "permission",
+            "mute",
+            "pause",
+            "revoke",
+        ] {
+            let f = Fixture::new();
+            let (lease, guard) = f.close_and_grant();
+            assert!(guard.opened());
+            match reason {
+                "revoke" => {
+                    assert!(!f.owner.set_dictation_handoff("other", 1, false));
+                    assert!(f.owner.set_dictation_handoff(&f.id, 1, false));
+                    assert!(!f.owner.set_dictation_handoff(&f.id, 0, true));
+                }
+                "mute" => assert!(f.owner.set_mic_muted(&f.id, true)),
+                "pause" => assert!(!f.owner.set_paused(&f.id, 0, true)),
+                "cancel" => guard.abort(),
+                _ => {}
+            }
+            drop(lease);
+            guard.finished(reason != "failed-close");
+            f.owner
+                .poll_mic_checked(
+                    &f.id,
+                    || reason != "permission",
+                    |_, _, _| panic!("unexpected reopen"),
+                )
+                .unwrap();
+            assert_eq!(f.owner.snapshot().mic_mode, Some(MicMode::Muted));
+            assert!(!f.owner.snapshot().auto_mic_return_pending);
+            assert!(f.owner.lock().session.as_ref().unwrap().mac.is_some());
+        }
+    }
+
+    #[test]
+    fn key_released_while_waiting_never_receives_a_loan() {
+        let f = Fixture::new();
+        let token = CancelToken::new();
+        let (grant, guard) = f.owner.begin_dictation_handoff(token.clone()).unwrap();
+        drop(guard);
+        assert!(token.is_cancelled());
+        wait_until(|| {
+            poll_without_open(&f.owner, &f.id).unwrap();
+            f.owner.snapshot().mic_mode == Some(MicMode::Muted)
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        assert!(runtime.block_on(grant.wait()).is_none());
+        assert!(!f.owner.snapshot().mic_dictation_active);
+    }
+
+    #[test]
+    fn lost_route_during_automatic_return_keeps_playback_without_retrying() {
+        let f = Fixture::new();
+        let (lease, guard) = f.close_and_grant();
+        assert!(guard.opened());
+        drop(lease);
+        guard.finished(true);
+        f.owner
+            .poll_mic_control_with(&f.id, |_, _, _| Err(ErrorCode::MicrophoneUnavailable))
+            .unwrap();
+        wait_until(|| {
+            poll_without_open(&f.owner, &f.id).unwrap();
+            !f.owner.snapshot().auto_mic_return_pending
+        });
+        let s = f.owner.snapshot();
+        assert_eq!(s.state, State::Recording);
+        assert!(!s.mic_control_ready);
+        assert!(f.owner.lock().session.as_ref().unwrap().mac.is_some());
+        assert!(f.arbiter.try_acquire(Holder::Dictation).is_none());
+    }
+}
