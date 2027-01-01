@@ -626,6 +626,10 @@ fn pinned_input<T>(
         .ok_or(AudioError::NoDevice)
 }
 
+fn stream_error_invalidates_route(kind: cpal::ErrorKind, pinned: bool, strict: bool) -> bool {
+    kind != cpal::ErrorKind::DeviceChanged || pinned || strict
+}
+
 /// An automatic loan must check the exact released input, not consult a fallback pair.
 fn capture_input<T>(
     required_id: Option<&str>,
@@ -789,7 +793,11 @@ where
             on_data(data);
         },
         move |e: cpal::Error| {
-            if e.kind() != cpal::ErrorKind::DeviceChanged || err_shared.pinned.get().is_some() {
+            if stream_error_invalidates_route(
+                e.kind(),
+                err_shared.pinned.get().is_some(),
+                err_shared.strict_input.load(Ordering::Acquire),
+            ) {
                 err_shared.failed.store(true, Ordering::Release);
             }
         },
@@ -1967,6 +1975,15 @@ mod tests {
             select(&["usb-1", "built-in"]).unwrap(),
             ("usb-1".into(), false)
         );
+    }
+
+    #[test]
+    fn device_change_invalidates_pinned_capture_and_meeting_loan() {
+        let changed = cpal::ErrorKind::DeviceChanged;
+        assert!(!stream_error_invalidates_route(changed, false, false));
+        assert!(stream_error_invalidates_route(changed, true, false));
+        assert!(stream_error_invalidates_route(changed, false, true));
+        assert!(stream_error_invalidates_route(changed, true, true));
     }
 
     #[test]
