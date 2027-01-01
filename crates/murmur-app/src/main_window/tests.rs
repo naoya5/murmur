@@ -3982,6 +3982,6 @@ fn topic_chapters_with_models_generate_from_the_completed_meeting_screen() {
     assert!(screen.rt.state.library.full);
     screen.press("chapters-close");
     assert!(!screen.has("chapters-at-0"));
-    assert_eq!(store.meeting_turns(&id).unwrap(), turns);
+    assert_eq!(screen.services.store().meeting_turns(&id).unwrap(), turns);
     assert!(screen.has("notes-create")); // never creates or replaces the saved notes
 }
