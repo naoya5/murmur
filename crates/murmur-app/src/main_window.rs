@@ -292,6 +292,15 @@ impl Main {
         &self.settings
     }
 
+    /// A setup preview is not a grant. Read the runtime publication, not an optimistic checkbox.
+    pub(crate) fn agent_reads_allowed(&self) -> bool {
+        !self.meeting_privacy_saving
+            && self.services.as_ref().is_some_and(|s| {
+                let current = s.settings();
+                current.meetings_enabled && current.meetings_agent_access
+            })
+    }
+
     /// What the last read found.
     pub fn snapshot(&self) -> Option<&Snapshot> {
         self.snapshot.as_ref()
@@ -434,6 +443,7 @@ impl Main {
         if self.tab == Tab::Settings {
             self.settings_ui.search.close();
             self.settings_ui.rules.close();
+            self.settings_ui.agent_setup.close();
             self.settings_ui.invalidate_profile_pick();
             self.settings_ui.clear_retention_preview();
         }

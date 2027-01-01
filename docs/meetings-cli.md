@@ -39,7 +39,7 @@ fresh opt-in.
   list instead of `latest` for stable selection. Use `--limit 1..200` (default 50), then
   `--offset N` from the previous response. Pages also have a 128 KiB item budget. A single row
   larger than that fails rather than silently cutting text. Each request uses a new snapshot.
-- `--since 6h` or `--since 2d` filters by start time on list and search. Seven-day retention
+- `--since 6h` or `--since 2d` filters by start time on list and search. Configured capture retention (seven days by default)
   applies even if the app has not run cleanup. Interrupted drafts are never returned.
 - `--from` and `--to` on show accept elapsed `m:ss` or `h:mm:ss`. The end is exclusive;
   any overlapping turn is returned whole. Both options are optional.
@@ -50,8 +50,20 @@ Imported audio files are not exposed by these commands or MCP, even with the cap
 
 ## Optional MCP client
 
-Configure a trusted local client to launch one process over stdio. The exact configuration
-container depends on your client. Example:
+In **Settings > Recording > Agent connection guide**, select Codex, Claude Code, OpenCode v2
+or CLI. The guide shows the current local access grant, not a list of connected clients.
+Review the displayed example; enable the existing grant separately to copy it. Only the
+bundled helper path and fixed arguments are copied. Merge just the new entry with your
+existing configuration; Murmur neither edits it nor starts a client. Keep machine-specific
+paths out of shared repositories. To check a connection, use the MCP server list in the client.
+
+Client formats: [Codex TOML](https://developers.openai.com/codex/mcp/),
+[Claude Code project JSON](https://code.claude.com/docs/en/mcp-quickstart),
+[OpenCode v2 JSONC](https://opencode.ai/docs/mcp-servers/). OpenCode v1 uses a different
+schema. If the app moves, regenerate the example. The guide deliberately withholds examples for
+an unbundled, missing or translocated helper, or paths that clients might interpolate.
+
+Configure a trusted local client to launch one process over stdio. Example for Claude Code:
 
 ```json
 {

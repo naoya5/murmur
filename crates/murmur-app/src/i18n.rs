@@ -1841,7 +1841,7 @@ pub static EN: Strings = Strings {
         suggestion: "Suggest recording in meeting apps",
         suggestion_hint: "Checks only whether Zoom, Teams or FaceTime is in front. No call detection or automatic recording.",
         meetings_agent_access: "Allow CLI and MCP access",
-        meetings_agent_access_hint: "Local clients can read all saved meeting transcripts. An agent may send them to its provider. Turning off Meetings revokes access.",
+        meetings_agent_access_hint: "Local tools can read all retained captured meetings, not imported audio or dictation. An agent may send text to its provider. Turning off Meetings revokes access.",
         meetings_hint: "Record your microphone and this Mac's audio on one timeline, then \
                         transcribe it here. macOS 15 or later; nothing leaves this Mac.",
         meetings_note: "Off until you turn it on, and nothing is recorded until you press Start in \
@@ -2372,7 +2372,7 @@ pub static JA: Strings = Strings {
         suggestion_hint: "Zoom・Teams・FaceTime のいずれかが最前面のときに提案します。通話の検出や自動録音はしません。",
         meetings_hint: "マイクとこの Mac の音を 1 本の時間軸で録り、あとから文字起こしします。macOS 15 以降。音はこの Mac から出ません。",
         meetings_agent_access: "CLI・MCP からの読み取りを許可",
-        meetings_agent_access_hint: "この Mac のクライアントが保存済みの全会議の文字起こしを読めます。エージェントが外部に送信する場合があります。会議をオフにすると許可も解除されます。",
+        meetings_agent_access_hint: "この Mac のツールが保持中の録音会議を読めます。インポートや音声入力は対象外です。外部に送信される場合があります。会議をオフにすると許可も解除されます。",
         meetings_note: "オンにするまで動かず、会議の画面で「録音を開始」を押して注意書きに同意するまで録音しません。オフにすると画面は消え、保存済みの録音は残ります。録音中なら停止し、録れた分は中断した録音として残します。",
     },
     meetings: MeetingsText {
@@ -2589,6 +2589,61 @@ pub fn system_locale() -> Locale {
     match sys_locale::get_locale() {
         Some(tag) if tag.to_ascii_lowercase().starts_with("ja") => Locale::Ja,
         _ => Locale::En,
+    }
+}
+
+pub struct AgentSetupText {
+    pub title: &'static str,
+    pub off: &'static str,
+    pub allowed: &'static str,
+    pub client_status: &'static str,
+    pub scope: &'static str,
+    pub review: &'static str,
+    pub helper_missing: &'static str,
+    pub destinations: [&'static str; 4],
+    pub copy: &'static str,
+    pub example: &'static str,
+}
+
+impl Strings {
+    pub fn agent_setup(&self) -> AgentSetupText {
+        if self.locale.tight() {
+            AgentSetupText {
+                title: "エージェントの接続ガイド",
+                off: "読み取りはオフです。使う場合だけ、録音設定で「会議」と「CLI・MCP からの読み取りを許可」をオンにしてください。",
+                allowed: "録音した会議の読み取りを許可しています。",
+                client_status: "クライアントの接続状態はMurmurでは確認できません。各クライアントのMCP一覧で確認してください。",
+                scope: "許可はこのMacのローカルツールで共通です。これから録音する分も含め、保存期間内の完了・一部完了した会議が対象です。音声ファイル・インポート・音声入力履歴は対象外です。オフにすると次の読み取りから拒否しますが、すでに渡したコピーは回収できません。",
+                review: "信頼するクライアントだけに、自分で内容を確認して追加してください。クライアントが内容を外部に送ることがあります。Murmurは設定ファイルを変更せず、何も起動しません。",
+                helper_missing: "このアプリの実行可能なmurmurヘルパーを安全に特定できません。公式のアプリを「アプリケーション」に置いて開き直してください。",
+                destinations: [
+                    "Codex: config.toml にこのセクションを追加",
+                    "Claude Code: 信頼するプロジェクトの .mcp.json にこの項目を追加",
+                    "OpenCode v2: 既存のサーバーを残して、この例を opencode.jsonc に統合",
+                    "ターミナル: 保持中の会議を最大5件表示（本文なし）",
+                ],
+                copy: "表示中の例をコピー",
+                example: "接続後の利用例：「昨日からの会議のタイトルを5件まで一覧にして。本文は取得しないで」",
+            }
+        } else {
+            AgentSetupText {
+                title: "Agent connection guide",
+                off: "Read access is off. To allow reads, enable Meetings and Allow CLI and MCP access in Recording settings.",
+                allowed: "Read access to captured meetings is enabled.",
+                client_status: "Murmur cannot see connected clients. Check your client's MCP server list for connection status.",
+                scope: "The grant is shared by local tools on this Mac. It covers all retained completed and partial captures, including future ones, never audio, imports or dictation history. Turning it off blocks new reads, not copies already shared.",
+                review: "Review the example and add just this entry to a trusted client yourself. A client may send content to its provider. Murmur does not edit configuration files or start a client.",
+                helper_missing: "No usable bundled murmur helper was found at a safe path. Reopen the official app from Applications.",
+                destinations: [
+                    "Codex: add this section to config.toml",
+                    "Claude Code: merge this entry into .mcp.json in a trusted project",
+                    "OpenCode v2: merge this example into opencode.jsonc; preserve existing servers",
+                    "Terminal: list up to five retained meetings without reading transcript text",
+                ],
+                copy: "Copy displayed example",
+                example: "After connecting, try: “List up to five meeting titles from the past day without retrieving transcript text.”",
+            }
+        }
     }
 }
 

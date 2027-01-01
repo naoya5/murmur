@@ -1,0 +1,118 @@
+//! The real Recording settings screen over a synthetic bundle and an isolated empty store.
+use super::*;
+
+#[cfg(unix)]
+fn fake_bundle(screen: &mut Screen, name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = screen._scratch.path().join(name).join("Contents/MacOS");
+    std::fs::create_dir_all(&bin).unwrap();
+    let helper = bin.join("murmur");
+    // Not a real program. Setup only inspects the entry; it must never launch the helper.
+    std::fs::write(&helper, b"not an executable program").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exe = bin.join("murmur-app");
+    screen.update(|m| {
+        m.settings_ui.device_fixture = Some(Vec::new());
+        m.settings_ui.agent_setup.fixture_exe = Some(exe);
+    });
+    helper
+}
+
+#[test]
+#[cfg(unix)]
+fn read_only_setup_renders_copies_exact_preview_and_rechecks_published_grant() {
+    use serde_json::{Value, json};
+    let mut screen = meetings_screen("setup-guide", true, false, (1100., 2400.));
+    let helper = fake_bundle(&mut screen, "試験 'a' \"b\"\\c.app");
+    let path = helper.to_str().unwrap();
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("settings-agent-setup");
+    let en = i18n::EN.agent_setup();
+    assert!(screen.text().contains(en.off));
+    assert!(screen.text().contains(en.client_status));
+    assert!(!screen.services.settings().meetings_agent_access);
+    screen.press("agent-setup-copy");
+    assert!(screen.rt.state.settings_ui.agent_setup.clipboard.is_empty());
+    screen.press("agent-setup-back");
+    screen.press("settings-meetings-agent-access");
+    screen.press("settings-agent-setup");
+    assert!(screen.text().contains(en.allowed));
+    for (i, button) in ["Codex", "Claude Code", "OpenCode v2", "CLI"]
+        .iter()
+        .enumerate()
+    {
+        screen.press(&format!("segment-{button}"));
+        let preview = screen.text();
+        screen.press("agent-setup-copy");
+        let copied = &screen.rt.state.settings_ui.agent_setup.clipboard[i];
+        assert!(preview.contains(copied.as_str()));
+        match i {
+            0 => {
+                assert_eq!(
+                    copied,
+                    &format!(
+                        "[mcp_servers.murmur-meetings]\ncommand = {}\nargs = [\"mcp\"]",
+                        serde_json::to_string(path).unwrap()
+                    )
+                );
+            }
+            1 => {
+                let value: Value = serde_json::from_str(copied).unwrap();
+                assert_eq!(
+                    value["mcpServers"]["murmur-meetings"],
+                    json!({"type":"stdio","command":path,"args":["mcp"]})
+                );
+            }
+            2 => {
+                let value: Value = serde_json::from_str(copied).unwrap();
+                assert_eq!(
+                    value["mcp"]["servers"]["murmur-meetings"],
+                    json!({"type":"local","command":[path,"mcp"],"protocol":"legacy"})
+                );
+            }
+            _ => assert_eq!(
+                copied,
+                &format!(
+                    "'{}' meetings list --since 1d --limit 5 --json",
+                    path.replace('\'', "'\\''")
+                )
+            ),
+        }
+    }
+    // Change the actual runtime grant before the window has processed its notification.
+    settings_apply::edit(&SilentHost, &screen.services, None, |s| {
+        s.meetings_agent_access = false
+    })
+    .unwrap();
+    assert!(screen.rt.state.settings().meetings_agent_access);
+    screen.press("agent-setup-copy");
+    assert_eq!(screen.rt.state.settings_ui.agent_setup.clipboard.len(), 4);
+    assert!(!screen.services.settings().meetings_agent_access);
+}
+
+#[test]
+#[cfg(unix)]
+fn guide_withholds_unsafe_or_removed_helpers_and_never_enables_meetings() {
+    let mut screen = meetings_screen("guide-ja", false, true, (1100., 2400.));
+    fake_bundle(&mut screen, "Fixture{env:HOME}.app");
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::JA.settings.recording));
+    screen.press("settings-agent-setup");
+    let ja = i18n::JA.agent_setup();
+    assert!(screen.text().contains(ja.off));
+    assert!(screen.text().contains(ja.helper_missing));
+    assert!(!screen.has("agent-setup-copy"));
+    assert!(!screen.services.settings().meetings_enabled);
+    screen.press("agent-setup-back");
+    screen.press("settings-meetings");
+    screen.press("settings-meetings-agent-access");
+    let helper = fake_bundle(&mut screen, "Murmur.app");
+    screen.press("settings-agent-setup");
+    assert!(screen.text().contains(ja.allowed));
+    std::fs::remove_file(helper).unwrap();
+    screen.press("agent-setup-copy");
+    assert!(screen.text().contains(ja.helper_missing));
+    assert!(!screen.has("agent-setup-copy"));
+    assert!(screen.rt.state.settings_ui.agent_setup.clipboard.is_empty());
+}
