@@ -60,14 +60,14 @@ impl Job {
 
     pub fn run(self) -> Result<Vec<Chapter>, Error> {
         let app = self.meetings.app.upgrade();
-        let model = app.as_ref().map(|a| a.refiner().handle());
+        let mut model = app.as_ref().map(|a| a.refiner().handle());
         self.run_using(|request, cancel| {
             let app = app.as_ref().ok_or(Error::Model)?;
             if app.mic_lease().current().is_some() || app.pill_state().refine.is_some() {
                 return Err(Error::Busy);
             }
             model
-                .as_ref()
+                .as_mut()
                 .ok_or(Error::Model)?
                 .generate(RefineKind::Clean, &request, cancel)
                 .map_err(|err| match err {
