@@ -29,17 +29,14 @@ struct Entry: Hashable {
 // Ranking produces a review candidate for one complete dictation span, never a replacement.
 struct LocalDictionary {
     let entries: Set<Entry>
-    var vocabulary: Set<String> { Set(entries.map(\.spelling)) }
-
-    func suggestion(for span: String, visible: Set<String>) -> String? {
-        guard span.utf8.count <= 128,
+    func candidates(for span: String) -> Set<String> {
+        guard !span.isEmpty, span.utf8.count <= 128,
               span.unicodeScalars.allSatisfy({ (0x30A1...0x30FA).contains($0.value) ||
-                  $0.value == 0x30FC }) else { return nil }
-        let matches = Set(entries.lazy.filter {
-            $0.reading == span && visible.contains($0.spelling)
-        }.map(\.spelling))
-        return matches.count == 1 ? matches.first : nil
+                  $0.value == 0x30FC }) else { return [] }
+        let names = Set(entries.lazy.filter { $0.reading == span }.map(\.spelling))
+        return names.count <= 8 ? names : []
     }
+
 }
 
 struct AttributedFrame<Image> {
@@ -69,11 +66,13 @@ final class OneShot {
             let elapsed = clock() - start
             return (0...8).contains(elapsed) && current() == target
         }
-        guard valid() else { return nil }
+        let candidates = dictionary.candidates(for: span)
+        guard !candidates.isEmpty, valid() else { return nil }
         let frame = try capture()
         guard frame.origin == target, valid() else { return nil }
-        let visible = try recognize(frame.image, dictionary.vocabulary)
-        let result = dictionary.suggestion(for: span, visible: visible)
+        let recognized = try recognize(frame.image, candidates)
+        let matches = candidates.intersection(recognized)
+        let result = matches.count == 1 ? matches.first : nil
         return valid() ? result : nil
     }
 }

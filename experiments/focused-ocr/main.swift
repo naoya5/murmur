@@ -84,10 +84,30 @@ private func policyTests() throws -> Int {
             capture: { AttributedFrame(origin: allowed, image: 1) }, recognize: { _, _ in ["Docker"] })
     }
     try expect(once() == "Docker"); try expect(once() == nil)
-    try expect(dictionary.suggestion(for: "ドッカー", visible: ["docker", "Docker"]) == nil)
-    try expect(dictionary.suggestion(for: "ドッカー", visible: ["unregistered"]) == nil)
-    try expect(dictionary.suggestion(for: "myDocker", visible: ["Docker"]) == nil)
-    try expect(dictionary.suggestion(for: "ここはドッカーです", visible: ["Docker"]) == nil)
+    func suggest(for span: String, visible: Set<String>) -> String? {
+        OneShot(explicitAction: true, target: allowed, now: 0)?.suggest(span: span,
+            dictionary: dictionary, clock: { 1 }, current: { allowed },
+            capture: { AttributedFrame(origin: allowed, image: ()) }, recognize: { _, _ in visible })
+    }
+    try expect(suggest(for: "ドッカー", visible: ["docker", "Docker"]) == nil)
+    try expect(suggest(for: "ドッカー", visible: ["unregistered"]) == nil)
+    try expect(suggest(for: "myDocker", visible: ["Docker"]) == nil)
+    try expect(suggest(for: "ここはドッカーです", visible: ["Docker"]) == nil)
+    for (span, words) in [
+        ("Docker", dictionary), ("未登録", dictionary), ("", dictionary),
+        ("ドッカー", LocalDictionary(entries: Set((0..<9).map { Entry(reading: "ドッカー", spelling: "term" + String($0)) }))),
+    ] {
+        let action = OneShot(explicitAction: true, target: allowed, now: 0)
+        try expect(action?.suggest(span: span, dictionary: words, clock: { 1 }, current: { allowed },
+            capture: { () -> AttributedFrame<Void> in fatalError("ineligible span captured") },
+            recognize: { _, _ in [] }) == nil)
+    }
+    let scoped = OneShot(explicitAction: true, target: allowed, now: 0)
+    var offered: Set<String> = []
+    let scopedResult = scoped?.suggest(span: "ドッカー", dictionary: dictionary, clock: { 1 },
+        current: { allowed }, capture: { AttributedFrame(origin: allowed, image: ()) },
+        recognize: { _, spellings in offered = spellings; return ["Rust"] })
+    try expect(offered == ["docker", "Docker"] && scopedResult == nil)
     return checks
 }
 
@@ -124,7 +144,7 @@ private func bench() throws {
     var totals = [Double](), baselines = [Double]()
     var baseExact = 0, candidateExact = 0, helped = 0, hurt = 0, offers = 0
     let cold = now()
-    _ = try recognize(images[0], vocabulary: dictionary.vocabulary)
+    _ = try recognize(images[0], vocabulary: dictionary.candidates(for: cases[0].span))
     let coldMs = (now() - cold) * 1000
     for _ in 0..<3 {
         for (fixture, image) in zip(cases, images) {

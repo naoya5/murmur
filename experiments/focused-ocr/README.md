@@ -42,10 +42,12 @@ fixture is verified separately using the command above.
   high-confidence candidates. No arbitrary OCR text is provided to ASR or an LLM.
 - Only a complete katakana span (at most 128 bytes) with an exact dictionary
   reading and one matching visible spelling gets a **review suggestion**. Partial
-  terms, already typed identifiers and ambiguous spellings are left alone. There
+  terms, already typed identifiers and ambiguous spellings are left alone. Unknown
+  readings and sets of over eight candidate spellings skip capture altogether.
+  Only spellings for the current reading are passed to the OCR filter. There
   is no automatic replacement or insertion. Dictionary entries and the bounds
   of the candidate span are fixture inputs, not inferred from real audio.
-- The 80 policy assertions exercise a spent grant, active/unknown Secure Input,
+- The 85 policy assertions exercise a spent grant, active/unknown Secure Input,
   password/unknown fields, expiry during OCR, mismatched frame provenance,
   process/window/field switches, consent revocation and leave-and-return epochs
   at different points in the request. They do not test macOS permission behavior.
@@ -64,12 +66,12 @@ capture time, user feedback or model inference is represented.
 | --- | ---: | ---: |
 | Exact across 18 distinct spans, per pass | 10/18 | 15/18 |
 | Changed a wrong span to right / right to wrong, per pass | 0 / 0 | 6 / 1 |
-| Warm p50 time (54 scored trials) | <0.001 ms | 29.18 ms |
-| Warm p95 time | not reported | 38.19 ms |
-| First standalone OCR request (process cold, not OS cold) | n/a | 156.51 ms |
+| Warm p50 time (54 scored trials) | <0.001 ms | 31.13 ms |
+| Warm p95 time | not reported | 46.89 ms |
+| First standalone OCR request (process cold, not OS cold) | n/a | 188.87 ms |
 
 A times an equality score with no work, not an ASR latency baseline. B includes the
-gate, Vision and ranking on already-rendered pixels. Synthetic rows include
+gate plus Vision and ranking for eligible spans on already-rendered pixels. Synthetic rows include
 mixed Japanese/ASCII, product names, an already-correct identifier, a URL,
 a lookalike identifier and an ambiguous spelling pair. Three repeats gave
 30/54 exact vs 45/54, with 21 suggestions, 18 helpful and 3 harmful. For example,
