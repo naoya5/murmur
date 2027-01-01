@@ -208,6 +208,7 @@ impl Drop for CaptureAdmission {
 
 struct PendingCapture {
     backup: Option<audio::PinnedMics>,
+    required_device_id: Option<String>,
     lease: Arc<MicLease>,
     cancel: CancelToken,
 }
@@ -232,6 +233,7 @@ struct SessionCtx {
     /// also hold the same lease, so dropping this context cannot release an open stream.
     _lease: Option<Arc<MicLease>>,
     capture_admission: CaptureAdmission,
+    handoff: Option<crate::meetings::handoff::ReturnGuard>,
     paused: bool,
     stop_requested: bool,
     /// Resolves once the recorder has stopped and the spool is complete.
@@ -690,6 +692,25 @@ impl Controller {
         };
         match result {
             Ok(recorder) => {
+                let switching = ctx.handoff.is_some();
+                if let Some(handoff) = &ctx.handoff {
+                    if !handoff.opened() {
+                        // A released key, cancel, stop or newer meeting invalidated the queued
+                        // open. Never install that recorder or make its samples deliverable.
+                        task::spawn_blocking(move || {
+                            if let Ok(audio) = recorder.stop() {
+                                let _ = std::fs::remove_file(audio.spool_path);
+                            }
+                        });
+                        return Some(Event::CaptureFailed {
+                            session,
+                            error: CaptureError::Busy,
+                        });
+                    }
+                    if self.services.settings().sounds {
+                        sounds::play(Cue::Start);
+                    }
+                }
                 tracing::info!(
                     session = session.0,
                     open_ms = ctx.t_hotkey.elapsed().as_millis() as u64,
@@ -704,6 +725,9 @@ impl Controller {
                     Self::stop_recorder(ctx, self.tx.clone(), session);
                 } else if show_backup {
                     // CaptureOpened is not a machine transition. Publish the actual route now.
+                    self.publish();
+                }
+                if switching {
                     self.publish();
                 }
                 None
@@ -816,13 +840,20 @@ impl Controller {
     }
 
     fn execute(&mut self, effect: Effect) {
-        self.cue(&effect);
+        if !matches!(effect, Effect::StartCapture { .. }) {
+            self.cue(&effect);
+        }
         match effect {
             Effect::StartCapture { session, kind } => self.start_capture(session, kind),
             Effect::PauseCapture { session } => self.set_paused(session, true),
             Effect::ResumeCapture { session } => self.set_paused(session, false),
             Effect::StopCapture { session } => {
                 if let Some(ctx) = self.sessions.get_mut(&session) {
+                    if !matches!(self.machine.state(), State::Transcribing(_))
+                        && let Some(guard) = &ctx.handoff
+                    {
+                        guard.abort();
+                    }
                     ctx.t_stop = Some(Instant::now());
                     Self::stop_recorder(ctx, self.tx.clone(), session);
                 }
@@ -1031,14 +1062,26 @@ impl Controller {
         let lease = self.services.mic_lease().try_acquire(holder).map(Arc::new);
         let owner_lease = lease.clone();
         let capture_cancel = CancelToken::new();
+        // A manually muted meeting is handled by the ordinary lease above. Only an
+        // explicitly enabled, live meeting can enter the asynchronous close handshake.
+        let handoff = if holder == Holder::Dictation && lease.is_none() {
+            self.services
+                .meetings()
+                .and_then(|m| m.begin_dictation_handoff(capture_cancel.clone()))
+        } else {
+            None
+        };
+        let (grant, guard) = handoff.unzip();
+        let admitted = lease.is_some() || grant.is_some();
+        if grant.is_none() {
+            self.cue(&Effect::StartCapture { session, kind });
+        }
         // Foreground dictation has priority over the shared cleanup sidecar.
-        if lease.is_some()
-            && let Some(meetings) = self.services.meetings()
-        {
+        if admitted && let Some(meetings) = self.services.meetings() {
             meetings.cancel_notes();
         }
         // A refused start warms nothing and opens nothing: it reports at once.
-        let busy = lease.is_none();
+        let busy = !admitted;
         let spool_path = self
             .services
             .paths()
@@ -1119,6 +1162,7 @@ impl Controller {
                 mic_interrupted: false,
                 _lease: lease,
                 capture_admission: CaptureAdmission(capture_cancel.clone()),
+                handoff: guard,
                 paused: false,
                 stop_requested: false,
                 audio_tx: Some(audio_tx),
@@ -1137,7 +1181,7 @@ impl Controller {
             },
         );
         // Refused: the microphone is held by a meeting. Report at once and open nothing.
-        let Some(owner_lease) = owner_lease else {
+        if busy {
             tracing::warn!(
                 session = session.0,
                 "the microphone is held by another capture"
@@ -1160,7 +1204,8 @@ impl Controller {
         let tx = self.tx.clone();
         let host = self.host.clone();
         let device = settings.microphone.clone();
-        let backup = if holder == Holder::Dictation {
+        // A loan targets the exact meeting microphone, never a fallback device.
+        let backup = if holder == Holder::Dictation && grant.is_none() {
             settings
                 .backup_microphone
                 .clone()
@@ -1169,6 +1214,20 @@ impl Controller {
             None
         };
         task::spawn(async move {
+            let required_device_id = grant.as_ref().map(|g| g.device_id.clone());
+            let lease = match (owner_lease, grant) {
+                (Some(lease), _) => Some(lease),
+                (_, Some(grant)) => grant.wait().await,
+                _ => None,
+            };
+            let Some(owner_lease) = lease else {
+                capture_cancel.cancel();
+                let _ = tx.send(Msg::CaptureOpened {
+                    session,
+                    result: Err(CaptureError::Busy),
+                });
+                return;
+            };
             let result = open_microphone(
                 host,
                 tx.clone(),
@@ -1178,6 +1237,7 @@ impl Controller {
                 tap,
                 PendingCapture {
                     backup,
+                    required_device_id,
                     lease: owner_lease,
                     cancel: capture_cancel,
                 },
@@ -1197,6 +1257,9 @@ impl Controller {
     fn set_paused(&mut self, session: SessionId, paused: bool) {
         if let Some(ctx) = self.sessions.get_mut(&session) {
             ctx.paused = paused;
+            if paused && let Some(handoff) = &ctx.handoff {
+                handoff.abort();
+            }
             if let Some(recorder) = &ctx.recorder {
                 recorder.set_paused(paused);
             }
@@ -1207,6 +1270,10 @@ impl Controller {
     fn stop_recorder(ctx: &mut SessionCtx, tx: mpsc::UnboundedSender<Msg>, session: SessionId) {
         let Some(recorder) = ctx.recorder.take() else {
             // Still opening: stop as soon as it opens (`on_capture_opened`).
+            if let Some(h) = &ctx.handoff {
+                h.abort();
+                ctx.capture_admission.0.cancel();
+            }
             ctx.stop_requested = true;
             return;
         };
@@ -1214,8 +1281,16 @@ impl Controller {
             return;
         };
         let spool_path = ctx.spool_path.clone();
+        let handoff = ctx.handoff.take();
         task::spawn(async move {
-            let stopped = task::spawn_blocking(move || recorder.stop()).await;
+            let stopped = task::spawn_blocking(move || {
+                let (audio, healthy) = recorder.stop_with_owner_ack()?;
+                if let Some(handoff) = handoff {
+                    handoff.finished(healthy && !audio.pcm.is_empty());
+                }
+                Ok::<_, AudioError>(audio)
+            })
+            .await;
             let captured = match stopped {
                 Ok(Ok(CapturedAudio {
                     pcm,
@@ -1496,6 +1571,7 @@ impl Controller {
             return;
         };
         ctx.capture_admission.0.cancel();
+        drop(ctx.handoff.take());
         self.cancel_stream(&ctx);
         if ctx.recorder.is_some() || ctx.audio_tx.is_some() {
             Self::stop_recorder(&mut ctx, self.tx.clone(), session);
@@ -2280,6 +2356,7 @@ impl Controller {
             return;
         };
         ctx.capture_admission.0.cancel();
+        drop(ctx.handoff.take());
         self.cancel_stream(&ctx);
         ctx.cancel.cancel();
         if ctx.recorder.is_some() || ctx.audio_tx.is_some() {
@@ -2342,6 +2419,11 @@ impl Controller {
                 .is_some_and(Recorder::using_backup),
             mic_interrupted: capture.is_some_and(|c| c.mic_interrupted),
             view,
+            waiting_for_meeting_mic: self
+                .machine
+                .active_session()
+                .and_then(|id| self.sessions.get(&id))
+                .is_some_and(|ctx| ctx.handoff.is_some() && ctx.recorder.is_none()),
             language: self.last_language,
             refine: self.machine.active_refine(),
             annotation,
@@ -2428,10 +2510,11 @@ async fn open_microphone(
     // The debug WAV device is a file, not the microphone: no permission is involved.
     let wav_device = cfg!(debug_assertions)
         && owner.backup.is_none()
+        && owner.required_device_id.is_none()
         && device.as_deref().is_some_and(|d| d.starts_with("wav:"));
     let permission = match macos::microphone_permission() {
         _ if wav_device => Permission::Granted,
-        Permission::NotDetermined => {
+        Permission::NotDetermined if owner.required_device_id.is_none() => {
             tokio::time::timeout(PERMISSION_PROMPT_TIMEOUT, macos::request_microphone())
                 .await
                 .unwrap_or(Permission::NotDetermined)
@@ -2458,7 +2541,14 @@ async fn open_microphone(
     };
     let open_cancel = owner.cancel.clone();
     let job = task::spawn_blocking(move || {
-        Recorder::start_with_lease(cfg, on_event, owner.lease, owner.cancel, owner.backup)
+        Recorder::start_with_lease(
+            cfg,
+            on_event,
+            owner.lease,
+            owner.cancel,
+            owner.backup,
+            owner.required_device_id,
+        )
     });
     match tokio::time::timeout(OPEN_TIMEOUT + Duration::from_millis(500), job).await {
         Ok(Ok(Ok(recorder))) => Ok(recorder),

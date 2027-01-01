@@ -402,6 +402,18 @@ impl Manifest {
         Some([mic, mac])
     }
 
+    /// A cancelled handoff has no admitted samples. Leave independent playback metadata alone.
+    pub(crate) fn discard_unused_mic(&mut self, index: u16) -> Result<(), meetings::ErrorCode> {
+        if self.reserved_mic_index != Some(index) {
+            return Err(meetings::ErrorCode::Storage);
+        }
+        self.reserved_mic_index = None;
+        if self.reserved_mac_index.is_none() && self.later_segments.is_empty() {
+            self.schema_version = SCRATCH_SINGLE_SCHEMA_VERSION;
+        }
+        Ok(())
+    }
+
     pub(crate) fn clear_mic_reservation(&mut self) {
         self.reserved_mic_index = None;
         self.reserved_mac_index = None;

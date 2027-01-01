@@ -29,6 +29,7 @@ pub struct PillSnapshot {
     pub using_backup: bool,
     pub mic_interrupted: bool,
     pub view: PillView,
+    pub waiting_for_meeting_mic: bool,
     pub language: Language,
     /// Present while the session has a model step (the pill shows "JA -> EN" for a translation).
     pub refine: Option<RefineKind>,

@@ -251,6 +251,7 @@ impl App {
         let pill_state = PillSnapshot {
             using_backup: false,
             mic_interrupted: false,
+            waiting_for_meeting_mic: false,
             view: PillView::Hidden,
             language: settings.language,
             refine: None,

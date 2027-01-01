@@ -191,6 +191,35 @@ pub(super) fn canvas(
             Main::hide_meeting_window,
         ));
     let header = col().w_full().gap(space::S2).child(header).child(controls);
+    let handoff_id = snapshot.capture_id.clone();
+    let enabled = snapshot.dictation_handoff_enabled;
+    let epoch = snapshot.handoff_epoch;
+    let header = header.child(ui::setting_row(
+        t,
+        "meetings-dictation-handoff",
+        if enabled {
+            labels.handoff_disable
+        } else {
+            labels.handoff_enable
+        }
+        .to_owned(),
+        Some(
+            if snapshot.auto_mic_return_pending {
+                labels.handoff_pending
+            } else {
+                labels.handoff_hint
+            }
+            .to_owned(),
+        ),
+        None,
+        Some(enabled),
+        ui::toggle(t, enabled),
+        Some(move |main: &mut Main| {
+            if let Some((meetings, id)) = main.meetings().zip(handoff_id.as_deref()) {
+                meetings.set_dictation_handoff(id, epoch, !enabled);
+            }
+        }),
+    ));
     let header = if snapshot.mic_mode == Some(MicMode::Muted) {
         header.child(
             text(labels.pause_requires_mic)
@@ -341,6 +370,9 @@ pub(super) fn canvas(
                         PauseMode::Live => match snapshot.mic_mode {
                             Some(MicMode::Muting) => labels.closing_mic_scope,
                             Some(MicMode::Resuming) => labels.reopening_mic_scope,
+                            Some(MicMode::Muted) if snapshot.auto_mic_return_pending => {
+                                labels.handoff_pending
+                            }
                             Some(MicMode::Muted) if snapshot.mic_dictation_active => {
                                 labels.borrowed_mic_scope
                             }
