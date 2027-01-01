@@ -8,14 +8,13 @@ use std::{
 };
 use tempfile::TempDir;
 
-fn invoke(bin: &Path, home: &Path, args: &[&str]) -> Output {
+fn invoke(bin: &Path, home: &Path, args: &[&str]) -> std::io::Result<Output> {
     Command::new(bin)
         .current_dir(home)
         .env_clear()
         .env("HOME", home)
         .args(args)
         .output()
-        .unwrap()
 }
 
 #[test]
@@ -23,7 +22,7 @@ fn file_arguments_are_explicit_and_errors_reveal_neither_path_nor_audio() {
     let t = TempDir::new().unwrap();
     let home = t.path().canonicalize().unwrap();
     let bin = Path::new(env!("CARGO_BIN_EXE_murmur"));
-    let help = invoke(bin, &home, &["transcribe", "--help"]);
+    let help = invoke(bin, &home, &["transcribe", "--help"]).unwrap();
     assert!(help.status.success());
     assert!(String::from_utf8(help.stdout).unwrap().contains("stdout"));
     let source = include_bytes!("../../../tests/fixtures/ja.wav");
@@ -62,7 +61,7 @@ fn file_arguments_are_explicit_and_errors_reveal_neither_path_nor_audio() {
             3,
         ),
     ] {
-        let r = invoke(bin, &home, &args);
+        let r = invoke(bin, &home, &args).unwrap();
         assert_eq!(r.status.code(), Some(exit), "{args:?}");
         assert!(r.stdout.is_empty());
         let msg = String::from_utf8(r.stderr).unwrap();
@@ -131,8 +130,8 @@ fn signed_cli_recognizes_synthetic_wav_and_m4a_without_saving() {
             .unwrap()
             .success()
     );
-    let a = invoke(&bin, &home, &["transcribe", "fixture.wav"]);
-    let b = invoke(&bin, &home, &["transcribe", "fixture.m4a"]);
+    let a = invoke(&bin, &home, &["transcribe", "fixture.wav"]).unwrap();
+    let b = invoke(&bin, &home, &["transcribe", "fixture.m4a"]).unwrap();
     assert!(a.status.success() && b.status.success());
     assert_eq!(a.stdout, b.stdout);
     assert!(String::from_utf8(a.stdout).unwrap().contains("公園"));
