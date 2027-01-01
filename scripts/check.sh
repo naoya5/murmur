@@ -60,6 +60,9 @@ cargo test --workspace
 step 'scripts/guardrails.sh'
 bash scripts/guardrails.sh
 
+step 'synthetic calendar reminder lab'
+bash tools/calendar-reminder-lab/run.sh
+
 if [ "$WANT_SIDECAR" -eq 1 ]; then
   llm=(--manifest-path crates/murmur-llm/Cargo.toml)
   step 'cargo fmt --check (crates/murmur-llm)'
