@@ -52,7 +52,7 @@ fn bundled_helper(exe: &Path) -> Option<String> {
     // JSON/TOML quoting alone cannot turn client variable/file references into literal paths.
     if s.contains(['$', '{', '}'])
         || s.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
     {
         return None;
@@ -113,13 +113,16 @@ fn open(m: &mut Main) {
 }
 
 pub(super) fn trigger(m: &Main, t: Tokens) -> El {
-    ui::button(
+    ui::button_tx(
         t,
         "settings-agent-setup",
         m.t().agent_setup().title,
         false,
         false,
-        open,
+        |m, tx| {
+            open(m);
+            tx.focus("agent-setup-back", true);
+        },
     )
 }
 
@@ -128,7 +131,7 @@ fn active(m: &Main, epoch: u64, client: usize) -> bool {
     visible(m) && s.open && s.epoch == epoch && s.client == client && m.agent_reads_allowed()
 }
 
-pub(crate) fn copy(m: &mut Main, epoch: u64, client: usize) {
+fn copy(m: &mut Main, epoch: u64, client: usize) {
     if !active(m, epoch, client) {
         return;
     }
@@ -136,23 +139,43 @@ pub(crate) fn copy(m: &mut Main, epoch: u64, client: usize) {
     m.run(
         move || exe.as_deref().and_then(bundled_helper),
         move |m, helper| {
-            if !active(m, epoch, client) {
-                return;
-            }
-            if helper != m.settings_ui.agent_setup.helper || helper.is_none() {
-                m.settings_ui.agent_setup.helper = None;
-                return;
-            }
-            let Some(body) = helper.as_deref().and_then(|path| snippet(client, path)) else {
-                return;
-            };
-            // The only payload is the displayed static configuration (never meeting content).
-            #[cfg(not(test))]
-            m.copy(&body);
-            #[cfg(test)]
-            m.settings_ui.agent_setup.clipboard.push(body);
+            publish(m, epoch, client, helper);
         },
     );
+}
+
+// The final guard and the clipboard write run in the same UI turn, not in separate jobs.
+fn publish(m: &mut Main, epoch: u64, client: usize, helper: Option<String>) {
+    if !active(m, epoch, client) {
+        return;
+    }
+    if helper != m.settings_ui.agent_setup.helper || helper.is_none() {
+        m.settings_ui.agent_setup.helper = None;
+        return;
+    }
+    let Some(body) = helper.as_deref().and_then(|path| snippet(client, path)) else {
+        return;
+    };
+    #[cfg(not(test))]
+    let copied = !murmur_runtime::platform::macos::secure_input_enabled()
+        && murmur_runtime::adapters::output::copy_text(&body).is_ok();
+    #[cfg(test)]
+    let copied = {
+        m.settings_ui.agent_setup.clipboard.push(body);
+        true
+    };
+    m.toast(if copied {
+        m.t().common.copied
+    } else {
+        m.t().agent_setup().copy_failed
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn deferred_publication(m: &Main) -> impl FnOnce(&mut Main) + use<> {
+    let s = &m.settings_ui.agent_setup;
+    let (epoch, client, path) = (s.epoch, s.client, s.helper.clone());
+    move |m| publish(m, epoch, client, path)
 }
 
 pub(super) fn view(m: &Main, t: Tokens) -> El {
@@ -163,20 +186,24 @@ pub(super) fn view(m: &Main, t: Tokens) -> El {
     let epoch = setup.epoch;
     let detail = |s: &str| text(s.to_owned()).font(type_::SMALL).color(t.ink2).wrap();
     let mut pane = col()
-        .key("settings-tab-panel")
+        .key("agent-setup-panel")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .gap(space::S3)
         .padding(space::S3)
         .scroll(rune::ScrollSpec::default())
-        .child(ui::button(
+        .child(ui::button_tx(
             t,
             "agent-setup-back",
             m.t().common.back,
             false,
             false,
-            |m: &mut Main| m.settings_ui.agent_setup.close(),
+            |m: &mut Main, tx| {
+                m.settings_ui.agent_setup.close();
+                tx.scroll_into_view_in("settings-tab-panel", "settings-agent-setup");
+                tx.focus("settings-agent-setup", true);
+            },
         ))
         .child(text(words.title).font(type_::BODY_STRONG).color(t.ink))
         .child(detail(if m.meeting_privacy_saving {
@@ -198,7 +225,11 @@ pub(super) fn view(m: &Main, t: Tokens) -> El {
             setup.checking,
             |m: &mut Main, idx| {
                 if visible(m) && m.settings_ui.agent_setup.open && CLIENTS.get(idx).is_some() {
-                    m.settings_ui.agent_setup.client = idx;
+                    let setup = &mut m.settings_ui.agent_setup;
+                    if setup.client != idx {
+                        setup.epoch = setup.epoch.wrapping_add(1);
+                        setup.client = idx;
+                    }
                 }
             },
         ));

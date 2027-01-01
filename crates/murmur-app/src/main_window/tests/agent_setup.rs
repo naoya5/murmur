@@ -80,12 +80,25 @@ fn read_only_setup_renders_copies_exact_preview_and_rechecks_published_grant() {
             ),
         }
     }
+    use crate::views::settings::agent_setup::deferred_publication;
+    let old_preview = deferred_publication(&screen.rt.state);
+    screen.press("segment-Codex");
+    screen.press("segment-CLI");
+    screen.update(old_preview);
+    assert_eq!(screen.rt.state.settings_ui.agent_setup.clipboard.len(), 4);
+    let prior_visit = deferred_publication(&screen.rt.state);
+    screen.press("agent-setup-back");
+    screen.press("settings-agent-setup");
+    screen.update(prior_visit);
+    assert_eq!(screen.rt.state.settings_ui.agent_setup.clipboard.len(), 4);
+    let before_revoke = deferred_publication(&screen.rt.state);
     // Change the actual runtime grant before the window has processed its notification.
     settings_apply::edit(&SilentHost, &screen.services, None, |s| {
         s.meetings_agent_access = false
     })
     .unwrap();
     assert!(screen.rt.state.settings().meetings_agent_access);
+    screen.update(before_revoke);
     screen.press("agent-setup-copy");
     assert_eq!(screen.rt.state.settings_ui.agent_setup.clipboard.len(), 4);
     assert!(!screen.services.settings().meetings_agent_access);
@@ -115,4 +128,40 @@ fn guide_withholds_unsafe_or_removed_helpers_and_never_enables_meetings() {
     assert!(screen.text().contains(ja.helper_missing));
     assert!(!screen.has("agent-setup-copy"));
     assert!(screen.rt.state.settings_ui.agent_setup.clipboard.is_empty());
+}
+
+#[test]
+#[cfg(unix)]
+fn preview_rejects_bidi_controls_symlinks_and_non_executable_helpers() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let mut screen = meetings_screen("setup-paths", false, false, (1100., 2400.));
+    screen.update(|m| m.settings_ui.device_fixture = Some(Vec::new()));
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    for name in [
+        "a\u{061c}b.app",
+        "a\u{200e}b.app",
+        "a\u{200f}b.app",
+        "a\u{2067}b.app",
+        "a\u{202e}b.app",
+        "Non-executable.app",
+        "Linked.app",
+    ] {
+        let helper = fake_bundle(&mut screen, name);
+        if name == "Non-executable.app" {
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o644)).unwrap();
+        } else if name == "Linked.app" {
+            let target = helper.with_file_name("unrelated");
+            std::fs::rename(&helper, &target).unwrap();
+            symlink(target, &helper).unwrap();
+        }
+        screen.press("settings-agent-setup");
+        assert!(
+            screen
+                .text()
+                .contains(i18n::EN.agent_setup().helper_missing)
+        );
+        assert!(!screen.has("agent-setup-copy"));
+        screen.press("agent-setup-back");
+    }
 }

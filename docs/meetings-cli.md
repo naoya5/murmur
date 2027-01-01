@@ -55,7 +55,8 @@ or CLI. The guide shows the current local access grant, not a list of connected 
 Review the displayed example; enable the existing grant separately to copy it. Only the
 bundled helper path and fixed arguments are copied. Merge just the new entry with your
 existing configuration; Murmur neither edits it nor starts a client. Keep machine-specific
-paths out of shared repositories. To check a connection, use the MCP server list in the client.
+paths out of shared repositories. To check a connection yourself, use the client's server list:
+`codex mcp list`, `claude mcp list`, `opencode mcp list`.
 
 Client formats: [Codex TOML](https://developers.openai.com/codex/mcp/),
 [Claude Code project JSON](https://code.claude.com/docs/en/mcp-quickstart),
