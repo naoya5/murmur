@@ -132,7 +132,10 @@ impl RuneHost {
     fn reload_main(&self) {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
-            main.update(|main: &mut Main, _tx| main.refresh());
+            main.update(|main: &mut Main, tx| {
+                main.reconcile_quick_history_tx(tx);
+                main.refresh();
+            });
         }
     }
 
@@ -356,7 +359,8 @@ impl RuntimeHost for RuneHost {
             // The window takes the new settings (its strings move with the UI language) and
             // re-reads what they change: the dictionary hint, the model choice, the refiner's
             // status. The read runs on the blocking pool.
-            main.update(move |main: &mut Main, _tx| {
+            main.update(move |main: &mut Main, tx| {
+                main.reconcile_quick_history_tx(tx);
                 main.settings_changed();
                 main.refresh();
             });
@@ -396,8 +400,27 @@ impl RuntimeHost for RuneHost {
     fn show_quick_history(&self) {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
-            main.update(|state, _tx| state.open_quick_history());
+            main.update(Main::open_quick_history);
         }
+    }
+
+    fn show_development_prompt(&self, original: String, language: murmur_core::Language) -> bool {
+        if murmur_runtime::platform::macos::secure_input_enabled() {
+            return false;
+        }
+        let Some(main) = self.main.lock().ok().and_then(|slot| slot.clone()) else {
+            return false;
+        };
+        let budget = Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + budget;
+        let (tx, rx) = mpsc::channel();
+        main.update(move |state, transaction| {
+            // A delayed shell update must not unexpectedly open a private transcript.
+            let accepted = std::time::Instant::now() < deadline
+                && state.open_development_prompt(original, language, transaction);
+            let _ = tx.send(accepted);
+        });
+        rx.recv_timeout(budget).unwrap_or(false)
     }
 
     fn create_overlay(&self) -> Result<(), String> {

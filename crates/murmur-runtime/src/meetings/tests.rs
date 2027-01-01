@@ -1633,6 +1633,157 @@ fn toggling_the_experiment_fences_delayed_permission_and_notice_delivery() {
 }
 
 #[test]
+fn japanese_search_ranks_originals_and_anchors_only_visible_retained_turns() {
+    use murmur_core::meetings::{MeetingTag, TurnId};
+    let root = temp_root("ja-search");
+    let (meetings, store) = coordinator(&root, true);
+    meetings.set_enabled(true);
+    let now = wall_now_ms();
+    let tag = MeetingTag::parse("demo").unwrap();
+    let cutoff = library::cutoff(now);
+    let rows = [
+        (
+            "literal",
+            now - 3000,
+            RecordState::Partial,
+            vec!["ｶﾞｲﾄﾞをapiに", "API ガイドです。"],
+        ),
+        (
+            "folded",
+            now - 2000,
+            RecordState::Ready,
+            vec!["ＡＰＩ　がいど"],
+        ),
+        ("words", now, RecordState::Ready, vec!["ｶﾞｲﾄﾞのAPI。"]),
+        ("split", now, RecordState::Ready, vec!["ガイド", "API"]),
+        (
+            "expired",
+            cutoff - 1,
+            RecordState::Ready,
+            vec!["API ガイド"],
+        ),
+        (
+            "unfinished",
+            now,
+            RecordState::Interrupted,
+            vec!["API ガイド"],
+        ),
+    ];
+    for (id, at, state, words) in rows {
+        let mut row = finished_row_for(&manifest(&uuid::Uuid::new_v4().to_string(), at, 160_000));
+        row.id = id.to_owned();
+        row.state = state;
+        let turns: Vec<_> = words
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| TurnRow {
+                ordinal: TurnId(i as u32),
+                ..turn(
+                    Source::MacAudio,
+                    i as u64 * 16000,
+                    (i as u64 + 1) * 16000,
+                    text,
+                )
+            })
+            .collect();
+        store.insert_meeting(&row, &turns).unwrap();
+    }
+    let query = "API ガイド";
+    let hits = meetings.search(query).unwrap();
+    let ids: Vec<_> = hits.iter().map(|h| h.record.id.as_str()).collect();
+    assert_eq!(ids, ["literal", "folded", "words"]);
+    let best = &hits[0];
+    assert_eq!(best.location.first(), Some((TurnId(1), 16000)));
+    assert!(best.location.includes(TurnId(0)) && best.location.includes(TurnId(1)));
+    let original = meetings.detail("literal").unwrap().unwrap().turns;
+    assert_eq!(original[0].text, "ｶﾞｲﾄﾞをapiに");
+    assert_eq!(original[1].source, Source::MacAudio);
+    assert!(
+        store
+            .change_recording_tag("words", 0, &[], &tag, true, cutoff)
+            .unwrap()
+    );
+    let tagged = meetings.search_in_tag(query, Some(&tag)).unwrap();
+    assert_eq!(tagged.len(), 1);
+    assert_eq!(tagged[0].record.id, "words");
+    assert!(
+        store
+            .remove_meeting_turns_under_gate("literal", 0, &[TurnId(1)], cutoff)
+            .unwrap()
+    );
+    let next = meetings.search(query).unwrap();
+    let changed = next.iter().find(|h| h.record.id == "literal").unwrap();
+    assert!(changed.record.content_revision > best.record.content_revision);
+    assert!(!changed.location.includes(TurnId(1)));
+    assert_eq!(changed.location.first(), Some((TurnId(0), 0)));
+    assert!(store.delete_meeting("words").unwrap());
+    assert!(
+        meetings
+            .search_in_tag(query, Some(&tag))
+            .unwrap()
+            .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn normalized_search_and_tags_follow_the_confirmed_capture_retention() {
+    use murmur_core::meetings::{CompletedRetention, MeetingTag, TurnId};
+    let root = temp_root("search-retention-integration");
+    let (m, store) = coordinator(&root, true);
+    m.set_enabled(true);
+    let change = m
+        .preview_completed_retention(CompletedRetention::Thirty)
+        .unwrap();
+    assert!(m.apply_completed_retention(&change).unwrap());
+    let now = wall_now_ms();
+    let id = uuid::Uuid::new_v4().to_string();
+    let capture = manifest(&id, now - 9 * 86_400_000, 160_000);
+    let row = finished_row_for(&capture);
+    let original = "ＡＰＩ　ﾊﾟﾈﾙを追加";
+    let turn = turn(Source::Microphone, 0, 16_000, original);
+    store.insert_meeting(&row, &[turn]).unwrap();
+    m.reload();
+    let tag = MeetingTag::parse("integration").unwrap();
+    assert!(
+        store
+            .change_recording_tag(
+                &id,
+                0,
+                &[],
+                &tag,
+                true,
+                CompletedRetention::Thirty.cutoff(now)
+            )
+            .unwrap()
+    );
+    let hits = m.search_in_tag("API パネル", Some(&tag)).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.id, id);
+    assert_eq!(hits[0].location.first(), Some((TurnId(0), 0)));
+    assert_eq!(m.detail(&id).unwrap().unwrap().turns[0].text, original);
+    assert_eq!(m.filter_recording_tag(&tag).unwrap().len(), 1);
+    let epoch = m.content_epoch();
+    let shorten = m
+        .preview_completed_retention(CompletedRetention::One)
+        .unwrap();
+    assert_eq!(shorten.count(), 1);
+    assert!(m.apply_completed_retention(&shorten).unwrap());
+    assert_ne!(m.content_epoch(), epoch);
+    assert!(m.search("API パネル").unwrap().is_empty());
+    assert!(
+        m.search_in_tag("API パネル", Some(&tag))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(m.filter_recording_tag(&tag).unwrap().is_empty());
+    assert!(m.detail(&id).unwrap().is_none());
+    assert!(!m.snapshot().records.iter().any(|r| r.id == id));
+    assert!(store.meeting(&id).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn meetings_search_is_literal_and_finds_matches_older_than_the_recent_list() {
     let root = temp_root("library");
     let (meetings, store) = coordinator(&root, true);
@@ -1667,9 +1818,24 @@ fn meetings_search_is_literal_and_finds_matches_older_than_the_recent_list() {
     assert!(meetings.snapshot().records.iter().all(|r| r.id != row.id));
     let hits = meetings.search(" 公開日 ").unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].first_frame, Some(16_000));
-    assert_eq!(meetings.search("%_").unwrap()[0].first_frame, Some(64_000));
-    assert_eq!(meetings.search("REVIEW").unwrap()[0].first_frame, None);
+    assert_eq!(
+        hits[0].location.first().map(|(_, frame)| frame),
+        Some(16_000)
+    );
+    assert_eq!(
+        meetings.search("%_").unwrap()[0]
+            .location
+            .first()
+            .map(|(_, frame)| frame),
+        Some(64_000)
+    );
+    assert_eq!(
+        meetings.search("REVIEW").unwrap()[0]
+            .location
+            .first()
+            .map(|(_, frame)| frame),
+        None
+    );
     let date = local_datetime(oldest.started_at_ms);
     assert!(
         meetings
@@ -2654,5 +2820,78 @@ fn retry_admission_rejects_a_draft_deleted_during_scratch_read() {
     let finalized = finished_row_for(&draft);
     assert!(store.write_meeting(&finalized, &[], &[], true).is_err());
     assert!(store.meeting(&row.id).unwrap().is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn changing_completed_policy_revokes_pending_outputs_but_never_an_existing_file() {
+    use meetings::CompletedRetention;
+    let root = temp_root("retention-publication");
+    let (m, store) = coordinator(&root, true);
+    m.set_enabled(true);
+    let id = uuid::Uuid::new_v4().to_string();
+    let capture = manifest(&id, wall_now_ms() - 2 * 86_400_000, 160_000);
+    let turn = turn(Source::Microphone, 0, 16000, "retention fixture");
+    store
+        .insert_meeting_with_markers(&finished_row_for(&capture), &[turn], &[10])
+        .unwrap();
+    m.reload();
+    m.select(Some(id.clone()));
+    let p = m
+        .preview_completed_retention(CompletedRetention::One)
+        .unwrap();
+    assert_eq!(p.count(), 1);
+    let earlier = root.join("already-exported.md");
+    m.export_markdown(&id, true, &earlier).unwrap();
+    let earlier_bytes = std::fs::read(&earlier).unwrap();
+    let epoch = m.content_epoch();
+    assert!(m.apply_completed_retention(&p).unwrap());
+    assert_ne!(m.content_epoch(), epoch);
+    assert!(m.detail(&id).unwrap().is_none());
+    assert!(m.search("fixture").unwrap().is_empty());
+    let mut published = false;
+    assert!(
+        m.publish(&id, 0, false, || published = true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!published);
+    assert_eq!(
+        m.export_selected_revision(&id, 0, true, ExportFormat::Markdown, &root.join("stale.md")),
+        Err(ExportError::Unavailable)
+    );
+    assert!(!root.join("stale.md").exists());
+    assert_eq!(std::fs::read(&earlier).unwrap(), earlier_bytes);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn crash_after_retention_commit_does_not_resurrect_completed_scratch_as_interrupted() {
+    use meetings::CompletedRetention;
+    let root = temp_root("retention-scratch-fence");
+    let (_, store) = coordinator(&root, true);
+    let scratch = Scratch::new(root.join("meetings"));
+    let now = wall_now_ms();
+    let id = uuid::Uuid::new_v4().to_string();
+    // The capture started >1 day ago but ended <24h ago, so its orphan draft would be retryable.
+    let capture = draft(&scratch, &id, now - 86_400_001, 160_000);
+    store
+        .insert_meeting(
+            &finished_row_for(&capture),
+            &[turn(Source::Microphone, 0, 16000, "fixture")],
+        )
+        .unwrap();
+    let p = store
+        .preview_retention(CompletedRetention::One, now)
+        .unwrap();
+    assert!(store.apply_retention(&p, now).unwrap());
+    assert!(
+        scratch.read(&id).is_ok(),
+        "simulate death between SQLite commit and filesystem cleanup"
+    );
+    scan_drafts(&store, &scratch, now);
+    assert!(store.meeting(&id).unwrap().is_none());
+    assert!(scratch.read(&id).is_err());
+    assert!(!store.meeting_ids().unwrap().contains(&id));
     std::fs::remove_dir_all(root).unwrap();
 }

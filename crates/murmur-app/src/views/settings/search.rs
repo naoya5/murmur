@@ -410,6 +410,7 @@ fn jump(main: &mut Main, tx: &mut Tx, entry: Entry) {
 fn open(main: &mut Main, tx: &mut Tx) {
     main.settings_ui.open = None;
     main.settings_ui.listening = None;
+    main.settings_ui.clear_retention_preview();
     main.settings_ui.search.open = true;
     tx.focus("settings-search-input", true);
 }
@@ -421,7 +422,7 @@ fn close(main: &mut Main, tx: &mut Tx) {
 
 pub(crate) fn shortcut(main: &mut Main, event: &KeyEvent, tx: &mut Tx) -> bool {
     if main.tab() != Tab::Settings
-        || main.quick_history.open
+        || main.private_editor_open()
         || !main.settings().onboarding_completed
         || main.confirm().is_some()
         || main.settings_ui.listening.is_some()

@@ -859,6 +859,26 @@ fn delivered_text(outcome: DeliveryOutcome, t: &Strings) -> NoticeText {
             text: t.copied_reason(reason).to_owned(),
             sub: None,
         },
+        DeliveryOutcome::Previewed => NoticeText {
+            tone: Tone::Ok,
+            text: if t.is_ja() {
+                "開発プロンプトを確認"
+            } else {
+                "Review development prompt"
+            }
+            .to_owned(),
+            sub: None,
+        },
+        DeliveryOutcome::PreviewUnavailable => NoticeText {
+            tone: Tone::Warn,
+            text: if t.is_ja() {
+                "プレビューを開けませんでした"
+            } else {
+                "Could not open preview"
+            }
+            .to_owned(),
+            sub: None,
+        },
         DeliveryOutcome::Unconfirmed => NoticeText {
             tone: Tone::Info,
             text: t.unconfirmed.to_owned(),
@@ -870,6 +890,12 @@ fn delivered_text(outcome: DeliveryOutcome, t: &Strings) -> NoticeText {
 /// `annotationDelivered`: the words alone are a warning, the pictures and words a success.
 fn annotation_text(outcome: DeliveryOutcome, images: u32, t: &Strings) -> NoticeText {
     let words_only = images == 0;
+    if matches!(
+        outcome,
+        DeliveryOutcome::Previewed | DeliveryOutcome::PreviewUnavailable
+    ) {
+        return delivered_text(outcome, t);
+    }
     if outcome == DeliveryOutcome::Unconfirmed {
         return NoticeText {
             tone: Tone::Info,
@@ -908,7 +934,10 @@ fn annotation_text(outcome: DeliveryOutcome, images: u32, t: &Strings) -> Notice
                 }
                 .to_owned(),
             ),
-            DeliveryOutcome::Pasted | DeliveryOutcome::Unconfirmed => None,
+            DeliveryOutcome::Pasted
+            | DeliveryOutcome::Unconfirmed
+            | DeliveryOutcome::Previewed
+            | DeliveryOutcome::PreviewUnavailable => None,
         }
     };
     NoticeText {

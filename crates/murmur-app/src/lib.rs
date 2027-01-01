@@ -381,6 +381,14 @@ fn hotkey_callback(
             controller.send(Msg::HotkeyDownWithLanguage(other));
         }
         HotkeyEvent::Annotations => controller.send(Msg::AnnotationsHotkey),
+        HotkeyEvent::ModeDown(chord) => controller.send(Msg::ModeShortcut {
+            chord,
+            pressed: true,
+        }),
+        HotkeyEvent::ModeUp(chord) => controller.send(Msg::ModeShortcut {
+            chord,
+            pressed: false,
+        }),
         HotkeyEvent::QuickHistory => controller.send(Msg::QuickHistoryHotkey),
         HotkeyEvent::Esc => controller.event(Event::Esc),
     })
