@@ -274,6 +274,19 @@ impl BackupMicrophone {
     }
 }
 
+// A damaged optional route must not reset the user's unrelated settings or silently
+// switch a named primary back to the system default at the next start.
+fn read_backup_microphone<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<BackupMicrophone>, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(if value.is_object() {
+        serde_json::from_value(value).ok()
+    } else {
+        None
+    })
+}
+
 /// All user settings. Stored in `settings.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -284,6 +297,7 @@ pub struct Settings {
     pub record_mode: RecordMode,
     /// Input device name. `None` follows the system default.
     pub microphone: Option<String>,
+    #[serde(default, deserialize_with = "read_backup_microphone")]
     pub backup_microphone: Option<BackupMicrophone>,
     pub language: Language,
     pub models: ModelChoice,

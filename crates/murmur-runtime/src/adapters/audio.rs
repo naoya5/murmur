@@ -604,7 +604,10 @@ fn open_device(
     let host = cpal::default_host();
     let (device, using_backup) = match pair {
         Some(pair) if pair.valid_for(name) => {
-            let devices = host.input_devices().map_err(|e| device_err(&e))?;
+            // input_devices() drops devices whose supported-config probe returns an error.
+            // A present but busy primary is not an unplug: select by ID first, then let the
+            // chosen physical device's input configuration succeed or fail exactly once.
+            let devices = host.devices().map_err(|e| device_err(&e))?;
             pinned_input(
                 devices.map(|d| {
                     d.id()
