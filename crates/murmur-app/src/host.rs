@@ -396,7 +396,7 @@ impl RuntimeHost for RuneHost {
     fn show_quick_history(&self) {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
-            main.update(|state, _tx| state.open_quick_history());
+            main.update(|state, tx| state.open_quick_history(tx));
         }
     }
 

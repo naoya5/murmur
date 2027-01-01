@@ -863,14 +863,14 @@ impl Main {
         }
     }
 
-    pub(crate) fn open_quick_history(&mut self) {
+    pub(crate) fn open_quick_history(&mut self, tx: &mut rune::Tx) {
         if self.quick_history.open || murmur_runtime::platform::macos::secure_input_enabled() {
             return;
         }
-        self.load_quick_history();
+        self.load_quick_history(tx);
     }
 
-    fn load_quick_history(&mut self) {
+    fn load_quick_history(&mut self, tx: &mut rune::Tx) {
         let Some(services) = self.services.clone() else {
             return;
         };
@@ -885,6 +885,9 @@ impl Main {
         {
             return;
         }
+        // Retire the entire previous surface (including exiting transcript text)
+        // in this transaction, before opening the unrelated history picker.
+        tx.settle();
         self.library.clear_chapters();
         self.close_imports();
         self.confirm = None;

@@ -2954,7 +2954,7 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
         (720.0, 480.0),
     );
     screen.services.store().insert(&inputs[3]).unwrap();
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(!screen.has("quick-history-picker"));
     let enabled = Settings {
         quick_history_enabled: true,
@@ -2966,13 +2966,13 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
     let idle = pill.clone();
     pill.view = murmur_core::session::PillView::Delivering;
     screen.services.set_pill_state(pill);
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(
         !screen.has("quick-history-picker"),
         "do not divert an in-flight paste"
     );
     screen.services.set_pill_state(idle);
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.has("nav-history"), "do not expose the prior screen");
     assert!(screen.text().contains("processed fixture"));
@@ -2987,7 +2987,7 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
     screen.key(Key::Escape);
     screen.settle();
     assert!(!screen.has("quick-history-picker"));
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     screen.update(|main| main.apply_published_settings(&settings));
     assert!(!screen.has("quick-history-picker"));
@@ -3052,7 +3052,7 @@ fn private_meeting_return_supersedes_the_quick_history_picker() {
     screen.update(|main| main.apply_published_settings(&settings));
     screen.press("nav-meetings");
     assert!(screen.rt.state.showing_meetings());
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.rt.state.showing_meetings());
     screen.update_tx(Main::open_private_meetings);
@@ -3615,9 +3615,9 @@ fn real_import_rune_wav_m4a_consent_error_cancellation_and_delete() {
         let mut settings = (*screen.services.settings()).clone();
         settings.quick_history_enabled = true;
         screen.services.replace_settings(settings.clone());
-        screen.update(|main| {
+        screen.update_tx(|main, tx| {
             main.apply_published_settings(&settings);
-            main.load_quick_history();
+            main.load_quick_history(tx);
         });
         screen.settle();
         assert!(screen.has("quick-history-picker"));
@@ -3894,7 +3894,7 @@ fn topic_outline_jumps_to_a_filtered_source_turn_and_disappears_on_private_reope
     settings.quick_history_enabled = true;
     screen.services.replace_settings(settings.clone());
     screen.update(|m| m.apply_published_settings(&settings));
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.has("chapters-at-20"));
     assert!(!screen.text().contains("予算を確認"));
@@ -3919,14 +3919,11 @@ fn quick_history_interrupts_a_pending_outline_and_never_restores_its_private_res
     screen.press("nav-meetings");
     screen.press("meetings-row-0");
     let epoch = screen.rt.state.meetings().unwrap().content_epoch();
-    let late = screen
-        .rt
-        .state
-        .library
-        .fixture_pending_outline(id, 0, epoch);
-    screen.rt.frame(0.);
+    let mut delayed = None;
+    screen.update(|m| delayed = Some(m.library.fixture_pending_outline(id, 0, epoch)));
+    let late = delayed.unwrap();
     assert!(screen.has("chapters-cancel"));
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.has("chapters-cancel"));
     screen.update(Main::close_quick_history);
