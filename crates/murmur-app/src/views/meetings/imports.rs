@@ -99,6 +99,7 @@ impl Main {
             return;
         }
         self.imports.close();
+        self.library.clear_private_forms();
         self.imports.active = true;
         self.sync_imports();
     }

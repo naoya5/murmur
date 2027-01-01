@@ -2896,3 +2896,100 @@ fn crash_after_retention_commit_does_not_resurrect_completed_scratch_as_interrup
     assert!(!store.meeting_ids().unwrap().contains(&id));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn explicit_outline_is_revision_bound_and_never_releases_a_replacement_job() {
+    use chapters::Error;
+    use murmur_core::ports::Generated;
+    let root = temp_root("chapter-scope");
+    let (meetings, store) = coordinator(&root, true);
+    let row = finished_row_for(&manifest(
+        &uuid::Uuid::new_v4().to_string(),
+        wall_now_ms(),
+        64_000,
+    ));
+    let a = turn(Source::Microphone, 0, 12_000, "議題を確認。");
+    let mut b = turn(Source::MacAudio, 16_000, 48_000, "次は予算。");
+    b.ordinal = meetings::TurnId(1);
+    let turns = [a, b];
+    store.insert_meeting(&row, &turns).unwrap();
+    meetings.set_enabled(true);
+    meetings.select(Some(row.id.clone()));
+    let epoch = meetings.content_epoch();
+    let start = || meetings.begin_chapters(&row.id, 0, epoch);
+    let reply = || Generated {
+        text: "1:1\n2:1".into(),
+        truncated: false,
+    };
+    let stale = start().unwrap();
+    assert!(start().is_none());
+    assert!(meetings.begin_notes(&row.id).is_none());
+    meetings.select(None);
+    meetings.select(Some(row.id.clone()));
+    let fresh = start().unwrap();
+    assert_eq!(
+        stale.run_using(|_, _| panic!("cancelled before inference")),
+        Err(Error::Changed)
+    );
+    assert!(start().is_none());
+    let chapters = fresh.run_using(|_, _| Ok(reply())).unwrap();
+    assert_eq!(
+        (chapters.len(), chapters[1].turn, chapters[1].start_ms),
+        (2, turns[1].ordinal, 1000)
+    );
+    assert!(store.meeting_notes(&row.id, &turns).unwrap().is_none());
+    assert_eq!(store.meeting_turns(&row.id).unwrap(), turns);
+
+    // A removal while the model responds must reject all of its output.
+    let job = start().unwrap();
+    assert_eq!(
+        job.run_using(|_, _| {
+            assert!(
+                meetings
+                    .remove_turns(&row.id, 0, &[turns[0].ordinal])
+                    .unwrap()
+            );
+            Ok(reply())
+        }),
+        Err(Error::Changed)
+    );
+    assert!(start().is_none());
+    assert_eq!(
+        meetings
+            .begin_chapters(&row.id, 0, meetings.content_epoch())
+            .unwrap()
+            .run_using(|_, _| panic!("stale revision")),
+        Err(Error::Changed)
+    );
+    let removed = meetings
+        .begin_chapters(&row.id, 1, meetings.content_epoch())
+        .unwrap();
+    assert!(meetings.delete(&row.id));
+    assert_eq!(
+        removed.run_using(|_, _| panic!("deleted")),
+        Err(Error::Changed)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn expired_outline_never_sends_even_a_single_turn_to_the_model() {
+    let root = temp_root("chapter-expiry");
+    let (m, store) = coordinator(&root, true);
+    m.set_enabled(true);
+    let row = finished_row_for(&manifest(
+        "expired",
+        library::cutoff(wall_now_ms()) - 1000,
+        32_000,
+    ));
+    store
+        .insert_meeting(&row, &[turn(Source::Microphone, 0, 16_000, "private")])
+        .unwrap();
+    m.select(Some(row.id.clone()));
+    let job = m.begin_chapters(&row.id, 0, m.content_epoch()).unwrap();
+    assert_eq!(
+        job.run_using(|_, _| panic!("expired")),
+        Err(chapters::Error::Changed)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -26,6 +26,7 @@ pub struct Library {
     results: Results,
     pub full: bool,
     pub(super) show_capture_details: bool,
+    pub(super) chapters: Option<super::chapters::Preview>,
     pub(super) handoff: super::handoff::Handoff,
     pub(super) marker_editor: super::markers::Editor,
     pub(super) removal: super::removal::Selection,
@@ -50,8 +51,13 @@ impl Library {
         self.handoff.clear();
     }
 
+    pub(crate) fn clear_chapters(&mut self) {
+        self.chapters = None;
+    }
+
     pub fn clear_private_forms(&mut self) {
         self.jump = None;
+        self.clear_chapters();
         self.clear_handoff();
         self.marker_editor.clear();
         self.removal = Default::default();
@@ -218,6 +224,7 @@ impl Main {
             return;
         };
         if self.tab() != crate::main_window::Tab::Meetings
+            || self.private_editor_open()
             || self.meeting_records_hidden
             || self.imports.active
             || self.pending_meeting_removal

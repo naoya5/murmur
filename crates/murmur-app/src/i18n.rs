@@ -529,6 +529,46 @@ pub struct MeetingsText {
     pub retry_wrong_state: &'static str,
 }
 
+/// An ephemeral topic outline for a saved meeting.
+pub struct ChapterText {
+    pub title: &'static str,
+    pub create: &'static str,
+    pub about: &'static str,
+    pub working: &'static str,
+    pub review: &'static str,
+    pub failed: &'static str,
+    pub too_long: &'static str,
+    pub close: &'static str,
+}
+
+impl Strings {
+    pub fn chapters(&self) -> ChapterText {
+        if self.locale.tight() {
+            ChapterText {
+                title: "話題別の目次",
+                create: "目次を作る",
+                about: "このMacで発言の冒頭を読み、話題の区切りを提案します。目次は保存・共有されません。",
+                working: "このMacで話題の区切りを確認中…",
+                review: "見出しは区切りの発言からの抜粋です。区切りが正しいか、時刻を押して原文で確認できます。",
+                failed: "目次を作れませんでした。録音・他の処理が終了していることとモデルを確認して、もう一度お試しください。",
+                too_long: "この会議の発言数は目次の上限を超えています。一部だけの目次は表示しません。",
+                close: "目次を閉じる",
+            }
+        } else {
+            ChapterText {
+                title: "Topic chapters",
+                create: "Create outline",
+                about: "Suggest topics on this Mac from the openings of saved turns. This preview is not saved or shared.",
+                working: "Finding topic changes on this Mac…",
+                review: "Headings quote the opening turn. Select a time to check the suggested boundary in context.",
+                failed: "Could not create the outline. Check the model and finish recording or other analysis before retrying.",
+                too_long: "This meeting exceeds the outline’s turn limit. No partial outline is shown.",
+                close: "Close outline",
+            }
+        }
+    }
+}
+
 /// Local, optional meeting notes. The labels describe suggestions, not assigned tasks.
 pub struct NotesText {
     pub title: &'static str,

@@ -317,6 +317,8 @@ runs when you enable Meetings or launch with it on: unfinished audio older than 
 completed transcripts past the selected period are removed. In **Settings → Recording**, choose 1, 3, 7 (default), or 30 days from capture start. Review the additional meetings that would expire before saving. Extending cannot restore expired transcripts. Imports remain at 7 days and exported files are not removed. Use the CLI/MCP helper from this version: older helpers return no meetings after migration. Turning Meetings off pauses cleanup; it does not
 erase your recordings.
 
+In Meetings, select a completed recording and choose **Topic chapters → Create outline**. With the local cleanup model installed, Murmur suggests time ranges from turn openings. Select a time to jump to the original turn. This temporary outline is not saved, copied or shared. No recording starts.
+
 Open a finished meeting to save the full transcript as Markdown, SRT or WebVTT, even when
 search shows only matching lines. Subtitles use recognition-window times, not word timings.
 Choose a new filename. Saved copies do not expire with the meeting and may sync with your folder.

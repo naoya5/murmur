@@ -922,6 +922,7 @@ impl Main {
         {
             return false;
         }
+        self.library.clear_chapters();
         self.close_imports();
         self.confirm = None;
         self.toasts.clear();
@@ -1033,6 +1034,7 @@ impl Main {
         {
             return;
         }
+        self.library.clear_chapters();
         self.close_imports();
         self.confirm = None;
         self.toasts.clear();
@@ -1315,6 +1317,7 @@ impl Main {
     /// Returns to Home when the open screen is no longer in the sidebar.
     pub fn keep_tab_reachable(&mut self) {
         if self.tab() == Tab::Meetings && !self.shows_meetings_tab() {
+            self.library.clear_chapters();
             self.meeting_records_hidden = false;
             self.close_imports();
             self.tab = Tab::Home;

@@ -38,7 +38,14 @@ impl From<RefineError> for Failure {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Notes,
+    Chapters,
+}
+
 pub(super) struct Attempt {
+    purpose: Purpose,
     id: String,
     cancel: CancelToken,
     error: Option<Failure>,
@@ -60,6 +67,7 @@ impl Meetings {
     pub(super) fn notes_status(&self, id: &str, turns: &[TurnRow]) -> Status {
         if let Some(attempt) = &self.lock().notes
             && attempt.id == id
+            && attempt.purpose == Purpose::Notes
         {
             return attempt.error.map_or(Status::Running, Status::Failed);
         }
@@ -73,29 +81,36 @@ impl Meetings {
     /// Reserve on the event thread before dispatching the blocking job. A double click
     /// can never start two classifiers; selecting another meeting cancels the first one.
     pub fn begin_notes(self: &Arc<Self>, id: &str) -> Option<Job> {
+        let cancel = self.reserve_model(id, Purpose::Notes)?;
+        Some(Job {
+            meetings: self.clone(),
+            id: id.to_owned(),
+            cancel,
+        })
+    }
+
+    pub(super) fn reserve_model(&self, id: &str, purpose: Purpose) -> Option<CancelToken> {
         let mut inner = self.lock();
         if !inner.enabled
+            || (purpose == Purpose::Chapters && (inner.imports.busy() || inner.scanning))
             || !inner.supported
             || inner.selected.as_deref() != Some(id)
             || !matches!(inner.machine.state(), State::Idle | State::Interrupted)
             || inner
                 .notes
                 .as_ref()
-                .is_some_and(|attempt| attempt.error.is_none())
+                .is_some_and(|attempt| attempt.error.is_none() && !attempt.cancel.is_cancelled())
         {
             return None;
         }
         let cancel = CancelToken::new();
         inner.notes = Some(Attempt {
+            purpose,
             id: id.to_owned(),
             cancel: cancel.clone(),
             error: None,
         });
-        Some(Job {
-            meetings: self.clone(),
-            id: id.to_owned(),
-            cancel,
-        })
+        Some(cancel)
     }
 }
 

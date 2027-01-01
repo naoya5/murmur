@@ -23,6 +23,7 @@ mod library;
 pub use crate::adapters::store::RetentionPreview;
 pub use crate::meeting_scratch::MAX_MARKERS;
 pub use library::{ExportError, ExportFormat, MatchLocation, SearchHit};
+pub mod chapters;
 pub mod notes;
 
 use std::ops::Range;
