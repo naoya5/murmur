@@ -45,7 +45,7 @@ CLI. OS swap/crash handling and shell history are outside that guarantee.
 
 Ctrl-C cancels the owned decoder/recognition job. Decoder waiting is bounded
 and no other process is signalled by name. Native/VFS scheduling cannot be
-hard-bounded. Output I/O failure can leave a partial write after recognition.
+hard-bounded. Interruption or an output I/O failure during delivery can leave a partial write after recognition.
 
 ## Opt-in real-model validation
 

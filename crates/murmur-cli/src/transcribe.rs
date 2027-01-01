@@ -7,6 +7,9 @@ use std::process::ExitCode;
 
 use murmur_core::{Language, catalog};
 
+#[cfg(target_os = "macos")]
+mod delivery;
+
 const HELP: &str = "murmur transcribe <file> [--language ja|en] [--model <catalog-id>]
 Transcribe one local WAV (PCM) or M4A (AAC-LC/ALAC) to stdout; maximum one hour.
 Japanese is the default. Only installed recognition and Silero VAD models are used.
@@ -99,24 +102,9 @@ fn run(input: Input) -> Result<(), Failure> {
 #[cfg(target_os = "macos")]
 fn run(input: Input) -> Result<(), Failure> {
     use murmur_runtime::meetings::{FileTranscription, ImportError as E};
-    use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::{Duration, Instant};
 
-    static SIGNAL: AtomicI32 = AtomicI32::new(0);
-    extern "C" fn stop(signal: i32) {
-        SIGNAL.store(signal, Ordering::Relaxed);
-    }
-    // This standalone invocation owns these dispositions until it exits. The
-    // signal handler must never allocate, lock, kill a PID or call the engine.
-    for signal in [libc::SIGINT, libc::SIGTERM] {
-        let mut a: libc::sigaction = unsafe { std::mem::zeroed() };
-        a.sa_sigaction = stop as *const () as usize;
-        if unsafe { libc::sigemptyset(&mut a.sa_mask) } != 0
-            || unsafe { libc::sigaction(signal, &a, std::ptr::null_mut()) } != 0
-        {
-            return Err((1, "Could not initialize cancellation."));
-        }
-    }
+    delivery::handle_job_signals()?;
     let path = std::path::absolute(input.file).map_err(|_| (1, "File unavailable."))?;
     let dir = super::store::data_dir()
         .ok_or((3, "Local model folder unavailable."))?
@@ -131,13 +119,11 @@ fn run(input: Input) -> Result<(), Failure> {
         })
         .map_err(|_| (1, "Could not start local transcription."))?;
     let start = Instant::now();
-    let interrupted = || match SIGNAL.load(Ordering::Relaxed) {
-        libc::SIGINT => Some((130, "File transcription interrupted.")),
-        libc::SIGTERM => Some((143, "File transcription terminated.")),
-        _ if start.elapsed() >= Duration::from_secs(7200) => {
-            Some((1, "File transcription timed out."))
-        }
-        _ => None,
+    let interrupted = || {
+        delivery::pending().or_else(|| {
+            (start.elapsed() >= Duration::from_secs(7200))
+                .then_some((1, "File transcription timed out."))
+        })
     };
     let turns = loop {
         if let Some(reason) = interrupted() {
@@ -169,9 +155,5 @@ fn run(input: Input) -> Result<(), Failure> {
         E::Timeout => (1, "Local transcription timed out."),
         _ => (1, "Local transcription failed."),
     })?;
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    for turn in turns {
-        writeln!(out, "{turn}").map_err(|_| (1, "Could not write transcript."))?;
-    }
-    out.flush().map_err(|_| (1, "Could not write transcript."))
+    delivery::publish(turns)
 }
