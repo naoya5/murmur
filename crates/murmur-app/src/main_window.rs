@@ -1034,12 +1034,13 @@ impl Main {
         {
             return;
         }
+        // Retire the entire previous surface (including exiting transcript text)
+        // in this transaction, before opening the unrelated history picker.
+        tx.settle();
         self.library.clear_chapters();
         self.close_imports();
         self.confirm = None;
         self.toasts.clear();
-        // Replace the entire previous shell, including any already-exiting private content.
-        tx.settle();
         self.quick_history.begin();
         self.quick_history.return_to_other_app = !self.main_window_focused;
         self.sync_meeting_edge();

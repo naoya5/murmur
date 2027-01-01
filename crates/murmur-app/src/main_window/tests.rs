@@ -4526,12 +4526,9 @@ fn quick_history_interrupts_a_pending_outline_and_never_restores_its_private_res
     screen.press("nav-meetings");
     screen.press("meetings-row-0");
     let epoch = screen.rt.state.meetings().unwrap().content_epoch();
-    let late = screen
-        .rt
-        .state
-        .library
-        .fixture_pending_outline(id, 0, epoch);
-    screen.rt.frame(0.);
+    let mut delayed = None;
+    screen.update(|m| delayed = Some(m.library.fixture_pending_outline(id, 0, epoch)));
+    let late = delayed.unwrap();
     assert!(screen.has("chapters-cancel"));
     screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
