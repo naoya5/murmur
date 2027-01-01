@@ -1119,6 +1119,7 @@ fn explicit_mic_mute_resume_acks_closure_and_excludes_pcm_with_absolute_clock() 
             Box::new(|_| {}),
             Arc::clone(&dictation),
             CancelToken::new(),
+            None,
         )
         .unwrap();
         wait_until(|| recorder.first_callback_micros().is_some());

@@ -111,6 +111,12 @@ const ENTRIES: &[Entry] = &[
     ),
     entry!(
         Recording,
+        "settings-backup-microphone",
+        backup_microphone,
+        "input backup microphone 予備マイク"
+    ),
+    entry!(
+        Recording,
         "settings-language",
         language,
         "speech language 音声認識"

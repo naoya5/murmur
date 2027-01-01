@@ -494,7 +494,7 @@ fn apply(
         // Read when the hotkey is pressed (controller translate / hotkeys callback).
         SettingKey::RecordMode => Ok(()),
         // Read when the next recording opens the microphone (controller::start_capture).
-        SettingKey::Microphone => Ok(()),
+        SettingKey::Microphone | SettingKey::BackupMicrophone => Ok(()),
         // Read at delivery (controller::deliver).
         SettingKey::AutoPaste | SettingKey::RestoreClipboard => Ok(()),
         // Read when the text is formatted (controller::on_inferred, history::retry).

@@ -32,12 +32,10 @@ use crate::ui::{self, Confirm, Recorded};
 use crate::updater;
 
 mod completed_retention;
+mod microphone;
 mod modes;
 mod profiles;
 pub(crate) mod search;
-
-/// The value the microphone dropdown uses for "follow the system".
-const SYSTEM_DEFAULT: &str = "__system_default__";
 
 /// The idle minutes the "unload the model" dropdown offers.
 const UNLOAD_MINUTES: [u32; 4] = [5, 15, 30, 60];
@@ -109,6 +107,8 @@ pub struct State {
     profile_style: murmur_core::settings::DictationStyle,
     /// The input devices, read on the first look at the Recording tab.
     devices: OnceLock<Vec<InputDevice>>,
+    #[cfg(test)]
+    pub(crate) device_fixture: Option<Vec<InputDevice>>,
     modes: modes::Editor,
     completed_retention: completed_retention::Editor,
 }
@@ -125,6 +125,8 @@ impl Default for State {
             search: search::Search::default(),
             profile_style: Default::default(),
             devices: OnceLock::new(),
+            #[cfg(test)]
+            device_fixture: None,
             modes: Default::default(),
             completed_retention: Default::default(),
         }
@@ -149,11 +151,18 @@ impl State {
             self.invalidate_profile_pick();
             self.clear_retention_preview();
             self.tab = tab;
+            if tab == SettingsTab::Recording {
+                self.devices.take();
+            }
         }
     }
 
     /// The input devices, enumerated once.
     pub fn devices(&self) -> &[InputDevice] {
+        #[cfg(test)]
+        if let Some(devices) = &self.device_fixture {
+            return devices;
+        }
         self.devices.get_or_init(audio::input_devices)
     }
 }
@@ -510,52 +519,7 @@ fn recording(main: &Main, t: Tokens) -> El {
             },
         ),
     ));
-    let mut microphone = vec![(
-        SYSTEM_DEFAULT.to_owned(),
-        s.settings.system_default.to_owned(),
-    )];
-    for device in main.settings_ui.devices() {
-        microphone.push((device.name.clone(), device.name.clone()));
-    }
-    let values: Vec<String> = microphone.iter().map(|(value, _)| value.clone()).collect();
-    let selected = match &settings.microphone {
-        Some(name) => microphone
-            .iter()
-            .position(|(value, _)| value == name)
-            .unwrap_or(0),
-        None => 0,
-    };
-    rows.push(row_plain(
-        t,
-        Some(ui::Icon::Mic),
-        "settings-microphone",
-        s.settings.microphone,
-        None,
-        ui::select(
-            t,
-            "settings-microphone-dropdown".to_owned(),
-            s.settings.microphone,
-            &microphone,
-            selected,
-            main.settings_ui.open == Some("settings-microphone"),
-            false,
-            |main: &mut Main| {
-                main.settings_ui.open = if main.settings_ui.open == Some("settings-microphone") {
-                    None
-                } else {
-                    Some("settings-microphone")
-                };
-            },
-            move |main: &mut Main, index: usize| {
-                main.settings_ui.open = None;
-                let chosen = match values.get(index) {
-                    Some(value) if value != SYSTEM_DEFAULT => Some(value.clone()),
-                    _ => None,
-                };
-                main.save(move |settings| settings.microphone = chosen);
-            },
-        ),
-    ));
+    rows.extend(microphone::rows(main, t));
     let language_labels = [s.common.japanese, s.common.english];
     let language_index = match settings.language {
         Language::Ja => 0,

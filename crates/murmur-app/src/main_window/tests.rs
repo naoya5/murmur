@@ -945,6 +945,52 @@ fn settings_renders_in_both_languages_and_a_toggle_saves() {
     assert!(screen.has("settings-refine-lists"), "and its plans appear");
 }
 
+#[test]
+fn recording_screen_pins_backup_uids_and_changing_primary_withdraws_them() {
+    use murmur_runtime::adapters::audio::InputDevice;
+    let settings = Settings {
+        onboarding_completed: true,
+        microphone: Some("USB".into()),
+        ui_language: UiLanguage::En,
+        ..Default::default()
+    };
+    let mut screen = Screen::sized("backup-mic-settings", settings, &[], (1100.0, 1800.0));
+    screen.update(|m| {
+        m.settings_ui.device_fixture = Some(vec![
+            InputDevice {
+                name: "USB".into(),
+                is_default: false,
+                route_id: Some("usb-1".into()),
+            },
+            InputDevice {
+                name: "Internal".into(),
+                is_default: true,
+                route_id: Some("built-in".into()),
+            },
+            InputDevice {
+                name: "Ambiguous".into(),
+                is_default: false,
+                route_id: None,
+            },
+        ])
+    });
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("settings-backup-microphone-dropdown-trigger");
+    assert!(!screen.has("option-2")); // only the distinct, identifiable backup is offered
+    screen.press("option-1");
+    let stored = screen.services.settings();
+    let pair = stored.backup_microphone.as_ref().unwrap();
+    assert_eq!((&*pair.primary_id, &*pair.backup_id), ("usb-1", "built-in"));
+    screen.update(|m| m.settings_ui.device_fixture = Some(vec![]));
+    assert!(screen.text().contains("USB (Unavailable)"));
+    assert!(screen.text().contains("Internal (Unavailable)"));
+    screen.press("settings-microphone-dropdown-trigger");
+    screen.press("option-0"); // explicitly follow the system; the old pair is revoked
+    assert!(screen.services.settings().backup_microphone.is_none());
+    assert!(screen.services.settings().microphone.is_none());
+}
+
 mod named_modes;
 
 #[test]
