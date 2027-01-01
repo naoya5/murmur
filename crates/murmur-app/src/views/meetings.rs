@@ -59,6 +59,9 @@ pub fn view(main: &Main, t: Tokens) -> El {
     }
     let mut screen = col()
         .key("screen-meetings")
+        // An expired selection can retire either its detail or this whole screen on a stale refresh.
+        .instant_changes()
+        .transition(rune::Transition::none())
         .w_full()
         .grow(1.0)
         .min_h(0.0)

@@ -145,6 +145,8 @@ pub(crate) fn view(main: &Main, t: Tokens, draft: &Draft) -> El {
                 )),
         );
     el().key("development-prompt-surface")
+        .instant_changes()
+        .transition(rune::Transition::none())
         .w_full()
         .h_full()
         .padding(space::S3)

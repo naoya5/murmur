@@ -3146,7 +3146,7 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
         (720.0, 480.0),
     );
     screen.services.store().insert(&inputs[3]).unwrap();
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(!screen.has("quick-history-picker"));
     let enabled = Settings {
         quick_history_enabled: true,
@@ -3158,13 +3158,13 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
     let idle = pill.clone();
     pill.view = murmur_core::session::PillView::Delivering;
     screen.services.set_pill_state(pill);
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(
         !screen.has("quick-history-picker"),
         "do not divert an in-flight paste"
     );
     screen.services.set_pill_state(idle);
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.has("nav-history"), "do not expose the prior screen");
     assert!(screen.text().contains("processed fixture"));
@@ -3179,7 +3179,7 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
     screen.key(Key::Escape);
     screen.settle();
     assert!(!screen.has("quick-history-picker"));
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     screen.update(|main| main.apply_published_settings(&settings));
     assert!(!screen.has("quick-history-picker"));
@@ -3205,7 +3205,7 @@ fn quick_history_searches_older_originals_and_respects_date_deletion_and_keyboar
         ..row("newer", 1800, "newer processed")
     });
     let mut screen = Screen::sized("searchable-picker", settings, &inputs, (720.0, 480.0));
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(!screen.text().contains("older processed"));
     screen.press("quick-history-next");
     assert!(screen.text().contains("older processed"));
@@ -3392,7 +3392,7 @@ fn private_meeting_return_supersedes_the_quick_history_picker() {
     screen.update(|main| main.apply_published_settings(&settings));
     screen.press("nav-meetings");
     assert!(screen.rt.state.showing_meetings());
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.rt.state.showing_meetings());
     screen.update_tx(Main::open_private_meetings);
@@ -3955,9 +3955,9 @@ fn real_import_rune_wav_m4a_consent_error_cancellation_and_delete() {
         let mut settings = (*screen.services.settings()).clone();
         settings.quick_history_enabled = true;
         screen.services.replace_settings(settings.clone());
-        screen.update(|main| {
+        screen.update_tx(|main, tx| {
             main.apply_published_settings(&settings);
-            main.load_quick_history();
+            main.load_quick_history(tx);
         });
         screen.settle();
         assert!(screen.has("quick-history-picker"));
@@ -4163,6 +4163,94 @@ fn import_library_pages_allow_older_record_read_and_delete() {
             .len(),
         50
     );
+}
+
+#[test]
+fn quick_history_replaces_a_meeting_or_a_closed_prompt_on_the_first_frame() {
+    for from_meeting in [true, false] {
+        let mut screen = meetings_screen("private-editor-switch", true, false, SIZE);
+        let settings = Settings {
+            quick_history_enabled: true,
+            ..(*screen.services.settings()).clone()
+        };
+        screen.services.replace_settings(settings.clone());
+        screen.update(|main| main.apply_published_settings(&settings));
+        if from_meeting {
+            seed_meeting(&screen, 2);
+            screen.press("nav-meetings");
+            screen.press("meetings-row-0");
+            assert!(screen.text().contains("the local side"));
+        } else {
+            screen.update_tx(|main, tx| {
+                assert!(main.load_development_prompt(
+                    "private original fixture".into(),
+                    Language::En,
+                    tx,
+                    false
+                ));
+            });
+            screen.press("development-prompt-field-0");
+            screen.rt.ime(Ime::Commit("private edited fixture".into()));
+            screen.settle();
+            assert!(screen.text().contains("private original fixture"));
+            assert_eq!(
+                screen.rt.state.development_prompt_field(0).text,
+                "private edited fixture"
+            );
+        }
+        if !from_meeting {
+            screen.update(Main::close_development_prompt);
+            let dismissed = screen.text();
+            assert!(!dismissed.contains("private original fixture"));
+            assert!(!dismissed.contains("private edited fixture"));
+        }
+        screen.update_tx(Main::load_quick_history);
+        assert!(screen.has("quick-history-picker"));
+        let first = screen.text();
+        assert!(
+            !first.contains("the local side"),
+            "meeting transcript must not exit into picker"
+        );
+        assert!(
+            !first.contains("private original fixture"),
+            "original must not exit into picker"
+        );
+        assert!(
+            !first.contains("private edited fixture"),
+            "edit must not exit into picker"
+        );
+    }
+}
+
+#[test]
+fn settings_find_does_not_steal_a_development_draft_or_discard_a_retention_preview() {
+    let mut screen = meetings_screen("settings-behind-draft", true, false, (1100., 2000.));
+    let id = seed_meeting(&screen, 2 * 24 * 60);
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("segment-1 day");
+    assert!(screen.has("meeting-retention-preview"));
+    screen.update_tx(|main, tx| {
+        assert!(main.load_development_prompt("fixture".into(), Language::En, tx, false));
+    });
+    screen.press("development-prompt-field-0");
+    screen.rt.key(KeyEvent {
+        key: Key::Command('k'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    screen.settle();
+    screen.rt.ime(Ime::Commit("focused".into()));
+    screen.rt.frame(0.);
+    assert_eq!(screen.rt.state.development_prompt_field(0).text, "focused");
+    screen.key(Key::Escape);
+    screen.settle();
+    assert!(!screen.has("development-prompt-picker"));
+    assert!(!screen.has("settings-search-input"));
+    assert!(screen.has("meeting-retention-confirm"));
+    assert!(screen.services.store().meeting(&id).unwrap().is_some());
 }
 
 #[test]

@@ -866,6 +866,10 @@ impl Main {
         apply(self, value);
     }
 
+    pub(crate) fn private_editor_open(&self) -> bool {
+        self.development_prompt.is_some() || self.quick_history.open
+    }
+
     pub(crate) fn open_development_prompt(
         &mut self,
         original: String,
@@ -889,8 +893,7 @@ impl Main {
     ) -> bool {
         // Do not replace a draft that the user has been editing.
         if secure
-            || self.development_prompt.is_some()
-            || self.quick_history.open
+            || self.private_editor_open()
             || !self.settings().onboarding_completed
             || original.trim().is_empty()
         {
@@ -984,14 +987,14 @@ impl Main {
         }
     }
 
-    pub(crate) fn open_quick_history(&mut self) {
+    pub(crate) fn open_quick_history(&mut self, tx: &mut rune::Tx) {
         if self.quick_history.open || murmur_runtime::platform::macos::secure_input_enabled() {
             return;
         }
-        self.load_quick_history();
+        self.load_quick_history(tx);
     }
 
-    fn load_quick_history(&mut self) {
+    fn load_quick_history(&mut self, tx: &mut rune::Tx) {
         let Some(services) = self.services.clone() else {
             return;
         };
@@ -1010,6 +1013,8 @@ impl Main {
         self.close_imports();
         self.confirm = None;
         self.toasts.clear();
+        // Replace the entire previous shell, including any already-exiting private content.
+        tx.settle();
         self.quick_history.begin();
         self.quick_history.return_to_other_app = !self.main_window_focused;
         self.sync_meeting_edge();
@@ -1307,7 +1312,7 @@ impl Main {
     }
 
     fn showing_meetings(&self) -> bool {
-        self.tab() == Tab::Meetings && !self.quick_history.open && self.development_prompt.is_none()
+        self.tab() == Tab::Meetings && !self.private_editor_open()
     }
 
     fn sync_meeting_edge(&mut self) {

@@ -422,7 +422,7 @@ fn close(main: &mut Main, tx: &mut Tx) {
 
 pub(crate) fn shortcut(main: &mut Main, event: &KeyEvent, tx: &mut Tx) -> bool {
     if main.tab() != Tab::Settings
-        || main.quick_history.open
+        || main.private_editor_open()
         || !main.settings().onboarding_completed
         || main.confirm().is_some()
         || main.settings_ui.listening.is_some()
