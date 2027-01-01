@@ -408,3 +408,19 @@ and on request the DMG and the updater tarball. No Tauri CLI and no Node are inv
   (`SOT: design-tokens`, `crates/murmur-app/src/theme.rs`) and the UI strings (`SOT: ui-strings`,
   `crates/murmur-app/src/i18n.rs`) are now the only copies; they were ported value for value from
   `src/styles.css` and `src/i18n.ts`.
+
+### Topic outline (saved Meetings UI only)
+
+**Create outline** explicitly runs the existing local cleanup model on a finished or partial
+captured meeting, never on a live session or imported file. It reads short opening excerpts
+from up to 512 turns, six per call with one preceding turn for context. The response must
+classify every numbered row as continuing or starting a topic. All-or-nothing validation
+rejects truncated, missing, or unexpected output. The UI uses a literal excerpt of the first
+turn as each heading, its stable ID for the jump, and real turn offsets for the chapter span.
+Topic boundaries are suggestions, not a summary of everything said.
+
+The outline is kept as references in the current view only. Leaving the library, switching
+meetings, hiding recordings, editing utterances or starting another recording invalidates the
+preview or cancels its job. Publication rechecks selection, content revision and retention.
+No database migration, CLI/MCP access, clipboard, export, model download or live processing
+is added; existing decision/action/question notes are independent.

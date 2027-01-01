@@ -3824,3 +3824,115 @@ fn import_library_pages_allow_older_record_read_and_delete() {
         50
     );
 }
+
+#[test]
+fn topic_outline_jumps_to_a_filtered_source_turn_and_disappears_on_private_reopen() {
+    use murmur_core::meeting_chapters::Chapter;
+    use murmur_core::meetings::{TurnId, frame_at};
+    let mut screen = meetings_screen("chapters-jump", true, true, (980., 740.));
+    let id = seed_meeting(&screen, 5);
+    let store = screen.services.store();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let seed = store.meeting_turns(&id).unwrap().remove(0);
+    let turns: Vec<_> = (0..24)
+        .map(|i| murmur_runtime::adapters::store::TurnRow {
+            ordinal: TurnId(i),
+            start_frame: frame_at(u64::from(i) * 2000),
+            end_frame: frame_at(u64::from(i) * 2000 + 900),
+            text: match i {
+                0 => "設計の議題。".into(),
+                20 => "予算を確認。".into(),
+                _ => format!("発言 {i}"),
+            },
+            ..seed.clone()
+        })
+        .collect();
+    store.delete_meeting(&id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
+    screen.press("nav-meetings");
+    screen.press("meetings-search");
+    screen.rt.ime(Ime::Commit("設計".into()));
+    screen.key(Key::Enter);
+    screen.settle();
+    screen.press("meetings-row-0");
+    assert!(screen.has("chapters-models"));
+    assert!(!screen.has("chapters-at-20"));
+    screen.update(move |m| {
+        let epoch = m.meetings().unwrap().content_epoch();
+        m.library.fixture_outline(
+            id.clone(),
+            0,
+            epoch,
+            vec![
+                Chapter {
+                    turn: TurnId(0),
+                    title: 0..turns[0].text.len(),
+                    start_ms: 0,
+                    end_ms: 40_000,
+                },
+                Chapter {
+                    turn: TurnId(20),
+                    title: 0..turns[20].text.len(),
+                    start_ms: 40_000,
+                    end_ms: 60_000,
+                },
+            ],
+        );
+    });
+    screen.settle();
+    assert!(!screen.has("meetings-turn-20"));
+    screen.press("chapters-at-20");
+    let visible = screen
+        .rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("meetings-turn-20"))
+        .unwrap()
+        .visible;
+    assert!(visible[3] > 0., "{visible:?}");
+    screen.update_tx(Main::open_private_meetings);
+    assert!(!screen.has("chapters-at-20"));
+    assert!(!screen.text().contains("予算を確認"));
+    screen.press("meeting-show-recordings");
+    assert!(!screen.has("chapters-at-20"));
+}
+
+/// Optional local-model acceptance on synthetic text only, with the existing sidecar
+/// and a read-only test fixture. A model change that stops obeying the protocol is a failure.
+#[test]
+#[ignore = "requires MURMUR_TEST_VERIFIED_MODELS and the bundled murmur-llm"]
+fn topic_chapters_with_models_generate_from_the_completed_meeting_screen() {
+    let mut screen = meetings_screen("chapters-real-model", true, true, (980., 1000.));
+    let source = std::path::PathBuf::from(std::env::var_os("MURMUR_TEST_VERIFIED_MODELS").unwrap());
+    let model = murmur_core::catalog::refine_model(RefineKind::Clean);
+    for file in [model.file.to_owned(), format!("{}.verified", model.file)] {
+        std::os::unix::fs::symlink(
+            source.join(&file),
+            screen.services.paths().models.join(&file),
+        )
+        .unwrap();
+    }
+    let id = seed_meeting(&screen, 3);
+    let store = screen.services.store();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let mut turns = store.meeting_turns(&id).unwrap();
+    turns[0].text = "交通費の予算について確認します。".into();
+    turns[1].text = "次に製品の発売日を考えましょう。".into();
+    store.delete_meeting(&id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
+    screen.services.meetings().unwrap().reload();
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    screen.press("chapters-create");
+    assert!(screen.has("chapters-at-0"));
+    assert!(
+        screen.has("chapters-at-1"),
+        "expected the explicit change from budget to release date"
+    );
+    screen.press("chapters-at-1");
+    assert!(screen.rt.state.library.full);
+    screen.press("chapters-close");
+    assert!(!screen.has("chapters-at-0"));
+    assert_eq!(store.meeting_turns(&id).unwrap(), turns);
+    assert!(screen.has("notes-create")); // never creates or replaces the saved notes
+}

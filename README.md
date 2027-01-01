@@ -274,6 +274,8 @@ runs when you enable Meetings or launch with it on: unfinished audio older than 
 transcripts older than 7 days are removed. Turning Meetings off pauses cleanup; it does not
 erase your recordings.
 
+In Meetings, select a completed recording and choose **Topic chapters → Create outline**. With the local cleanup model installed, Murmur suggests time ranges from turn openings. Select a time to jump to the original turn. This temporary outline is not saved, copied or shared. No recording starts.
+
 Open a finished meeting to save the full transcript as Markdown, SRT or WebVTT, even when
 search shows only matching lines. Subtitles use recognition-window times, not word timings.
 Choose a new filename. Saved copies do not expire with the meeting and may sync with your folder.

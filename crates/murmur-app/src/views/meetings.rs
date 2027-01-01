@@ -20,6 +20,7 @@ mod notes;
 mod removal;
 mod tags;
 
+mod chapters;
 mod handoff;
 
 use murmur_core::meetings::Summary;
@@ -858,6 +859,7 @@ fn detail_pane(
                 .child(actions)
                 .child(active::review_memo(main, t, &id))
                 .child(markers::review(main, t, detail))
+                .child(chapters::panel(main, t, detail))
                 .child(if main.library.active() {
                     col()
                         .child(turns)
