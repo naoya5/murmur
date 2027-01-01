@@ -134,17 +134,60 @@ impl Recipe {
 /// intact. A plain lowercase word is indistinguishable from prose without backticks.
 fn preserves_literals(before: &str, after: &str) -> bool {
     fn atom(c: char) -> bool {
-        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '+' | '#' | '@')
+        c.is_ascii_alphanumeric()
+            || c.is_numeric()
+            || matches!(
+                c,
+                '_' | '-'
+                    | '.'
+                    | '/'
+                    | ':'
+                    | '+'
+                    | '#'
+                    | '@'
+                    | '%'
+                    | '％'
+                    | '$'
+                    | '¥'
+                    | '￥'
+                    | '€'
+                    | '−'
+                    | '－'
+                    | '＋'
+            )
     }
     fn protected(s: &str) -> impl Iterator<Item = &str> {
         s.split(|c| !atom(c))
-            .map(|x| x.trim_matches(['.', ':']))
+            .map(|x| x.trim_end_matches(['.', ':']))
             .filter(|x| {
                 x.bytes().skip(1).any(|b| b.is_ascii_uppercase())
-                    || x.bytes()
-                        .any(|b| b.is_ascii_digit() || b"_/-+#@".contains(&b))
-                    || x.contains(['.', ':'])
+                    || x.chars().any(char::is_numeric)
+                    || x.contains([
+                        '_', '/', '-', '+', '#', '@', '.', ':', '%', '％', '$', '¥', '￥', '€',
+                        '−', '－', '＋',
+                    ])
             })
+    }
+    // Grouping/decimal separators are data too: "1,200" must not become "1 200".
+    fn numbers(s: &str) -> impl Iterator<Item = &str> {
+        let mut iter = s.char_indices().peekable();
+        std::iter::from_fn(move || {
+            let (start, first) = iter.by_ref().find(|(_, c)| c.is_numeric())?;
+            let mut end = start + first.len_utf8();
+            while let Some(&(i, c)) = iter.peek() {
+                if c.is_numeric() {
+                    end = i + c.len_utf8();
+                    iter.next();
+                } else if matches!(c, '.' | ',' | '．' | '，' | '٫' | '٬' | '\u{2019}' | '\'')
+                    && iter.clone().nth(1).is_some_and(|(_, v)| v.is_numeric())
+                {
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            Some(&s[start..end])
+        })
     }
     fn code(s: &str) -> impl Iterator<Item = &str> {
         s.split('`').skip(1).step_by(2)
@@ -155,7 +198,9 @@ fn preserves_literals(before: &str, after: &str) -> bool {
     ) -> bool {
         a.into_iter().all(|v| b.any(|candidate| v == candidate))
     }
-    subsequence(protected(before), protected(after)) && subsequence(code(before), code(after))
+    subsequence(protected(before), protected(after))
+        && subsequence(numbers(before), numbers(after))
+        && subsequence(code(before), code(after))
 }
 
 fn sentence_lines(s: &str) -> String {
@@ -170,14 +215,23 @@ fn sentence_lines(s: &str) -> String {
         if in_code || !matches!(c, '.' | '?' | '!' | '。' | '？' | '！') {
             continue;
         }
-        // An ASCII period inside a number, URL or filename is not a sentence break.
-        if c.is_ascii() && !chars.peek().is_some_and(|c| c.is_whitespace()) {
-            continue;
-        }
-        if chars
-            .peek()
-            .is_some_and(|c| matches!(c, '。' | '？' | '！' | '.' | '?' | '!' | '」' | '』'))
+        // Consume the end punctuation and its closing quotes as one boundary. Leave
+        // ASCII periods inside numbers, identifiers and URLs alone.
+        let mut wide = !c.is_ascii();
+        while let Some(end) = chars.next_if(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？'))
         {
+            wide |= !end.is_ascii();
+            out.push(end);
+        }
+        while let Some(quote) = chars.next_if(|c| {
+            matches!(
+                c,
+                '」' | '』' | '”' | '’' | '"' | '\'' | ')' | '）' | ']' | '】'
+            )
+        }) {
+            out.push(quote);
+        }
+        if !wide && !chars.peek().is_some_and(|c| c.is_whitespace()) {
             continue;
         }
         while chars.peek().is_some_and(|c| matches!(c, ' ' | '\t')) {
@@ -356,6 +410,46 @@ mod tests {
         assert_eq!(
             sentence_lines("v0.4.1. next!\nもう一文。🙂"),
             "v0.4.1.\nnext!\nもう一文。\n🙂"
+        );
+    }
+
+    #[test]
+    fn scoped_replacements_preserve_numeric_spelling_and_unquoted_dotfiles() {
+        let rule = Recipe::try_from(vec![Step::Dictionary, Step::SentenceLines]).unwrap();
+        for (before, reading, wrong) in [
+            ("1,234", "1,234", "1 234"),
+            ("１２３", "１２３", "例"),
+            (".env", "env", "環境"),
+            ("２．５", "２．５", "２ ５"),
+            ("−３％", "−３％", "３"),
+        ] {
+            assert_eq!(
+                rule.run(
+                    before,
+                    Language::Ja,
+                    DictationStyle::Plain,
+                    &[entry(reading, wrong)]
+                ),
+                before
+            );
+        }
+        assert_eq!(
+            rule.run(
+                "「終了。」次の議題です。『質問！？』詳細。",
+                Language::Ja,
+                DictationStyle::Plain,
+                &[]
+            ),
+            "「終了。」\n次の議題です。\n『質問！？』\n詳細。"
+        );
+        assert_eq!(
+            rule.run(
+                "Done!” Next is v1.2.3.",
+                Language::En,
+                DictationStyle::Plain,
+                &[]
+            ),
+            "Done!”\nNext is v1.2.3."
         );
     }
 
