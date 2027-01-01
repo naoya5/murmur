@@ -26,6 +26,8 @@ pub type Host = Arc<dyn RuntimeHost>;
 /// What the pill shows after every step. The shell turns this into its own pill event.
 #[derive(Debug, Clone)]
 pub struct PillSnapshot {
+    pub using_backup: bool,
+    pub mic_interrupted: bool,
     pub view: PillView,
     pub language: Language,
     /// Present while the session has a model step (the pill shows "JA -> EN" for a translation).

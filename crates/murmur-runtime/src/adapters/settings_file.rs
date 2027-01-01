@@ -124,6 +124,7 @@ fn reset_invalid_fields(mut settings: Settings) -> Settings {
 fn reset_key(settings: &mut Settings, key: SettingKey) {
     let defaults = Settings::default();
     match key {
+        SettingKey::BackupMicrophone => settings.backup_microphone = None,
         SettingKey::Hotkey => settings.hotkey = defaults.hotkey,
         SettingKey::TypingWpmEn => settings.typing_wpm_en = defaults.typing_wpm_en,
         SettingKey::TypingCpmJa => settings.typing_cpm_ja = defaults.typing_cpm_ja,

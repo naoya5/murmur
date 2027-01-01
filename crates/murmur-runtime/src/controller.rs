@@ -201,6 +201,7 @@ impl Drop for CaptureAdmission {
 }
 
 struct PendingCapture {
+    backup: Option<audio::PinnedMics>,
     lease: Arc<MicLease>,
     cancel: CancelToken,
 }
@@ -218,6 +219,7 @@ struct SessionCtx {
     t_hotkey: Instant,
     t_stop: Option<Instant>,
     recorder: Option<Recorder>,
+    mic_interrupted: bool,
     /// Retain the existing session-wide reservation. The opening task and physical device owner
     /// also hold the same lease, so dropping this context cannot release an open stream.
     _lease: Option<Arc<MicLease>>,
@@ -417,6 +419,16 @@ impl Controller {
     fn translate(&mut self, msg: Msg) -> Option<Event> {
         match msg {
             Msg::Core(mut event) => {
+                if let Event::MicDisconnected { session } = &event
+                    && matches!(
+                        self.machine.view(self.now()),
+                        PillView::Recording { .. } | PillView::CancelPending { .. }
+                    )
+                    && self.machine.active_session() == Some(*session)
+                    && let Some(ctx) = self.sessions.get_mut(session)
+                {
+                    ctx.mic_interrupted = true;
+                }
                 if let Event::HotkeyDown { refine, .. } = &mut event {
                     let settings = self.services.settings();
                     self.language_override = Some(settings.language);
@@ -576,9 +588,13 @@ impl Controller {
                 if ctx.paused {
                     recorder.set_paused(true);
                 }
+                let show_backup = recorder.using_backup() && !ctx.stop_requested;
                 ctx.recorder = Some(recorder);
                 if ctx.stop_requested {
                     Self::stop_recorder(ctx, self.tx.clone(), session);
+                } else if show_backup {
+                    // CaptureOpened is not a machine transition. Publish the actual route now.
+                    self.publish();
                 }
                 None
             }
@@ -985,6 +1001,7 @@ impl Controller {
                 t_hotkey: Instant::now(),
                 t_stop: None,
                 recorder: None,
+                mic_interrupted: false,
                 _lease: lease,
                 capture_admission: CaptureAdmission(capture_cancel.clone()),
                 paused: false,
@@ -1028,6 +1045,21 @@ impl Controller {
         let tx = self.tx.clone();
         let host = self.host.clone();
         let device = settings.microphone.clone();
+        let backup = if holder == Holder::Dictation {
+            settings.backup_microphone.clone().map(|pair| {
+                let services = Arc::clone(&self.services);
+                audio::PinnedMics {
+                    pair,
+                    current: Box::new(move |expected| {
+                        let now = services.settings();
+                        now.backup_microphone.as_ref() == Some(expected)
+                            && expected.valid_for(now.microphone.as_deref())
+                    }),
+                }
+            })
+        } else {
+            None
+        };
         task::spawn(async move {
             let result = open_microphone(
                 host,
@@ -1037,6 +1069,7 @@ impl Controller {
                 spool_path,
                 tap,
                 PendingCapture {
+                    backup,
                     lease: owner_lease,
                     cancel: capture_cancel,
                 },
@@ -2173,7 +2206,15 @@ impl Controller {
                 screen_lost: self.machine.screen_lost(),
             }
         });
+        let capture = self
+            .machine
+            .active_session()
+            .and_then(|s| self.sessions.get(&s));
         let state = PillSnapshot {
+            using_backup: capture
+                .and_then(|c| c.recorder.as_ref())
+                .is_some_and(Recorder::using_backup),
+            mic_interrupted: capture.is_some_and(|c| c.mic_interrupted),
             view,
             language: self.last_language,
             refine: self.machine.active_refine(),
@@ -2259,8 +2300,9 @@ async fn open_microphone(
         return Err(CaptureError::DeviceError);
     }
     // The debug WAV device is a file, not the microphone: no permission is involved.
-    let wav_device =
-        cfg!(debug_assertions) && device.as_deref().is_some_and(|d| d.starts_with("wav:"));
+    let wav_device = cfg!(debug_assertions)
+        && owner.backup.is_none()
+        && device.as_deref().is_some_and(|d| d.starts_with("wav:"));
     let permission = match macos::microphone_permission() {
         _ if wav_device => Permission::Granted,
         Permission::NotDetermined => {
@@ -2290,10 +2332,11 @@ async fn open_microphone(
     };
     let open_cancel = owner.cancel.clone();
     let job = task::spawn_blocking(move || {
-        Recorder::start_with_lease(cfg, on_event, owner.lease, owner.cancel)
+        Recorder::start_with_lease(cfg, on_event, owner.lease, owner.cancel, owner.backup)
     });
     match tokio::time::timeout(OPEN_TIMEOUT + Duration::from_millis(500), job).await {
         Ok(Ok(Ok(recorder))) => Ok(recorder),
+        Ok(Ok(Err(AudioError::PermissionDenied))) => Err(CaptureError::PermissionDenied),
         Ok(Ok(Err(AudioError::NoDevice))) => Err(CaptureError::NoDevice),
         Ok(Ok(Err(AudioError::OpenTimeout))) | Err(_) => {
             // The blocking job may start late or still be in an OS call. Revoke its

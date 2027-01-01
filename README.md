@@ -161,6 +161,18 @@ English and alternate-language routing remain independent. See the
 
 ## Experimental features
 
+### Backup microphone for dictation
+
+In **Settings → Recording**, choose a named microphone, then a **Backup for dictation**.
+The backup is off by default. New ordinary dictations prefer the primary; when it is
+absent, the recording pill says **Backup mic**. Both devices are matched by local device
+ID, not interchangeable display names. If neither is available, capture does not start.
+Only **System default** follows macOS; an absent named input no longer silently opens it.
+A disconnect ends the recording and transcribes the audio captured so far. Start a new
+dictation to retry; reconnecting a device never starts another recording. Changing the
+primary clears the backup. This does not change Meetings, translations or annotations
+to the backup device.
+
 ### Custom dictation modes
 
 In **Settings → Output → Custom dictation modes**, choose **New mode**, name it (for example

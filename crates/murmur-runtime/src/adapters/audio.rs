@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use murmur_core::ports::CancelToken;
+use murmur_core::settings::BackupMicrophone;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
@@ -55,6 +56,13 @@ const LEVEL_CEIL_DB: f32 = -5.0;
 pub type PcmTap = Box<dyn Fn(&[f32]) + Send + Sync>;
 /// A borrowed tap, as the converter thread holds it.
 type TapRef<'a> = Option<&'a (dyn Fn(&[f32]) + Send + Sync)>;
+
+/// A recording-start snapshot plus a read-only check of current settings. The owner
+/// rechecks immediately before play and while running; it never substitutes a new pair.
+pub(crate) struct PinnedMics {
+    pub pair: BackupMicrophone,
+    pub current: Box<dyn Fn(&BackupMicrophone) -> bool + Send + Sync>,
+}
 
 pub struct AudioConfig {
     pub device: Option<String>,
@@ -93,10 +101,15 @@ impl std::fmt::Debug for CapturedAudio {
 pub struct InputDevice {
     pub name: String,
     pub is_default: bool,
+    /// None when two devices share this display name or the OS cannot identify it.
+    #[serde(skip)]
+    pub route_id: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
+    #[error("microphone permission is required")]
+    PermissionDenied,
     #[error("no audio input device")]
     NoDevice,
     #[error("opening the audio device timed out")]
@@ -123,6 +136,9 @@ struct Shared {
     stop_converter: AtomicBool,
     /// Set by the stream error callback (or never, for the WAV device).
     failed: AtomicBool,
+    pinned: AtomicBool,
+    pin_checked_ms: AtomicU64,
+    using_backup: AtomicBool,
     /// The PCM buffer was taken (`stop`, or a converter timeout): every later append is refused.
     /// Set under the `pcm` lock, so the converter reads it without locking.
     fenced: AtomicBool,
@@ -144,6 +160,9 @@ impl Shared {
             capture_cancel: CancelToken::new(),
             stop_converter: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            pinned: AtomicBool::new(false),
+            pin_checked_ms: AtomicU64::new(0),
+            using_backup: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
             first_callback_us: AtomicU64::new(u64::MAX),
             converter_wake: Mutex::new(()),
@@ -181,7 +200,7 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Opens the device (or the system default; falls back to default if the named one is gone) and starts.
+    /// Opens the selected device, or follows the system default only when selected.
     /// Returns within 3 s (`AudioError::OpenTimeout`). Does NOT check permissions (the controller does, G8).
     #[cfg(test)]
     fn start(
@@ -194,7 +213,7 @@ impl Recorder {
             None,
             CancelToken::new(),
             OPEN_TIMEOUT,
-            owner_main,
+            |name, shared, started, open| owner_main(name, None, shared, started, open),
         )
     }
 
@@ -205,8 +224,18 @@ impl Recorder {
         on_event: Box<dyn Fn(AudioEvent) + Send + Sync>,
         lease: Arc<MicLease>,
         cancel: CancelToken,
+        backup: Option<PinnedMics>,
     ) -> Result<Recorder, AudioError> {
-        Self::start_inner(cfg, on_event, Some(lease), cancel, OPEN_TIMEOUT, owner_main)
+        Self::start_inner(
+            cfg,
+            on_event,
+            Some(lease),
+            cancel,
+            OPEN_TIMEOUT,
+            move |name, shared, started, open| {
+                owner_main(name, backup.as_ref(), shared, started, open);
+            },
+        )
     }
 
     fn start_inner(
@@ -308,6 +337,10 @@ impl Recorder {
             converter_done,
             spool_path,
         })
+    }
+
+    pub(crate) fn using_backup(&self) -> bool {
+        self.shared.using_backup.load(Ordering::Acquire)
     }
 
     /// Paused audio is dropped (not in the PCM, not in the spool). The stream stays open.
@@ -419,11 +452,16 @@ pub fn input_devices() -> Vec<InputDevice> {
             continue;
         };
         let name = desc.name().to_owned();
-        if out.iter().any(|d| d.name == name) {
+        if let Some(other) = out.iter_mut().find(|d| d.name == name) {
+            other.route_id = None;
             continue;
         }
         let is_default = default_name.as_deref() == Some(name.as_str());
-        out.push(InputDevice { name, is_default });
+        out.push(InputDevice {
+            name,
+            is_default,
+            route_id: device.id().ok().map(|id| id.to_string()),
+        });
     }
     out
 }
@@ -452,6 +490,7 @@ fn cancelled_open() -> AudioError {
 
 fn owner_main(
     device: Option<String>,
+    backup: Option<&PinnedMics>,
     shared: &Arc<Shared>,
     started: Instant,
     open_tx: &mpsc::Sender<Result<Opened, AudioError>>,
@@ -461,11 +500,13 @@ fn owner_main(
         return;
     }
     #[cfg(debug_assertions)]
-    if let Some(path) = device.as_deref().and_then(|d| d.strip_prefix("wav:")) {
+    if backup.is_none()
+        && let Some(path) = device.as_deref().and_then(|d| d.strip_prefix("wav:"))
+    {
         wav_source_main(Path::new(path), shared, started, open_tx);
         return;
     }
-    match open_device(device.as_deref(), shared, started) {
+    match open_device(device.as_deref(), backup, shared, started) {
         Ok((stream, opened)) => {
             if shared.owner_stopped() {
                 let _ = open_tx.send(Err(cancelled_open()));
@@ -474,7 +515,25 @@ fn owner_main(
             if open_tx.send(Ok(opened)).is_err() {
                 return; // `start` gave up (timeout); drop the stream.
             }
-            park_until_stopped(shared);
+            if let Some(pin) = backup {
+                // Only an opted-in live capture polls permission. A long interruption (sleep
+                // or suspension) closes this stream; it never opens another one on wake.
+                while !shared.owner_stopped() && !shared.failed.load(Ordering::Acquire) {
+                    thread::park_timeout(Duration::from_millis(250));
+                    let now = wall_ms();
+                    if !pin_is_fresh(shared.pin_checked_ms.load(Ordering::Acquire), now)
+                        || !(pin.current)(&pin.pair)
+                        || crate::platform::macos::microphone_permission()
+                            != crate::platform::macos::Permission::Granted
+                    {
+                        shared.failed.store(true, Ordering::Release);
+                        break;
+                    }
+                    shared.pin_checked_ms.store(now, Ordering::Release);
+                }
+            } else {
+                park_until_stopped(shared);
+            }
             drop(stream);
         }
         Err(e) => {
@@ -489,30 +548,77 @@ fn park_until_stopped(shared: &Shared) {
     }
 }
 
-fn select_device(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device, AudioError> {
-    if let Some(name) = name
-        && let Ok(devices) = host.input_devices()
-    {
-        for device in devices {
-            if device.description().is_ok_and(|d| d.name() == name) {
-                return Ok(device);
-            }
+// Wall time advances during system sleep. Fence the callback as well as the owner:
+// a callback can run first after wake. Reading time takes no allocation or lock.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn pin_is_fresh(last_checked: u64, now: u64) -> bool {
+    last_checked != 0 && now.checked_sub(last_checked).is_some_and(|d| d < 5_000)
+}
+
+/// Resolve only the two identities from the same enumeration. An ambiguous ID,
+/// incomplete enumeration or failed primary open is not proof the primary is absent.
+fn pinned_input<T>(
+    devices: impl Iterator<Item = Result<(String, T), AudioError>>,
+    pair: &BackupMicrophone,
+) -> Result<(T, bool), AudioError> {
+    let (mut primary, mut backup) = (None, None);
+    for entry in devices {
+        let (id, device) = entry?;
+        let slot = if id == pair.primary_id {
+            &mut primary
+        } else if id == pair.backup_id {
+            &mut backup
+        } else {
+            continue;
+        };
+        if slot.replace(device).is_some() {
+            return Err(AudioError::NoDevice);
         }
-        // The named device is gone: fall back to the default.
     }
-    host.default_input_device().ok_or(AudioError::NoDevice)
+    primary
+        .map(|device| (device, false))
+        .or_else(|| backup.map(|device| (device, true)))
+        .ok_or(AudioError::NoDevice)
 }
 
 fn open_device(
     name: Option<&str>,
+    pin: Option<&PinnedMics>,
     shared: &Arc<Shared>,
     started: Instant,
 ) -> Result<(Stream, Opened), AudioError> {
     if shared.owner_stopped() {
         return Err(cancelled_open());
     }
+    if pin.is_some_and(|p| !(p.current)(&p.pair)) {
+        return Err(cancelled_open());
+    }
+    let pair = pin.map(|p| &p.pair);
     let host = cpal::default_host();
-    let device = select_device(&host, name)?;
+    let (device, using_backup) = match pair {
+        Some(pair) if pair.valid_for(name) => {
+            let devices = host.input_devices().map_err(|e| device_err(&e))?;
+            pinned_input(
+                devices.map(|d| {
+                    d.id()
+                        .map(|id| (id.to_string(), d))
+                        .map_err(|e| device_err(&e))
+                }),
+                pair,
+            )?
+        }
+        Some(_) => return Err(AudioError::NoDevice),
+        None => (select_named_input(&host, name)?, false),
+    };
+    shared.pinned.store(pair.is_some(), Ordering::Release);
+    shared.using_backup.store(using_backup, Ordering::Release);
     let supported = device.default_input_config().map_err(|e| device_err(&e))?;
     let format = supported.sample_format();
     let rate = supported.sample_rate();
@@ -555,6 +661,18 @@ fn open_device(
     if shared.owner_stopped() {
         return Err(cancelled_open());
     }
+    if pair.is_some()
+        && crate::platform::macos::microphone_permission()
+            != crate::platform::macos::Permission::Granted
+    {
+        return Err(AudioError::PermissionDenied);
+    }
+    if pin.is_some_and(|p| !(p.current)(&p.pair)) || shared.owner_stopped() {
+        return Err(cancelled_open());
+    }
+    if pair.is_some() {
+        shared.pin_checked_ms.store(wall_ms(), Ordering::Release);
+    }
     stream.play().map_err(|e| device_err(&e))?;
     Ok((
         stream,
@@ -584,7 +702,13 @@ where
         config,
         // Real-time callback: no locks, no allocation, no logging.
         move |data: &[T], _| {
-            if shared.capture_cancel.is_cancelled() {
+            if shared.capture_cancel.is_cancelled() || shared.failed.load(Ordering::Acquire) {
+                return;
+            }
+            if shared.pinned.load(Ordering::Acquire)
+                && !pin_is_fresh(shared.pin_checked_ms.load(Ordering::Acquire), wall_ms())
+            {
+                shared.failed.store(true, Ordering::Release);
                 return;
             }
             shared.mark_first_callback(started);
@@ -594,7 +718,9 @@ where
             on_data(data);
         },
         move |e: cpal::Error| {
-            if e.kind() != cpal::ErrorKind::DeviceChanged {
+            if e.kind() != cpal::ErrorKind::DeviceChanged
+                || err_shared.pinned.load(Ordering::Acquire)
+            {
                 err_shared.failed.store(true, Ordering::Release);
             }
         },
@@ -1399,13 +1525,8 @@ fn wait_for_meeting_owner(
     }
 }
 
-/// A meeting with an explicit configured microphone may not silently switch to
-/// the default on resume (or at initial open). None intentionally follows the
-/// system default; ordinary dictation keeps its existing selection policy.
-fn select_meeting_device(
-    host: &cpal::Host,
-    name: Option<&str>,
-) -> Result<cpal::Device, AudioError> {
+/// A named input must be present and unique. Only None follows the system default.
+fn select_named_input(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device, AudioError> {
     let Some(name) = name else {
         return host.default_input_device().ok_or(AudioError::NoDevice);
     };
@@ -1419,7 +1540,7 @@ fn unique_meeting_input<T>(mut matching: impl Iterator<Item = T>) -> Result<T, A
     let selected = matching.next().ok_or(AudioError::NoDevice)?;
     if matching.next().is_some() {
         return Err(AudioError::Device(
-            "the configured meeting microphone is ambiguous".into(),
+            "the configured microphone is ambiguous".into(),
         ));
     }
     Ok(selected)
@@ -1440,7 +1561,7 @@ fn meeting_mic_owner(
         return;
     }
     let host = cpal::default_host();
-    let selected = match select_meeting_device(&host, device.as_deref()) {
+    let selected = match select_named_input(&host, device.as_deref()) {
         Ok(device) => device,
         Err(error) => {
             let _ = open_tx.send(Err(error));
@@ -1667,6 +1788,54 @@ mod tests {
     use super::*;
     #[cfg(debug_assertions)]
     use std::sync::Mutex;
+
+    #[test]
+    fn pinned_routes_ignore_system_default_and_do_not_reuse_a_name_after_unplug() {
+        let pair = BackupMicrophone {
+            primary_name: "USB mic".into(),
+            primary_id: "usb-1".into(),
+            backup_name: "Built-in".into(),
+            backup_id: "built-in".into(),
+        };
+        let select = |ids: &[&str]| {
+            pinned_input(
+                ids.iter()
+                    .map(|id| Ok(((*id).to_owned(), (*id).to_owned()))),
+                &pair,
+            )
+        };
+        assert_eq!(
+            select(&["built-in", "other", "usb-1"]).unwrap(),
+            ("usb-1".into(), false)
+        );
+        assert_eq!(
+            select(&["replacement-with-same-label", "built-in"]).unwrap(),
+            ("built-in".into(), true)
+        );
+        assert!(select(&["other"]).is_err());
+        assert!(select(&["usb-1", "usb-1", "built-in"]).is_err());
+        assert!(select(&["built-in", "built-in"]).is_err());
+        assert!(
+            pinned_input(
+                [Ok(("built-in".into(), ())), Err(AudioError::NoDevice)].into_iter(),
+                &pair
+            )
+            .is_err()
+        );
+        // Reconnection changes the result of a *new* resolution, not an existing stream.
+        assert_eq!(
+            select(&["usb-1", "built-in"]).unwrap(),
+            ("usb-1".into(), false)
+        );
+    }
+
+    #[test]
+    fn suspended_or_rewound_clock_expires_the_callback_fence() {
+        assert!(pin_is_fresh(15, 5_014));
+        assert!(!pin_is_fresh(15, 5_015));
+        assert!(!pin_is_fresh(15, 14));
+        assert!(!pin_is_fresh(0, 0));
+    }
 
     // No physical input is opened. The owner closure is deliberately delayed behind a channel
     // so the tests can expire the caller's wait independently of physical closure.

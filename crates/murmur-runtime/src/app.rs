@@ -197,6 +197,8 @@ impl App {
             }),
         );
         let pill_state = PillSnapshot {
+            using_backup: false,
+            mic_interrupted: false,
             view: PillView::Hidden,
             language: settings.language,
             refine: None,

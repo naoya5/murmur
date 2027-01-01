@@ -251,6 +251,29 @@ pub fn valid_profile_bundle_id(value: &str) -> bool {
         })
 }
 
+/// The two physical inputs explicitly authorized for dictation. Labels are for display;
+/// only stable device IDs authorize capture, never a name or the current system default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupMicrophone {
+    pub primary_name: String,
+    pub primary_id: String,
+    pub backup_name: String,
+    pub backup_id: String,
+}
+
+impl BackupMicrophone {
+    pub fn valid_for(&self, primary: Option<&str>) -> bool {
+        let field =
+            |s: &str| !s.trim().is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control);
+        primary == Some(&self.primary_name)
+            && field(&self.primary_name)
+            && field(&self.backup_name)
+            && field(&self.primary_id)
+            && field(&self.backup_id)
+            && self.primary_id != self.backup_id
+    }
+}
+
 /// All user settings. Stored in `settings.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -261,6 +284,7 @@ pub struct Settings {
     pub record_mode: RecordMode,
     /// Input device name. `None` follows the system default.
     pub microphone: Option<String>,
+    pub backup_microphone: Option<BackupMicrophone>,
     pub language: Language,
     pub models: ModelChoice,
     pub haas_v15: HaasV15Settings,
@@ -334,6 +358,7 @@ impl Default for Settings {
             hotkey: "Alt+Space".to_owned(),
             record_mode: RecordMode::Toggle,
             microphone: None,
+            backup_microphone: None,
             language: Language::Ja,
             models: ModelChoice {
                 ja: crate::catalog::DEFAULT_JA_MODEL.to_owned(),
@@ -382,6 +407,7 @@ pub enum SettingKey {
     Hotkey,
     RecordMode,
     Microphone,
+    BackupMicrophone,
     Language,
     Models,
     HaasV15,
@@ -476,6 +502,7 @@ impl Settings {
             hotkey,
             record_mode,
             microphone,
+            backup_microphone,
             language,
             models,
             haas_v15,
@@ -520,6 +547,10 @@ impl Settings {
         check(*hotkey != new.hotkey, SettingKey::Hotkey);
         check(*record_mode != new.record_mode, SettingKey::RecordMode);
         check(*microphone != new.microphone, SettingKey::Microphone);
+        check(
+            *backup_microphone != new.backup_microphone,
+            SettingKey::BackupMicrophone,
+        );
         check(*language != new.language, SettingKey::Language);
         check(*models != new.models, SettingKey::Models);
         check(*haas_v15 != new.haas_v15, SettingKey::HaasV15);
@@ -638,6 +669,16 @@ impl Settings {
                 reason: reason.into(),
             })
         };
+        if self
+            .backup_microphone
+            .as_ref()
+            .is_some_and(|pair| !pair.valid_for(self.microphone.as_deref()))
+        {
+            return invalid(
+                SettingKey::BackupMicrophone,
+                "select two distinct inputs for the configured microphone",
+            );
+        }
         if self
             .haas_v15
             .vocabulary_boost_quarters
@@ -1446,6 +1487,42 @@ mod tests {
                 Err(SettingsError::Parse(_)) => {}
                 other => panic!("{bad:?}: expected Parse, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn backup_is_opt_in_and_bound_to_two_distinct_devices_and_the_named_primary() {
+        let old = Settings::migrate(r#"{"microphone":"USB","sounds":true}"#).unwrap();
+        assert!(old.backup_microphone.is_none());
+        let pair = BackupMicrophone {
+            primary_name: "USB".into(),
+            primary_id: "coreaudio:usb".into(),
+            backup_name: "Built-in".into(),
+            backup_id: "coreaudio:internal".into(),
+        };
+        let mut next = old.clone();
+        next.backup_microphone = Some(pair.clone());
+        assert_eq!(old.diff(&next), vec![SettingKey::BackupMicrophone]);
+        assert!(next.validate().is_ok());
+        assert_eq!(
+            Settings::migrate(&serde_json::to_string(&next).unwrap()).unwrap(),
+            next
+        );
+        next.microphone = None;
+        assert!(next.validate().is_err());
+        for bad in [
+            String::new(),
+            pair.primary_id.clone(),
+            "x".repeat(1025),
+            "a\nb".into(),
+        ] {
+            assert!(
+                !BackupMicrophone {
+                    backup_id: bad,
+                    ..pair.clone()
+                }
+                .valid_for(Some("USB"))
+            );
         }
     }
 
