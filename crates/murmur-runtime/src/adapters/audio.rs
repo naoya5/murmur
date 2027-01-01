@@ -16,7 +16,7 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 use serde::Serialize;
 
+use crate::app::MicSelectionGeneration;
 use crate::mic_lease::MicLease;
 
 /// Output sample rate of every recording (what the speech engine expects).
@@ -61,7 +62,7 @@ type TapRef<'a> = Option<&'a (dyn Fn(&[f32]) + Send + Sync)>;
 /// rechecks immediately before play and while running; it never substitutes a new pair.
 pub(crate) struct PinnedMics {
     pub pair: BackupMicrophone,
-    pub current: Box<dyn Fn(&BackupMicrophone) -> bool + Send + Sync>,
+    pub generation: MicSelectionGeneration,
 }
 
 pub struct AudioConfig {
@@ -136,7 +137,7 @@ struct Shared {
     stop_converter: AtomicBool,
     /// Set by the stream error callback (or never, for the WAV device).
     failed: AtomicBool,
-    pinned: AtomicBool,
+    pinned: OnceLock<MicSelectionGeneration>,
     pin_checked_ms: AtomicU64,
     using_backup: AtomicBool,
     /// The PCM buffer was taken (`stop`, or a converter timeout): every later append is refused.
@@ -160,7 +161,7 @@ impl Shared {
             capture_cancel: CancelToken::new(),
             stop_converter: AtomicBool::new(false),
             failed: AtomicBool::new(false),
-            pinned: AtomicBool::new(false),
+            pinned: OnceLock::new(),
             pin_checked_ms: AtomicU64::new(0),
             using_backup: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
@@ -522,7 +523,7 @@ fn owner_main(
                     thread::park_timeout(Duration::from_millis(250));
                     let now = wall_ms();
                     if !pin_is_fresh(shared.pin_checked_ms.load(Ordering::Acquire), now)
-                        || !(pin.current)(&pin.pair)
+                        || !pin.generation.current()
                         || crate::platform::macos::microphone_permission()
                             != crate::platform::macos::Permission::Granted
                     {
@@ -597,7 +598,7 @@ fn open_device(
     if shared.owner_stopped() {
         return Err(cancelled_open());
     }
-    if pin.is_some_and(|p| !(p.current)(&p.pair)) {
+    if pin.is_some_and(|p| !p.generation.current()) {
         return Err(cancelled_open());
     }
     let pair = pin.map(|p| &p.pair);
@@ -620,7 +621,12 @@ fn open_device(
         Some(_) => return Err(AudioError::NoDevice),
         None => (select_named_input(&host, name)?, false),
     };
-    shared.pinned.store(pair.is_some(), Ordering::Release);
+    if let Some(pin) = pin {
+        shared
+            .pinned
+            .set(pin.generation.clone())
+            .map_err(|_| cancelled_open())?;
+    }
     shared.using_backup.store(using_backup, Ordering::Release);
     let supported = device.default_input_config().map_err(|e| device_err(&e))?;
     let format = supported.sample_format();
@@ -670,7 +676,7 @@ fn open_device(
     {
         return Err(AudioError::PermissionDenied);
     }
-    if pin.is_some_and(|p| !(p.current)(&p.pair)) || shared.owner_stopped() {
+    if pin.is_some_and(|p| !p.generation.current()) || shared.owner_stopped() {
         return Err(cancelled_open());
     }
     if pair.is_some() {
@@ -708,9 +714,10 @@ where
             if shared.capture_cancel.is_cancelled() || shared.failed.load(Ordering::Acquire) {
                 return;
             }
-            if shared.pinned.load(Ordering::Acquire)
-                && !pin_is_fresh(shared.pin_checked_ms.load(Ordering::Acquire), wall_ms())
-            {
+            if shared.pinned.get().is_some_and(|g| {
+                !g.current()
+                    || !pin_is_fresh(shared.pin_checked_ms.load(Ordering::Acquire), wall_ms())
+            }) {
                 shared.failed.store(true, Ordering::Release);
                 return;
             }
@@ -721,9 +728,7 @@ where
             on_data(data);
         },
         move |e: cpal::Error| {
-            if e.kind() != cpal::ErrorKind::DeviceChanged
-                || err_shared.pinned.load(Ordering::Acquire)
-            {
+            if e.kind() != cpal::ErrorKind::DeviceChanged || err_shared.pinned.get().is_some() {
                 err_shared.failed.store(true, Ordering::Release);
             }
         },

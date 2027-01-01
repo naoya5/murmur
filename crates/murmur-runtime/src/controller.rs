@@ -904,7 +904,7 @@ impl Controller {
     }
 
     fn start_capture(&mut self, session: SessionId, kind: SessionKind) {
-        let settings = self.services.settings();
+        let (settings, generation) = self.services.capture_settings();
         let language = self.language_override.take().unwrap_or(settings.language);
         let profile = self.profile_override.take();
         self.last_language = language;
@@ -1046,17 +1046,10 @@ impl Controller {
         let host = self.host.clone();
         let device = settings.microphone.clone();
         let backup = if holder == Holder::Dictation {
-            settings.backup_microphone.clone().map(|pair| {
-                let services = Arc::clone(&self.services);
-                audio::PinnedMics {
-                    pair,
-                    current: Box::new(move |expected| {
-                        let now = services.settings();
-                        now.backup_microphone.as_ref() == Some(expected)
-                            && expected.valid_for(now.microphone.as_deref())
-                    }),
-                }
-            })
+            settings
+                .backup_microphone
+                .clone()
+                .map(|pair| audio::PinnedMics { pair, generation })
         } else {
             None
         };
