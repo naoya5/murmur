@@ -66,3 +66,78 @@ out-of-scope rows, exact time limits, ambiguous or expired choices, repeat click
 There has been no real invitation, Calendar prompt, notification delivery, meeting link or
 device recording in this experiment. Real-device testing with a dedicated test calendar and the
 owner's consent is a separate decision, not a consequence of running the lab.
+
+## Second iteration: delayed receipts and visual walkthrough
+
+`coordinator.rs` adds a second, serial fake-platform layer without replacing the original
+policy. Give it an explicit selection, then begin a refresh. A single-use ticket authorizes
+a read of the selected calendar handles within the narrow UTC interval. The fixture may finish
+that read later. The coordinator checks the ticket again, including a five-second deadline in
+both absolute seconds and simulated monotonic ticks. Store changes, selection changes,
+revocation, unavailable access, disconnect, and overlapping reads invalidate old work.
+The original policy still filters every returned row and checks duplicate/conflicting responses.
+
+Only the newest generic notice has a usable action. Tapping it starts a fresh scoped lookup;
+there is no recording or event deep link action. The private picker does not expose choices
+while that lookup is pending. Explicit association triggers another fresh lookup and validates
+the pinned existing meeting ID/revision before creating the temporary Link. The two-phase
+fixture adds seven tests: pre-read invalidation, reverse/duplicate completion and notification
+actions, deadline and clock fences, capability gating, scoped receipts, stale meeting selection,
+and revocation/deletion/decline while associating. These tests operate exclusively on fake
+status observations, fake rows, and a fake meeting registry. The tokens are process-local;
+a real delivery system cannot reuse them across restarts.
+
+Build a standalone Japanese click-through with:
+
+```sh
+bash tools/calendar-reminder-lab/build-preview.sh /tmp/calendar-preview.html
+```
+
+The HTML is a mock UI, not an app window. Its scene outcomes and aggregate counters come from
+the compiled Rust fixture (`demo --walkthrough`), so it can replay observed results without a
+second policy implementation in JavaScript. The fixed illustrative labels and times are
+synthetic. It shows the usual connection/selection/notification/picker/association flow,
+permission revocation during a pending read, an unavailable store, and a changed event store.
+The HTML runs offline, has no external assets, and writes no data.
+
+### Native adapter feasibility (not an integration decision)
+
+- Apple's [TN3153](https://developer.apple.com/documentation/technotes/tn3153-adopting-api-changes-for-eventkit-in-ios-macos-and-watchos)
+  covers the access-level change in macOS 14. An eventual adapter must explicitly distinguish
+  full event access from write-only or any unknown authorization. A status check is not a grant;
+  even a pre-existing full grant must leave application selection off. Use an explicitly
+  selected calendar predicate. Do not instantiate a store or enumerate calendars while off.
+- [EKEventStoreChanged](https://developer.apple.com/documentation/eventkit/ekeventstorechangednotification)
+  invalidates previously fetched objects. A real observer must discard its cached objects, fence
+  pending reads on its serial executor and freshly check permission on both sides of the
+  EventKit operation. This lab assumes trustworthy status/change signals delivered to that
+  executor; it does not demonstrate timely delivery or an atomic OS-level revocation fence.
+  No guarantee that a disconnected account cannot expose cached data follows from the
+  synchronous API. If freshness or scope cannot be established, return no candidate.
+- [isCurrentUser](https://developer.apple.com/documentation/eventkit/ekparticipant/iscurrentuser)
+  describes the participant that represents the owner of the account, not arbitrary attendees.
+  [Event status](https://developer.apple.com/documentation/eventkit/ekevent/status) alone does not
+  establish the user's RSVP or prove that an item is a meeting. A full EventKit object can
+  contain much more data than this experiment needs. Do not harvest an invite roster, use titles
+  or URLs to classify events, or guess attendance. If self attendance and eligibility cannot be
+  established through a suitably narrow interface, suppress the event instead of broadening
+  collection; this may severely limit useful coverage.
+- [eventIdentifier](https://developer.apple.com/documentation/eventkit/ekevent/eventidentifier)
+  and [occurrenceDate](https://developer.apple.com/documentation/eventkit/ekevent/occurrencedate)
+  are different notions of identity. The latter describes the original recurring occurrence
+  even if a detached occurrence moves. Our fake series handles and current absolute start are
+  not proof of a stable native identity across store synchronization or rescheduling. A first
+  native design should refuse unresolved identities rather than silently associating by time.
+  Edited/deleted/recreated meeting records need non-reused incarnations and revision fencing.
+- Prefer a replaceable in-app or menu-bar suggestion before considering system notifications.
+  A generic banner may still expose the timing/existence of a private event. The
+  [pending notification removal API](https://developer.apple.com/documentation/usernotifications/unusernotificationcenter/removependingnotificationrequests%28withidentifiers%3A%29)
+  is asynchronous. Delivered banners, mirrored devices, and previously seen previews cannot be
+  made unseen. This lab's single in-process notice is not a guarantee of OS notification cleanup.
+  No delayed notification is scheduled, and no native notification action is registered.
+
+**Recommendation:** Keep this in the lab. The synthesized interaction is plausible, but real
+provider freshness, permission-change races, privacy-preserving attendance/meeting classification,
+and stable recurring identity are unresolved. Start with an owner-approved dedicated synthetic
+test calendar only if those design gates are resolved; no permission prompt or new entitlement
+is justified just to view the prototype.

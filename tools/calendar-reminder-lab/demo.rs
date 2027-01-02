@@ -1,7 +1,11 @@
 //! Calendar reminder proof. The only implementation of each port is an in-memory fixture.
+mod coordinator;
+#[cfg(test)]
+mod coordinator_tests;
 mod policy;
 #[cfg(test)]
 mod tests;
+mod walkthrough;
 
 use policy::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,6 +69,10 @@ fn row(series: u64, start: i64, response: Response) -> Row {
     }
 }
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--walkthrough") {
+        walkthrough::render();
+        return;
+    }
     let mut p = Reminders::default();
     let mut b = Banner::default();
     let mut source = Fixture {

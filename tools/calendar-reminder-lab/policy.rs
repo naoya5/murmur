@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type Calendar = u32;
 type Instant = i64; // UTC seconds; local wall-clock labels are never identity.
-const MAX_LEAD: Instant = 300;
-const LATE_GRACE: Instant = 30;
-const MAX_ROWS: usize = 128;
+pub const MAX_LEAD: Instant = 300;
+pub const LATE_GRACE: Instant = 30;
+pub const MAX_ROWS: usize = 128;
 
 // Opaque handles are scoped to one adapter session. A series has one identity, but two
 // recurrences are distinct. The adapter must not derive identity from a title or an invite URL.
@@ -85,7 +85,7 @@ pub struct Reminders {
 }
 
 impl Reminders {
-    fn clear_choices(&mut self, notice: &mut impl NoticePort) {
+    pub(crate) fn clear_choices(&mut self, notice: &mut impl NoticePort) {
         self.live.clear();
         if self.visible {
             notice.withdraw();
@@ -211,6 +211,17 @@ impl Reminders {
         notice: &mut impl NoticePort,
     ) -> Option<Link> {
         self.refresh(now, port, notice);
+        self.associate_current(choice, picked, meetings, notice)
+    }
+
+    // Only the fixture coordinator uses this after a newly completed, fenced snapshot.
+    pub(crate) fn associate_current(
+        &mut self,
+        choice: Choice,
+        picked: PickedMeeting,
+        meetings: &impl MeetingPort,
+        notice: &mut impl NoticePort,
+    ) -> Option<Link> {
         let key = *self.live.iter().find(|(_, c)| **c == choice)?.0;
         if !meetings.still_exists(picked) {
             return None;
