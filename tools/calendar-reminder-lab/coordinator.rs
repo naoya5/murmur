@@ -60,6 +60,7 @@ pub struct Lab {
     selected: BTreeSet<Calendar>,
     access: Access,
     sequence: u64,
+    high_water: Option<Clock>,
     pending: Option<Pending>,
     notice: Option<Notice>,
     picker: bool,
@@ -72,6 +73,7 @@ impl Default for Lab {
             selected: BTreeSet::new(),
             access: Access::NoReadGrant,
             sequence: 0,
+            high_water: None,
             pending: None,
             notice: None,
             picker: false,
@@ -90,6 +92,7 @@ impl Lab {
     pub fn disconnect(&mut self) {
         self.reset_view();
         self.selected.clear();
+        self.high_water = None;
         self.model.disconnect(&mut Silent);
     }
 
@@ -138,8 +141,25 @@ impl Lab {
         self.access == Access::ReadGranted && !self.selected.is_empty()
     }
 
+    // Observe only current-generation operations. Old receipts must never advance
+    // or reset this session fence. The actual read and publication are both observed.
+    fn observe(&mut self, now: Clock) -> bool {
+        if self
+            .high_water
+            .is_some_and(|last| now.utc < last.utc || now.tick < last.tick)
+        {
+            return false;
+        }
+        self.high_water = Some(now);
+        true
+    }
+
     fn begin(&mut self, start: Clock, intent: Intent) -> Option<Ticket> {
         if !self.ready() {
+            return None;
+        }
+        if !self.observe(start) {
+            self.reset_view();
             return None;
         }
         self.notice = None;
@@ -178,35 +198,35 @@ impl Lab {
         self.begin(now, Intent::Associate(choice, picked))
     }
 
-    fn matches(&self, ticket: Ticket, now: Clock) -> bool {
+    fn current(&self, ticket: Ticket) -> bool {
         self.ready()
-            && self.pending.as_ref().is_some_and(|pending| {
-                let wall_elapsed = now.utc.checked_sub(pending.start.utc);
-                now.tick
-                    .checked_sub(pending.start.tick)
-                    .is_some_and(|dt| dt <= DEADLINE)
-                    && wall_elapsed.is_some_and(|dt| (0..=DEADLINE as i64).contains(&dt))
-                    && pending.ticket == ticket
-            })
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.ticket == ticket)
     }
 
-    fn reject_if_current(&mut self, ticket: Ticket) {
-        if self.pending.as_ref().is_some_and(|p| p.ticket == ticket) {
-            self.reset_view();
-        }
+    fn within_deadline(&self, now: Clock) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            let wall_elapsed = now.utc.checked_sub(pending.start.utc);
+            now.tick
+                .checked_sub(pending.start.tick)
+                .is_some_and(|dt| dt <= DEADLINE)
+                && wall_elapsed.is_some_and(|dt| (0..=DEADLINE as i64).contains(&dt))
+        })
     }
 
     // Called by the fixture immediately before its simulated store read. An old or
     // twice-used ticket cannot launch a read. No nil/all-calendars predicate exists.
     pub fn before_read(&mut self, ticket: Ticket, now: Clock) -> Option<Query> {
-        if !self.matches(ticket, now) {
-            self.reject_if_current(ticket);
+        if !self.current(ticket) || self.pending.as_ref().is_some_and(|p| p.started) {
+            return None;
+        }
+        if !self.observe(now) || !self.within_deadline(now) {
+            self.reset_view();
             return None;
         }
         let pending = self.pending.as_mut()?;
-        if pending.started {
-            return None;
-        }
         pending.started = true;
         Some(Query {
             selected: self.selected.clone(),
@@ -225,8 +245,14 @@ impl Lab {
         rows: Option<Vec<Row>>,
         meetings: &impl MeetingPort,
     ) -> Option<Link> {
-        if !self.matches(ticket, now) || !self.pending.as_ref().is_some_and(|p| p.started) {
-            self.reject_if_current(ticket);
+        if !self.current(ticket) {
+            return None;
+        }
+        if !self.pending.as_ref().is_some_and(|p| p.started)
+            || !self.observe(now)
+            || !self.within_deadline(now)
+        {
+            self.reset_view();
             return None;
         }
         let pending = self.pending.take()?;

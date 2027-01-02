@@ -174,13 +174,66 @@ fn bounded_receipt_does_not_accept_start_outside_original_query() {
         &db(),
     );
     assert!(lab.notice().is_none());
-    let t = lab.refresh(NOW).unwrap();
-    assert!(lab.before_read(t, NOW).is_some());
+    let fresh = Clock { utc: 11, tick: 101 };
+    let t = lab.refresh(fresh).unwrap();
+    assert!(lab.before_read(t, fresh).is_some());
     lab.complete(
         t,
-        NOW,
+        fresh,
         Some(vec![row(1, 500, Response::Accepted); 129]),
         &db(),
     );
     assert!(lab.notice().is_none());
+}
+
+#[test]
+fn actual_read_clock_is_a_fence_not_just_query_begin() {
+    let mut lab = ready();
+    let t = lab.refresh(NOW).unwrap();
+    assert!(lab.before_read(t, Clock { utc: 14, tick: 103 }).is_some());
+    lab.complete(t, Clock { utc: 11, tick: 104 }, rows(), &db());
+    assert!(lab.notice().is_none());
+    assert!(lab.refresh(Clock { utc: 12, tick: 105 }).is_none());
+}
+
+#[test]
+fn session_clock_guards_reads_before_model_can_filter_and_stale_receipts_do_not_poison() {
+    let mut lab = ready();
+    let later = Clock {
+        utc: 20000,
+        tick: 100,
+    };
+    let first = lab.refresh(later).unwrap();
+    assert!(lab.before_read(first, later).is_some());
+    let second = lab.refresh(later).unwrap();
+    // A superseded receipt must not advance the session watermark.
+    lab.complete(
+        first,
+        Clock {
+            utc: 99999,
+            tick: 99999,
+        },
+        rows(),
+        &db(),
+    );
+    assert!(lab.before_read(second, later).is_some());
+    lab.complete(second, later, None, &db());
+    assert!(lab.refresh(Clock { utc: 0, tick: 101 }).is_none());
+    assert!(
+        lab.refresh(Clock {
+            utc: 20001,
+            tick: 99
+        })
+        .is_none()
+    );
+    assert!(
+        lab.refresh(Clock {
+            utc: 20001,
+            tick: 101
+        })
+        .is_some()
+    );
+    // Explicit new selection starts a new session.
+    lab.select(&[1]);
+    assert!(lab.refresh(NOW).is_some());
 }

@@ -73,7 +73,9 @@ owner's consent is a separate decision, not a consequence of running the lab.
 policy. Give it an explicit selection, then begin a refresh. A single-use ticket authorizes
 a read of the selected calendar handles within the narrow UTC interval. The fixture may finish
 that read later. The coordinator checks the ticket again, including a five-second deadline in
-both absolute seconds and simulated monotonic ticks. Store changes, selection changes,
+both absolute seconds and simulated monotonic ticks, plus a session high-water fence at query
+begin, actual read, and publication. Rewound clocks refuse new reads and old receipts cannot
+advance the fence. Store changes, selection changes,
 revocation, unavailable access, disconnect, and overlapping reads invalidate old work.
 The original policy still filters every returned row and checks duplicate/conflicting responses.
 
@@ -81,7 +83,7 @@ Only the newest generic notice has a usable action. Tapping it starts a fresh sc
 there is no recording or event deep link action. The private picker does not expose choices
 while that lookup is pending. Explicit association triggers another fresh lookup and validates
 the pinned existing meeting ID/revision before creating the temporary Link. The two-phase
-fixture adds seven tests: pre-read invalidation, reverse/duplicate completion and notification
+fixture adds nine tests: pre-read invalidation, reverse/duplicate completion and notification
 actions, deadline and clock fences, capability gating, scoped receipts, stale meeting selection,
 and revocation/deletion/decline while associating. These tests operate exclusively on fake
 status observations, fake rows, and a fake meeting registry. The tokens are process-local;
