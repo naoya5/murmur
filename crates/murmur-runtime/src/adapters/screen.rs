@@ -165,19 +165,19 @@ struct CandidateWriter {
 
 impl CandidateWriter {
     fn start(shared: Arc<Shared>) -> Result<Self, ScreenError> {
+        // Capture owns the bundle. A queued job may outlive the bounded stop; it
+        // must never manufacture directories after a user's discard.
+        ensure_folder(&shared.candidates_dir)?;
         let (tx, rx) = mpsc::channel::<WriteJob>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("screen-candidate".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    let result = ensure_folder(&shared.candidates_dir).and_then(|()| {
-                        image::write_png(
-                            &job.bitmap,
-                            &shared.candidates_dir.join(format!("{}.png", job.index)),
-                        )
-                        .map_err(|e| ScreenError::Write(e.to_string()))
-                    });
+                    let result = image::write_png(
+                        &job.bitmap,
+                        &shared.candidates_dir.join(format!("{}.png", job.index)),
+                    );
                     if let Err(error) = result {
                         tracing::warn!(%error, index = job.index, "candidate picture not written");
                         shared.lock().kept.retain(|(i, _)| *i != job.index);
@@ -717,7 +717,6 @@ fn ensure_folder(path: &std::path::Path) -> Result<(), ScreenError> {
         return Ok(());
     }
     std::fs::DirBuilder::new()
-        .recursive(true)
         .mode(FOLDER_MODE)
         .create(path)
         .map_err(|e| ScreenError::Write(format!("{}: {e}", path.display())))
@@ -998,6 +997,26 @@ mod tests {
         let decoded1 = crate::adapters::image::read_png(&stopped.kept[1].1).unwrap();
         assert_eq!((decoded1.width, decoded1.height), (8, 8));
         assert_eq!(&decoded1.bgra[..4], &[40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn a_late_candidate_job_cannot_recreate_a_discarded_bundle() {
+        let dir = ScratchDir::new("late_candidate");
+        let bundle = dir.0.join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let (capture, sink) = test_capture_for_dir(bundle.join("candidates"));
+        let writer = CandidateWriter::start(sink.0.clone()).unwrap();
+        std::fs::remove_dir_all(&bundle).unwrap();
+        writer
+            .send(WriteJob {
+                index: 0,
+                bitmap: Arc::new(solid_bitmap(4, 4, 0, 0, 0)),
+            })
+            .unwrap();
+        writer.finish(Duration::from_secs(2));
+        assert!(!bundle.exists());
+        assert!(CandidateWriter::start(sink.0.clone()).is_err());
+        capture.stop().unwrap();
     }
 
     #[test]
