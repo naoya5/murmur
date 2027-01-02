@@ -21,8 +21,8 @@ audio{width:100%;margin:.5rem 0}p{margin:.4rem 0 .75rem}ul{padding-left:1.5rem}l
 <h2>1. 耳で印をつける</h2>
 <p>同じ音源の中で別の人に変わったと感じたら、その開始位置に合わせて記録。わからないときは印なしで進めます。</p>
 <select id="channel" aria-label="印をつける音源"><option value="1">Mac音声役（右）</option><option value="0">マイク役（左）</option></select>
-<button id="mark">再生位置に印をつける</button><ul id="marks"></ul></section>
-<section><h2>2. 機械が気づいた箇所を確認</h2><p>「要確認」は音響変化の印です。話者番号は付けません。</p><button id="show">候補を見る</button><div id="cues"></div></section>
+<button id="mark">再生位置に印をつける</button><p id="lock" aria-live="polite"></p><ul id="marks"></ul></section>
+<section><h2>2. 機械が気づいた箇所を確認</h2><p>「要確認」は音響変化の印です。話者番号は付けません。候補を見ると、自分でつけた印は確定し、編集できなくなります。</p><button id="show">候補を見る</button><div id="cues"></div></section>
 <section><h2>3. 参照と比較</h2><p>合成時に設定した交替時刻と照合します。±0.08秒以内を一致とし、未検出も数えます。</p><button id="reveal">答え合わせ</button><div id="result" aria-live="polite"></div></section>
 </main><script>
 "use strict";
@@ -50,9 +50,10 @@ for(let i=0;i<data.length;i++){
 function draw(){
  const i=+$("which").value,d=data[i],s=state[i],tr=$("marks"),cu=$("cues"),res=$("result");
  tr.replaceChildren();cu.replaceChildren();res.replaceChildren();
- $("mark").disabled=s.reveal;$("show").disabled=s.show;$("reveal").disabled=s.reveal;
+ $("mark").disabled=s.show;$("channel").disabled=s.show;
+ $("lock").textContent=s.show?"耳でつけた印は確定しました。このサンプルでは変更できません。":"";$("show").disabled=s.show;$("reveal").disabled=s.reveal;
  if(!s.marks.length)tr.append(make("li","印なし"));
- s.marks.forEach((p,k)=>{const row=make("li",stamp(p)+" ");if(!s.reveal){const del=make("button","削除");del.onclick=()=>{s.marks.splice(k,1);draw()};row.append(del)}tr.append(row)});
+ s.marks.forEach((p,k)=>{const row=make("li",stamp(p)+" ");if(!s.show){const del=make("button","削除");del.onclick=()=>{s.marks.splice(k,1);draw()};row.append(del)}tr.append(row)});
  if(s.show){
   if(!d.proposals.length)cu.append(make("p","候補なし。交替がないという意味ではありません。"));
   d.proposals.forEach((p,k)=>{const row=make("p","要確認 "+stamp(p)+" ");
@@ -78,7 +79,7 @@ function select(){
  const d=data[+$("which").value];$("player").pause();$("player").src="data:audio/wav;base64,"+d.audio;draw();
 }
 $("which").onchange=select;
-$("mark").onclick=()=>{const i=+$("which").value,s=state[i];if(s.reveal)return;
+$("mark").onclick=()=>{const i=+$("which").value,s=state[i];if(s.show)return;
  const p=[Math.max(0,Math.min(data[i].frames-1,Math.round($("player").currentTime/.04))),+$("channel").value];
  if(!s.marks.some(x=>x[0]===p[0]&&x[1]===p[1]))s.marks.push(p);
  draw();
