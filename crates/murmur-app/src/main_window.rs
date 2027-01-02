@@ -970,6 +970,7 @@ impl Main {
         if !accepted {
             return false;
         }
+        self.settings_ui.agent_setup.close();
         self.library.clear_chapters();
         self.toasts.clear();
         tx.settle();

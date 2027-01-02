@@ -99,6 +99,33 @@ fn read_only_setup_renders_copies_exact_preview_and_rechecks_published_grant() {
     screen.press("settings-agent-setup");
     screen.update(behind_private_editor);
     assert_eq!(screen.rt.state.settings_ui.agent_setup.clipboard.len(), 4);
+    // A queued guide copy must not replace what an annotation user chose even after
+    // the private reviewer is closed and the same guide reopened.
+    let behind_annotation = deferred_publication(&screen.rt.state);
+    let mut settings = (*screen.services.settings()).clone();
+    settings.annotations_enabled = true;
+    settings.annotations_review = true;
+    screen.services.replace_settings(settings);
+    screen.services.begin_review_epoch(7);
+    let settings = screen.services.settings();
+    screen.update_tx(|m, tx| {
+        let review = murmur_runtime::host::AnnotationReview {
+            session: 7,
+            cards: vec![murmur_runtime::host::AnnotationCard {
+                number: 0,
+                picture: None,
+                caption: "Synthetic fixture".into(),
+            }],
+        };
+        let admission = crate::views::annotation_review::Admission::new(
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+        assert!(m.load_annotation_review(review, settings, tx, &admission, || true));
+    });
+    screen.press("annotation-review-close");
+    screen.press("settings-agent-setup");
+    screen.update(behind_annotation);
+    assert_eq!(screen.rt.state.settings_ui.agent_setup.clipboard.len(), 4);
     let before_revoke = deferred_publication(&screen.rt.state);
     // Change the actual runtime grant before the window has processed its notification.
     settings_apply::edit(&SilentHost, &screen.services, None, |s| {
