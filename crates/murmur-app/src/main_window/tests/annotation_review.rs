@@ -1,0 +1,180 @@
+use super::*;
+use crate::views::annotation_review::Admission;
+use murmur_core::annotations::Mark;
+use murmur_runtime::adapters::{draw, image};
+use murmur_runtime::host::{AnnotationCard, AnnotationReview};
+use std::time::{Duration, Instant};
+
+const SIZE: (u32, u32) = (760, 520);
+const WORDS: [&str; 2] = [
+    "青いボタンを、カードの上に移してください。",
+    "スクロール後の通知行に、時刻を追加してください。",
+];
+
+fn screen() -> Screen {
+    let screen = Screen::sized(
+        "annotations-review",
+        Settings {
+            annotations_enabled: true,
+            annotations_review: true,
+            onboarding_completed: true,
+            ui_language: UiLanguage::Ja,
+            ..Settings::default()
+        },
+        &[],
+        (SIZE.0 as f32, SIZE.1 as f32),
+    );
+    screen.services.begin_review_epoch(7);
+    screen
+}
+
+// Fixed generated shapes only: no window capture, permission prompt or clipboard access.
+fn fixture(screen: &Screen) -> AnnotationReview {
+    let mut cards = Vec::new();
+    for (i, words) in WORDS.iter().enumerate() {
+        let mut bitmap = image::Bitmap::new(600, 286).unwrap();
+        for (n, pixel) in bitmap.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (n % 600, n / 600);
+            let rgb = if x < 87 {
+                [27, 41, 61]
+            } else if (107..581).contains(&x) && (21..263).contains(&y) {
+                if i == 0 && (132..264).contains(&x) && (176..208).contains(&y) {
+                    [51, 101, 213]
+                } else if i == 1 && (125..555).contains(&x) && (142..180).contains(&y) {
+                    [213, 234, 245]
+                } else if (131..537).contains(&x) && y > 65 && y % 32 < 2 {
+                    [218, 224, 230]
+                } else if (132..312).contains(&x) && (43..49).contains(&y) {
+                    [60, 76, 94]
+                } else {
+                    [255, 255, 255]
+                }
+            } else {
+                [239, 243, 248]
+            };
+            pixel[..3].copy_from_slice(&[rgb[2], rgb[1], rgb[0]]);
+        }
+        let n = i + 1;
+        let marks = [Mark {
+            keyframe: n,
+            label: n as u32,
+            t0_ms: 1100,
+            t1_ms: 1400,
+            strokes: vec![if i == 0 {
+                vec![(0.20, 0.74), (0.44, 0.74), (0.46, 0.68)]
+            } else {
+                vec![(0.22, 0.52), (0.22, 0.62), (0.88, 0.62)]
+            }],
+        }];
+        let dir = screen._scratch.path().join(format!("sample-{n}"));
+        std::fs::create_dir(&dir).unwrap();
+        let frames = [draw::FrameInput {
+            n,
+            picture: &bitmap,
+            marks: &marks,
+        }];
+        let mut rendered = draw::render_for_delivery(&frames, &dir, true).unwrap();
+        cards.push(AnnotationCard {
+            number: n,
+            caption: (*words).to_owned(),
+            picture: rendered.previews.pop(),
+        });
+    }
+    AnnotationReview { session: 7, cards }
+}
+
+fn screenshot(screen: &mut Screen, name: &str) {
+    // Optional for documentation; ordinary CI asserts the real view tree without a GPU.
+    let Some(dir) = std::env::var_os("MURMUR_ANNOTATION_FIXTURE_OUTPUT") else {
+        return;
+    };
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, SIZE.0, SIZE.1);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut screen.rt);
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_png(&dir.join(name), SIZE.0, SIZE.1, &target.read(&gpu.device)).unwrap();
+}
+
+#[test]
+fn review_selects_one_timeline_pair_and_closes_without_pasting() {
+    let mut screen = screen();
+    let review = fixture(&screen);
+    let settings = screen.services.settings();
+    let admission = Admission::new(Instant::now() + Duration::from_secs(2));
+    screen.rt.update(|main, tx| {
+        assert!(main.load_annotation_review(review, settings, tx, &admission, || true))
+    });
+    assert!(admission.wait());
+    screen.settle();
+    assert!(screen.has("annotation-frame") && screen.has("annotation-copy-picture"));
+    assert!(screen.text().contains(WORDS[0]) && !screen.text().contains(WORDS[1]));
+    screenshot(&mut screen, "frame-1.png");
+    screen
+        .rt
+        .update(|main, tx| main.select_review_with(7, 1, tx, || true));
+    screen.settle();
+    assert!(!screen.text().contains(WORDS[0]) && screen.text().contains(WORDS[1]));
+    screenshot(&mut screen, "frame-2.png");
+    screen.press("annotation-review-close");
+    assert!(!screen.has("annotation-review") && !screen.text().contains(WORDS[1]));
+}
+
+#[test]
+fn review_admission_rechecks_timeout_epoch_permissions_and_settings_after_preparation() {
+    for case in [
+        "timeout",
+        "epoch",
+        "permission",
+        "settings",
+        "confirm",
+        "import",
+    ] {
+        let mut screen = screen();
+        let settings = screen.services.settings();
+        let services = screen.services.clone();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let admission = Admission::new(if case == "timeout" {
+            Instant::now()
+        } else {
+            deadline
+        });
+        if case == "timeout" {
+            assert!(!admission.wait());
+        }
+        let calls = std::cell::Cell::new(0);
+        let review = fixture(&screen);
+        screen.rt.update(|main, tx| {
+            if case == "confirm" {
+                main.ask_forget_haas_voice();
+            }
+            if case == "import" {
+                main.imports.active = true;
+            }
+            let ok = main.load_annotation_review(review, settings.clone(), tx, &admission, || {
+                let count = calls.get() + 1;
+                calls.set(count);
+                if count == 1 && case == "settings" {
+                    services.replace_settings((*settings).clone());
+                }
+                if count == 1 && case == "epoch" {
+                    services.begin_review_epoch(8);
+                }
+                !(count == 2 && case == "permission")
+            });
+            assert!(!ok);
+            if case == "confirm" {
+                assert!(main.confirm().is_some());
+            }
+            if case == "import" {
+                assert!(main.imports.active);
+            }
+        });
+        screen.settle();
+        assert!(!screen.has("annotation-review") && !screen.text().contains(WORDS[0]));
+    }
+}

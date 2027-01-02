@@ -167,6 +167,7 @@ pub struct Main {
     /// The history screen's own state: its search field, its page and its expanded rows.
     pub history: history::State,
     pub(crate) quick_history: views::quick_history::Picker,
+    pub(crate) annotation_review: Option<views::annotation_review::Draft>,
     development_prompt: Option<views::development_prompt::Draft>,
     closed_prompt_edit: rune::TextEdit,
     main_window_focused: bool,
@@ -252,6 +253,7 @@ impl Main {
             snapshot: None,
             history: history::State::default(),
             quick_history: Default::default(),
+            annotation_review: None,
             development_prompt: None,
             closed_prompt_edit: Default::default(),
             main_window_focused: false,
@@ -900,7 +902,180 @@ impl Main {
     }
 
     pub(crate) fn private_editor_open(&self) -> bool {
-        self.development_prompt.is_some() || self.quick_history.open
+        self.annotation_review.is_some()
+            || self.development_prompt.is_some()
+            || self.quick_history.open
+    }
+
+    pub(crate) fn open_annotation_review(
+        &mut self,
+        review: murmur_runtime::host::AnnotationReview,
+        settings: Arc<Settings>,
+        tx: &mut rune::Tx,
+        admission: &views::annotation_review::Admission,
+    ) -> bool {
+        self.load_annotation_review(
+            review,
+            settings,
+            tx,
+            admission,
+            Self::annotation_review_permitted,
+        )
+    }
+
+    fn annotation_review_permitted() -> bool {
+        !murmur_runtime::platform::macos::secure_input_enabled()
+            && murmur_runtime::platform::macos::screen_recording_granted()
+    }
+
+    fn load_annotation_review(
+        &mut self,
+        review: murmur_runtime::host::AnnotationReview,
+        settings: Arc<Settings>,
+        tx: &mut rune::Tx,
+        admission: &views::annotation_review::Admission,
+        permitted: impl Fn() -> bool,
+    ) -> bool {
+        if self.meeting_records_hidden
+            || self.confirm.is_some()
+            || self.imports.active
+            || self.private_editor_open()
+            || !settings.onboarding_completed
+        {
+            return false;
+        }
+        let session = review.session;
+        let Some(services) = self.services.clone() else {
+            return false;
+        };
+        if !services.with_annotation_review(&settings, session, || {}) || !permitted() {
+            return false;
+        }
+        let Some(draft) = views::annotation_review::Draft::new(
+            review,
+            settings.clone(),
+            !self.main_window_focused,
+        ) else {
+            return false;
+        };
+        let closed = draft.closed.clone();
+        // Allocation is done. Check *again* at the final commit, under the settings
+        // and recording epoch fences. Never open a private window for a timed-out caller.
+        let mut accepted = false;
+        services.with_annotation_review(&settings, session, || {
+            if permitted() {
+                accepted = admission.publish(|| self.annotation_review = Some(draft));
+            }
+        });
+        if !accepted {
+            return false;
+        }
+        self.settings_ui.agent_setup.close();
+        self.library.clear_chapters();
+        self.toasts.clear();
+        tx.settle();
+        self.sync_meeting_edge();
+        if let Some(handle) = self.handle() {
+            handle.open();
+            task::spawn(async move {
+                while !closed.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let closed = closed.clone();
+                    handle.update_if(move |main, tx| {
+                        if closed.load(std::sync::atomic::Ordering::Acquire) {
+                            return false;
+                        }
+                        main.reconcile_annotation_review(tx)
+                    });
+                }
+            });
+        }
+        true
+    }
+
+    fn annotation_review_current(&self) -> bool {
+        self.annotation_review.as_ref().is_some_and(|draft| {
+            self.services
+                .as_ref()
+                .is_some_and(|s| s.with_annotation_review(&draft.settings, draft.session, || {}))
+                && draft.opened.elapsed() < Duration::from_secs(180)
+        })
+    }
+
+    pub(crate) fn reconcile_annotation_review(&mut self, tx: &mut rune::Tx) -> bool {
+        self.reconcile_review_with(tx, Self::annotation_review_permitted)
+    }
+
+    fn reconcile_review_with(&mut self, tx: &mut rune::Tx, permitted: impl Fn() -> bool) -> bool {
+        if self.annotation_review.is_none() || (self.annotation_review_current() && permitted()) {
+            return false;
+        }
+        tx.settle();
+        self.close_annotation_review();
+        true
+    }
+
+    pub(crate) fn close_annotation_review(&mut self) {
+        if let Some(draft) = self.annotation_review.take() {
+            if draft.return_to_other_app
+                && let Some(handle) = self.handle()
+            {
+                handle.hide();
+            }
+            self.sync_meeting_edge();
+        }
+    }
+
+    pub(crate) fn select_annotation_card(&mut self, session: u64, index: usize, tx: &mut rune::Tx) {
+        self.select_review_with(session, index, tx, Self::annotation_review_permitted);
+    }
+
+    fn select_review_with(
+        &mut self,
+        session: u64,
+        index: usize,
+        tx: &mut rune::Tx,
+        permitted: impl Fn() -> bool,
+    ) {
+        if !self.reconcile_review_with(tx, permitted)
+            && let Some(draft) = self.annotation_review.as_mut()
+            && draft.session == session
+            && index < draft.cards.len()
+        {
+            tx.settle();
+            draft.selected = index;
+            draft.feedback = None;
+        }
+    }
+
+    pub(crate) fn copy_annotation(
+        &mut self,
+        session: u64,
+        index: usize,
+        picture: bool,
+        tx: &mut rune::Tx,
+    ) {
+        if self.reconcile_annotation_review(tx) {
+            return;
+        }
+        if let (Some(services), Some(draft)) = (&self.services, self.annotation_review.as_mut()) {
+            let expected = draft.settings.clone();
+            if !services.with_annotation_review(&expected, session, || {
+                if !Self::annotation_review_permitted() {
+                    return;
+                }
+                draft.copy_with(
+                    session,
+                    index,
+                    picture,
+                    |bytes| murmur_runtime::adapters::output::copy_png(bytes).is_ok(),
+                    |text| murmur_runtime::adapters::output::copy_text(text).is_ok(),
+                );
+            }) {
+                tx.settle();
+                self.close_annotation_review();
+            }
+        }
     }
 
     pub(crate) fn open_development_prompt(
@@ -1011,6 +1186,10 @@ impl Main {
     pub(crate) fn quick_history_focus(&mut self, focused: bool, tx: &mut rune::Tx) {
         self.main_window_focused = focused;
         if !focused {
+            if self.annotation_review.is_some() {
+                tx.settle();
+                self.close_annotation_review();
+            }
             if self.development_prompt.is_some() {
                 tx.settle();
                 self.close_development_prompt();
@@ -1035,7 +1214,7 @@ impl Main {
         };
         let settings = services.settings();
         use murmur_core::session::PillView;
-        if self.development_prompt.is_some()
+        if self.private_editor_open()
             || !settings.quick_history_enabled
             || !settings.onboarding_completed
             || !matches!(
@@ -1446,6 +1625,7 @@ impl Main {
         // A deliberate live-meeting return takes precedence over this transient picker.
         // Unlike Escape, this replaces the contents without hiding the window.
         self.quick_history.close();
+        self.annotation_review = None;
         self.development_prompt = None;
         self.closed_prompt_edit = Default::default();
         self.dismiss();
@@ -2224,6 +2404,13 @@ pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
                 .font(type_::LEAD)
                 .color(t.ink2),
         );
+    }
+    if let Some(draft) = &main.annotation_review {
+        return if main.annotation_review_current() {
+            root.child(views::annotation_review::view(main, t, draft))
+        } else {
+            root
+        };
     }
     if let Some(draft) = &main.development_prompt {
         return root.child(views::development_prompt::view(main, t, draft));

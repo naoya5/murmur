@@ -20,6 +20,7 @@ use murmur_runtime::host::{Host, OverlayPhase, PillSnapshot, RuntimeHost};
 use rune::{Env, Ime, Key, KeyEvent, Runtime};
 
 mod agent_setup;
+mod annotation_review;
 mod dictionary_packs;
 
 use super::*;

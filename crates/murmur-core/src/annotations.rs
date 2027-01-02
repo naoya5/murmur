@@ -266,6 +266,53 @@ pub fn select_keyframes(signals: &Signals) -> Selection {
     selection
 }
 
+/// Review never equates two samples by average brightness. Even a one-line scroll on a
+/// flat background can move a mark. Distinct sampled frames remain distinct (max six).
+/// Consecutive strokes on the exact same sample still share a numbered picture.
+pub fn review_keyframes(signals: &Signals) -> Selection {
+    let mut selected = Selection::default();
+    let mut strokes: Vec<_> = signals.strokes.iter().collect();
+    strokes.sort_by_key(|s| (s.t0_ms, s.t1_ms));
+    for stroke in strokes {
+        let Some(sample) = sample_before(&signals.samples, stroke.t0_ms)
+            .filter(|i| signals.samples[*i].t_ms <= stroke.t0_ms)
+        else {
+            selected.dropped_groups += 1;
+            continue;
+        };
+        let number = if let Some(k) = selected.keyframes.last().filter(|k| k.sample == sample) {
+            k.n
+        } else {
+            if selected.keyframes.len() == MAX_KEYFRAMES {
+                selected.dropped_groups += 1;
+                continue;
+            }
+            let n = selected.keyframes.len() + 1;
+            selected.keyframes.push(Keyframe {
+                n,
+                t_ms: stroke.t0_ms,
+                sample,
+            });
+            n
+        };
+        if let Some(m) = selected.marks.last_mut().filter(|m| {
+            m.keyframe == number && stroke.t0_ms.saturating_sub(m.t1_ms) <= INK_GROUP_GAP_MS
+        }) {
+            m.t1_ms = m.t1_ms.max(stroke.t1_ms);
+            m.strokes.push(stroke.points.clone());
+        } else {
+            selected.marks.push(Mark {
+                keyframe: number,
+                label: selected.marks.len() as u32 + 1,
+                t0_ms: stroke.t0_ms,
+                t1_ms: stroke.t1_ms,
+                strokes: vec![stroke.points.clone()],
+            });
+        }
+    }
+    selected
+}
+
 // --- audio segments and their picture ---
 
 pub fn ms_to_samples(ms: Millis) -> usize {
@@ -759,6 +806,39 @@ mod tests {
         s.samples[7] = sample(3_500, grid(0.5));
         s.strokes = vec![stroke(2_000, 2_500), stroke(3_600, 3_800)];
         assert_eq!(ink_groups(&s).len(), 2);
+    }
+
+    #[test]
+    fn review_keeps_a_scroll_even_when_the_coarse_grids_and_stroke_times_match() {
+        let mut s = signals(5_000);
+        s.strokes = vec![
+            stroke(2_100, 2_180),
+            stroke(2_220, 2_310),
+            stroke(2_650, 2_690),
+        ];
+        let preview = review_keyframes(&s);
+        assert_eq!(preview.keyframes.len(), 2);
+        assert_eq!(preview.marks.len(), 2);
+        assert_eq!(preview.marks[0].strokes.len(), 2);
+        assert_eq!(preview.keyframes[1].sample, 5);
+        assert_eq!(select_keyframes(&s).keyframes.len(), 1);
+    }
+
+    #[test]
+    fn reviewed_strokes_follow_the_audio_clock_not_callback_order() {
+        let mut s = signals(5_000);
+        s.strokes = vec![stroke(3_100, 3_200), stroke(1_100, 1_250)];
+        let preview = review_keyframes(&s);
+        assert_eq!(
+            preview
+                .keyframes
+                .iter()
+                .map(|k| (k.n, k.t_ms, k.sample))
+                .collect::<Vec<_>>(),
+            [(1, 1_100, 2), (2, 3_100, 6)]
+        );
+        assert_eq!(keyframe_for_segment(3_200, &preview.keyframes), Some(2));
+        assert_eq!(preview.marks[0].t0_ms, 1_100);
     }
 
     #[test]

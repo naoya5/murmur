@@ -332,6 +332,8 @@ pub struct Settings {
     /// Experimental: screen annotations (pictures of the screen plus the spoken words). Off by
     /// default; while off, nothing of the feature runs.
     pub annotations_enabled: bool,
+    /// Open a private, copy-only preview instead of delivering a recording automatically.
+    pub annotations_review: bool,
     /// Hotkey that starts and stops an annotation recording (accelerator string).
     pub annotations_hotkey: String,
     /// How many days an annotation bundle is kept on disk.
@@ -403,6 +405,7 @@ impl Default for Settings {
             alternate_language_hotkey: None,
             onboarding_completed: false,
             annotations_enabled: false,
+            annotations_review: false,
             annotations_hotkey: DEFAULT_ANNOTATIONS_HOTKEY.to_owned(),
             annotations_retention_days: DEFAULT_ANNOTATIONS_RETENTION_DAYS,
             translate_enabled: false,
@@ -450,6 +453,7 @@ pub enum SettingKey {
     AlternateLanguageHotkey,
     OnboardingCompleted,
     AnnotationsEnabled,
+    AnnotationsReview,
     AnnotationsHotkey,
     AnnotationsRetentionDays,
     TranslateEnabled,
@@ -546,6 +550,7 @@ impl Settings {
             alternate_language_hotkey,
             onboarding_completed,
             annotations_enabled,
+            annotations_review,
             annotations_hotkey,
             annotations_retention_days,
             translate_enabled,
@@ -639,6 +644,10 @@ impl Settings {
         check(
             *annotations_enabled != new.annotations_enabled,
             SettingKey::AnnotationsEnabled,
+        );
+        check(
+            *annotations_review != new.annotations_review,
+            SettingKey::AnnotationsReview,
         );
         check(
             *annotations_hotkey != new.annotations_hotkey,
@@ -1067,6 +1076,7 @@ mod tests {
         assert_eq!(s.ui_language, UiLanguage::System);
         assert!(!s.onboarding_completed);
         assert!(!s.annotations_enabled);
+        assert!(!s.annotations_review);
         assert_eq!(s.annotations_hotkey, "Option+Shift+KeyS");
         assert_eq!(s.annotations_retention_days, 7);
         assert!(!s.translate_enabled);

@@ -183,6 +183,7 @@ pub fn annotation_json(
     chunks: &[Chunk],
     speech: &[SpeechSpan],
     status: AnnotationStatus,
+    review: bool,
 ) -> serde_json::Value {
     use chrono::TimeZone;
     use serde_json::json;
@@ -226,7 +227,7 @@ pub fn annotation_json(
             json!({
                 "start_ms": c.start_ms,
                 "end_ms": c.end_ms,
-                "picture": c.keyframe,
+                "picture": (!review || keyframes.iter().any(|k| k.n == c.keyframe)).then_some(c.keyframe),
                 "text": c.text.0,
             })
         })
@@ -640,7 +641,26 @@ mod tests {
                 end_ms: 2_900,
             }],
             AnnotationStatus::Ok,
+            false,
         );
+        let no_pictures = |review| {
+            annotation_json(
+                0,
+                100,
+                "ja",
+                None,
+                None,
+                None,
+                &[],
+                &[],
+                &chunks,
+                &[],
+                AnnotationStatus::TextOnly,
+                review,
+            )
+        };
+        assert_eq!(no_pictures(false)["chunks"][0]["picture"], 1);
+        assert!(no_pictures(true)["chunks"][0]["picture"].is_null());
         assert_eq!(json["version"], 2);
         assert_eq!(json["speech"][0]["start_ms"], 100);
         assert_eq!(json["speech"][0]["end_ms"], 2_900);

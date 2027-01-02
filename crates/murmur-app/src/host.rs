@@ -360,6 +360,7 @@ impl RuntimeHost for RuneHost {
             // re-reads what they change: the dictionary hint, the model choice, the refiner's
             // status. The read runs on the blocking pool.
             main.update(move |main: &mut Main, tx| {
+                main.reconcile_annotation_review(tx);
                 main.reconcile_quick_history_tx(tx);
                 main.settings_changed();
                 main.refresh();
@@ -402,6 +403,26 @@ impl RuntimeHost for RuneHost {
         if let Some(main) = main {
             main.update(Main::open_quick_history);
         }
+    }
+
+    fn show_annotation_review(
+        &self,
+        review: murmur_runtime::host::AnnotationReview,
+        settings: Arc<Settings>,
+    ) -> bool {
+        let Some(main) = self.main.lock().ok().and_then(|slot| slot.clone()) else {
+            return false;
+        };
+        let admission = Arc::new(crate::views::annotation_review::Admission::new(
+            std::time::Instant::now() + Duration::from_secs(1),
+        ));
+        let decision = admission.clone();
+        main.update(move |state, transaction| {
+            if !state.open_annotation_review(review, settings, transaction, &decision) {
+                decision.reject();
+            }
+        });
+        admission.wait()
     }
 
     fn show_development_prompt(&self, original: String, language: murmur_core::Language) -> bool {

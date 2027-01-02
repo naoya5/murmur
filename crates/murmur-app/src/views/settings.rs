@@ -681,6 +681,15 @@ fn experimental_groups(main: &Main, t: Tokens) -> Vec<El> {
             },
         ));
         ann_rows.push(annotations_permission_row(main, t));
+        ann_rows.push(switch_row(
+            t,
+            None,
+            "settings-annotations-review",
+            s.settings.annotations_review,
+            Some(s.settings.annotations_review_hint),
+            settings.annotations_review,
+            |settings, on| settings.annotations_review = on,
+        ));
         ann_rows.push(row_plain(
             t,
             Some(ui::Icon::Clock),
