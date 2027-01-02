@@ -1645,6 +1645,10 @@ impl Controller {
             candidates_dir: annotation.candidates_dir.clone(),
             origin: ctx.t_hotkey,
         };
+        let capture_settings = self.services.settings();
+        annotation.review_at_start = capture_settings
+            .annotations_review
+            .then_some(capture_settings);
         annotation.front = self.front_at_hotkey.take();
         annotation.target_bundle_id = annotation.front.as_ref().and_then(|f| f.bundle_id.clone());
         ctx.annotation = Some(annotation);
@@ -1838,6 +1842,7 @@ impl Controller {
             return;
         };
         let input = PlanInput {
+            review: annotation.review_at_start.is_some(),
             signals: annotation.signals.clone(),
             frame_of_sample: annotation.frame_of_sample.clone(),
             kept: annotation.kept.clone(),
@@ -2118,6 +2123,8 @@ impl Controller {
         let display = ann_session::display_facts(annotation.display.as_ref());
         let bundle_dir = annotation.bundle_dir.clone();
         let target_bundle_id = annotation.target_bundle_id.clone();
+        let review =
+            annotation.review_at_start.is_some() || self.services.settings().annotations_review;
         let delay = debug::compose_delay();
         task::spawn_blocking(move || {
             if let Some(delay) = delay {
@@ -2135,6 +2142,7 @@ impl Controller {
                 model_id.as_deref(),
                 display,
                 target_bundle_id.as_deref(),
+                review,
             )
             .map_or_else(ComposeResult::Failed, |c| {
                 ComposeResult::Rendered(c.rendered, started.elapsed().as_millis() as u64)
@@ -2210,6 +2218,7 @@ impl Controller {
             .then(|| annotation.plan.clone())
             .flatten()
             .unwrap_or_else(|| Planned {
+                exact_pictures: true,
                 selection: ann::Selection::default(),
                 pictures: Vec::new(),
                 regions: Vec::new(),
@@ -2224,6 +2233,53 @@ impl Controller {
             &annotation.chunks,
             words,
         );
+        // Enabling review even after capture must never let the legacy paste path run. If
+        // the picture payload was not prepared, fail closed rather than displaying other pixels.
+        if annotation.review_at_start.is_some()
+            || settings.annotations_review
+            || !settings.annotations_enabled
+        {
+            let review = if !settings.annotations_enabled
+                || !settings.annotations_review
+                || !annotation
+                    .review_at_start
+                    .as_ref()
+                    .is_some_and(|initial| Arc::ptr_eq(initial, &settings))
+            {
+                None
+            } else if with_pictures {
+                annotation.rendered.as_ref().and_then(|rendered| {
+                    ann_session::review_cards(
+                        session.0,
+                        ctx.language,
+                        &planned,
+                        &annotation.chunks,
+                        words,
+                        &rendered.previews,
+                    )
+                })
+            } else {
+                (!text.trim().is_empty()).then(|| crate::host::AnnotationReview {
+                    session: session.0,
+                    cards: vec![crate::host::AnnotationCard {
+                        number: 0,
+                        caption: text,
+                        picture: None,
+                    }],
+                })
+            };
+            let accepted = review
+                .is_some_and(|review| self.host.show_annotation_review(review, settings.clone()));
+            let outcome = if accepted {
+                DeliveryOutcome::Previewed
+            } else {
+                DeliveryOutcome::PreviewUnavailable
+            };
+            let _ = self
+                .tx
+                .send(Msg::Core(Event::Delivered { session, outcome }));
+            return;
+        }
         ctx.text = Some(text.clone());
         let front = annotation.front.take();
         let t_stop = ctx.t_stop;
@@ -2312,6 +2368,7 @@ impl Controller {
         let text_only_files = if annotation.rendered.is_none() {
             // No pictures on disk, so no picture and no mark in the record either.
             let planned = Planned {
+                exact_pictures: true,
                 selection: ann::Selection::default(),
                 pictures: Vec::new(),
                 regions: Vec::new(),

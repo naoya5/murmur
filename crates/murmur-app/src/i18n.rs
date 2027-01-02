@@ -341,6 +341,8 @@ pub struct SettingsText {
     pub apply_save: &'static str,
     pub experimental_title: &'static str,
     pub experimental_badge: &'static str,
+    pub annotations_review: &'static str,
+    pub annotations_review_hint: &'static str,
     pub annotations_toggle: &'static str,
     pub annotations_hint: &'static str,
     pub annotations_storage_note: &'static str,
@@ -706,6 +708,44 @@ impl PromptText {
                 empty: "Optional: enter your own text",
                 copy: "Copy prompt",
                 error: "Could not copy. Check secure input or clipboard availability.",
+            }
+        }
+    }
+}
+
+pub(crate) struct AnnotationReviewText {
+    pub title: &'static str,
+    pub help: &'static str,
+    pub image: &'static str,
+    pub words: &'static str,
+    pub empty: &'static str,
+    pub copy_image: &'static str,
+    pub copy_words: &'static str,
+    pub error: &'static str,
+}
+impl AnnotationReviewText {
+    pub fn new(ja: bool) -> Self {
+        if ja {
+            Self {
+                title: "注釈を確認",
+                help: "画像番号を選ぶと、同じ場面の説明が表示されます。自動貼り付けはしません。閉じても保存期間中は元の記録が残ります。",
+                image: "画像",
+                words: "対応する説明",
+                empty: "この場面の説明はありません。",
+                copy_image: "この画像をコピー",
+                copy_words: "この説明をコピー",
+                error: "コピーできませんでした。",
+            }
+        } else {
+            Self {
+                title: "Review annotations",
+                help: "Select a frame to see its words. Nothing is pasted automatically. Closing does not delete the saved bundle.",
+                image: "Frame",
+                words: "Associated words",
+                empty: "No words for this frame.",
+                copy_image: "Copy this image",
+                copy_words: "Copy these words",
+                error: "Could not copy.",
             }
         }
     }
@@ -1801,6 +1841,8 @@ pub static EN: Strings = Strings {
         apply_save: "The settings could not be saved",
         experimental_title: "Experimental",
         experimental_badge: "Preview",
+        annotations_review: "Review before sharing",
+        annotations_review_hint: "On stop, choose a picture or its words to copy. Nothing is pasted automatically.",
         annotations_toggle: "Screen annotations",
         annotations_hint: "Talk while you show your screen. Murmur pastes a few pictures and your \
                            words into the app in front.",
@@ -2340,6 +2382,8 @@ pub static JA: Strings = Strings {
         apply_save: "設定を保存できませんでした",
         experimental_title: "実験的な機能",
         experimental_badge: "実験中",
+        annotations_review: "共有前に確認",
+        annotations_review_hint: "録音停止後、画像とその説明を確認して選んだものだけコピーします。自動では貼り付けません。",
         annotations_toggle: "画面アノテーション",
         annotations_hint: "画面を見せながら話すと、数枚の画像と話した内容を、前面のアプリに貼り付けます。",
         annotations_storage_note: "画面の画像は、ここで決めた日数のあいだ、この Mac の中に保存されます。貼り付け先の AI アプリには画像が渡ります。録画中は、⇧ + クリックがほかのアプリに届きません。",

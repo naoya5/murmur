@@ -5,6 +5,7 @@
 //! blocking pool from `crate::host` when history or settings change, and inline when the window is
 //! built (and in the headless tests, which have no event loop to push into).
 
+pub(crate) mod annotation_review;
 pub(crate) mod development_prompt;
 pub mod dictionary;
 pub mod history;

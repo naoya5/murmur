@@ -940,6 +940,13 @@ fn delivered_text(outcome: DeliveryOutcome, t: &Strings) -> NoticeText {
 /// `annotationDelivered`: the words alone are a warning, the pictures and words a success.
 fn annotation_text(outcome: DeliveryOutcome, images: u32, t: &Strings) -> NoticeText {
     let words_only = images == 0;
+    if outcome == DeliveryOutcome::Previewed {
+        return NoticeText {
+            tone: Tone::Ok,
+            text: t.settings.annotations_review.to_owned(),
+            sub: None,
+        };
+    }
     if matches!(
         outcome,
         DeliveryOutcome::Previewed | DeliveryOutcome::PreviewUnavailable

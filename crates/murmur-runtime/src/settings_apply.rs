@@ -559,7 +559,7 @@ fn apply(
                 })
         }
         // The cleanup runs after the settings commit in `update`.
-        SettingKey::AnnotationsRetentionDays => Ok(()),
+        SettingKey::AnnotationsRetentionDays | SettingKey::AnnotationsReview => Ok(()),
         // Cleanup starts no process on enable. The UI guides to Models if its model is missing;
         // disable is applied after save, keeping a shared cleanup sidecar while translation is on.
         SettingKey::RefineEnabled => Ok(()),

@@ -286,6 +286,20 @@ impl App {
         Arc::clone(&self.settings.read())
     }
 
+    /// Serialize an explicit annotation copy against revocation (including off/on ABA).
+    pub fn with_annotation_review(&self, expected: &Arc<Settings>, action: impl FnOnce()) -> bool {
+        let current = self.settings.read();
+        if Arc::ptr_eq(&current, expected)
+            && current.annotations_enabled
+            && current.annotations_review
+        {
+            action();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn capture_settings(&self) -> (Arc<Settings>, MicSelectionGeneration) {
         self.settings.for_capture()
     }

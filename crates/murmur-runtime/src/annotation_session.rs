@@ -32,6 +32,7 @@ use crate::host::InkPoint;
 /// The state of one annotation session, from the hotkey to the save.
 pub struct AnnotationCtx {
     pub clock: RecordingClock,
+    pub review_at_start: Option<std::sync::Arc<murmur_core::settings::Settings>>,
     pub created_at_ms: i64,
     pub folder: String,
     pub bundle_dir: PathBuf,
@@ -67,6 +68,8 @@ pub struct AnnotationCtx {
 /// The outcome of the plan step.
 #[derive(Debug, Clone)]
 pub struct Planned {
+    /// Never associate a preview with a substituted nearest-kept picture.
+    pub exact_pictures: bool,
     pub selection: Selection,
     /// `candidates/<frame>.png` for each picture, in picture order.
     pub pictures: Vec<PathBuf>,
@@ -109,6 +112,7 @@ impl AnnotationCtx {
             .create(&candidates_dir)?;
         Ok(AnnotationCtx {
             clock,
+            review_at_start: None,
             created_at_ms,
             folder,
             bundle_dir,
@@ -193,6 +197,13 @@ impl AnnotationCtx {
             return false;
         }
         let t1_ms = t1_ms.max(t0_ms);
+        if self.review_at_start.is_some()
+            && let Some(index) = ann::sample_before(&self.signals.samples, t0_ms)
+            && self.signals.samples[index].t_ms <= t0_ms
+            && let Some(frame) = self.frame_of_sample.get(index).copied()
+        {
+            self.keep(frame);
+        }
         let out_of_order = self.ink_groups_dirty
             || self
                 .signals
@@ -262,6 +273,7 @@ impl AnnotationCtx {
 
 /// What the controller hands to `plan` (its own copies: the plan runs on another thread).
 pub struct PlanInput {
+    pub review: bool,
     pub signals: Signals,
     pub frame_of_sample: Vec<usize>,
     pub kept: BTreeSet<usize>,
@@ -285,12 +297,17 @@ pub fn plan(
             end_ms: ann::samples_to_ms(r.end),
         })
         .collect();
-    let mut selection = ann::select_keyframes(&input.signals);
+    let mut selection = if input.review {
+        ann::review_keyframes(&input.signals)
+    } else {
+        ann::select_keyframes(&input.signals)
+    };
 
     // A file for every picture: kept already, still in memory, or the nearest kept one.
     let mut kept: Vec<usize> = input.kept.iter().copied().collect();
     let mut pictures = Vec::with_capacity(selection.keyframes.len());
     let mut missing = Vec::new();
+    let mut exact_pictures = selection.dropped_groups == 0;
     for (i, keyframe) in selection.keyframes.iter().enumerate() {
         let frame = input.frame_of_sample.get(keyframe.sample).copied();
         let path_of = |frame: usize| input.candidates_dir.join(format!("{frame}.png"));
@@ -311,6 +328,13 @@ pub fn plan(
             },
             None => kept.last().copied(),
         };
+        exact_pictures &= chosen.is_some()
+            && chosen == frame
+            && input
+                .signals
+                .samples
+                .get(keyframe.sample)
+                .is_some_and(|s| s.t_ms <= keyframe.t_ms);
         match chosen {
             Some(frame) => pictures.push(path_of(frame)),
             None => missing.push(i),
@@ -348,6 +372,7 @@ pub fn plan(
         );
     }
     Planned {
+        exact_pictures,
         selection,
         pictures,
         regions: regions.to_vec(),
@@ -394,6 +419,7 @@ pub fn compose(
     model_id: Option<&str>,
     display: Option<DisplayFacts>,
     target_bundle_id: Option<&str>,
+    review: bool,
 ) -> Result<Composed, String> {
     let mut pictures: Vec<Bitmap> = Vec::with_capacity(planned.pictures.len());
     for path in &planned.pictures {
@@ -426,7 +452,8 @@ pub fn compose(
             marks,
         })
         .collect();
-    let rendered = draw::render(&frames, bundle_dir).map_err(|e| e.to_string())?;
+    let rendered =
+        draw::render_for_delivery(&frames, bundle_dir, review).map_err(|e| e.to_string())?;
     let status = status_of(words, true, true);
     // The saved text is the one an ordinary app receives (no paths).
     let summary = summary_text(
@@ -473,6 +500,64 @@ pub fn summary_text(
         speech: &planned.speech_spans(),
         transcription_failed: words == ComposeWords::Failed,
     })
+}
+
+/// Keep the original picture/mark numbers. A swipe or omitted card must never remap words
+/// onto another image. No file paths are sent to the UI or placed in a caption.
+pub fn review_cards(
+    session: u64,
+    language: Language,
+    planned: &Planned,
+    chunks: &[Chunk],
+    words: ComposeWords,
+    pictures: &[crate::host::AnnotationPicture],
+) -> Option<crate::host::AnnotationReview> {
+    let keys = &planned.selection.keyframes;
+    if !planned.exact_pictures
+        || keys.is_empty()
+        || keys.len() != pictures.len()
+        || keys.len() > ann::MAX_KEYFRAMES
+        || keys.iter().enumerate().any(|(i, k)| k.n != i + 1)
+        || chunks
+            .iter()
+            .any(|c| c.keyframe == 0 || c.keyframe > keys.len())
+    {
+        return None;
+    }
+    let speech = planned.speech_spans();
+    let cards = keys
+        .iter()
+        .zip(pictures)
+        .map(|(k, picture)| {
+            let chunks: Vec<_> = chunks
+                .iter()
+                .filter(|c| c.keyframe == k.n)
+                .cloned()
+                .collect();
+            let marks: Vec<_> = planned
+                .selection
+                .marks
+                .iter()
+                .filter(|m| m.keyframe == k.n)
+                .cloned()
+                .collect();
+            let caption = ann::summary_text(&Summary {
+                language,
+                target: PasteTarget::Other,
+                bundle_dir: "",
+                marks: &marks,
+                chunks: &chunks,
+                speech: &speech,
+                transcription_failed: words == ComposeWords::Failed,
+            });
+            crate::host::AnnotationCard {
+                number: k.n,
+                picture: Some(picture.clone()),
+                caption,
+            }
+        })
+        .collect();
+    Some(crate::host::AnnotationReview { session, cards })
 }
 
 /// The row status: failed words win, then pictures wanted but not made, else ok.
@@ -562,6 +647,7 @@ mod tests {
             speech: Vec::new(),
         };
         let input = PlanInput {
+            review: false,
             signals,
             frame_of_sample: (0..6).collect(),
             kept: [3].into_iter().collect(),
@@ -588,6 +674,7 @@ mod tests {
             speech: Vec::new(),
         };
         let input = PlanInput {
+            review: false,
             signals,
             frame_of_sample: (0..6).collect(),
             kept: BTreeSet::new(),
@@ -605,6 +692,7 @@ mod tests {
     #[test]
     fn words_before_the_first_picture_are_in_the_first_segment() {
         let planned = Planned {
+            exact_pictures: true,
             selection: Selection {
                 keyframes: vec![Keyframe {
                     n: 1,
@@ -652,6 +740,7 @@ mod tests {
     #[test]
     fn no_plan_means_no_pictures_wanted() {
         let planned = Planned {
+            exact_pictures: true,
             selection: Selection::default(),
             pictures: Vec::new(),
             regions: Vec::new(),
