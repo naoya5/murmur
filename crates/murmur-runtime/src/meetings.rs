@@ -68,6 +68,8 @@ mod mic_control;
 pub use mic_control::MicMode;
 use mic_control::{MicControl, MicJob, MicResult, record_mic_stop, track_info, trim_gaps};
 mod imported;
+#[cfg(target_os = "macos")]
+pub use imported::stdout::FileTranscription;
 pub use imported::{IMPORT_PAGE_SIZE, ImportError, ImportSelection, ImportStatus, ImportView};
 mod preview;
 pub use preview::{Caption, PreviewSnapshot};

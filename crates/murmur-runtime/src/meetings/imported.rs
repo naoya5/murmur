@@ -8,6 +8,9 @@ use crate::adapters::store::{ImportDetail, ImportId, ImportSummary, ImportTurn, 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
+#[cfg(target_os = "macos")]
+pub mod stdout;
+
 /// Opaque identity pin returned after a user explicitly chooses a path. No
 /// contents read; never persisted or logged. Consumed by confirmation.
 pub struct ImportSelection {

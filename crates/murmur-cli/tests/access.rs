@@ -309,6 +309,8 @@ fn stdio_negotiates_then_rechecks_consent_for_each_tool_call() {
     assert_eq!(send(show())["result"]["isError"], true);
     f.enable(true);
     for req in [
+        // The explicit local file command is not an agent capability, even with consent.
+        call("transcribe", json!({"file":"fixture.wav"})),
         call("delete_meeting", json!({})),
         call("list_meetings", json!({"path":"other"})),
         call("get_transcript", json!({"meeting":"latest","audio":true})),

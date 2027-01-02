@@ -91,6 +91,14 @@ fn sealed_bundle_round_trip_and_mismatched_helper_is_refused() {
         .find_map(|l| l.strip_prefix("CDHash="))
         .unwrap();
     assert_eq!(hash.len(), 40);
+    let cli = mac.join("murmur");
+    fs::copy(std::env::current_exe().unwrap(), &cli).unwrap();
+    command(
+        Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--identifier"])
+            .arg(format!("io.github.naoya5.murmur.cli.{hash}"))
+            .arg(&cli),
+    );
     fs::write(app.join("Contents/Info.plist"),format!(r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleExecutable</key><string>murmur-app</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleIdentifier</key><string>example.test.MurmurCodec</string><key>MurmurImportCodecCDHash</key><string>{hash}</string></dict></plist>"#)).unwrap();
     command(
         Command::new("/usr/bin/codesign")
@@ -115,8 +123,8 @@ fn sealed_bundle_round_trip_and_mismatched_helper_is_refused() {
                 .arg(root.join(format!("{c}.m4a"))),
         );
     }
-    let run = |reject: bool| {
-        let mut c = Command::new(&host);
+    let run = |parent: &Path, reject: bool| {
+        let mut c = Command::new(parent);
         c.env_clear()
             .env(FLAG, root)
             .arg("--exact")
@@ -127,7 +135,8 @@ fn sealed_bundle_round_trip_and_mismatched_helper_is_refused() {
         }
         command(&mut c);
     };
-    run(false);
+    run(&host, false);
+    run(&cli, false);
     fs::remove_file(&codec).unwrap();
     fs::copy("/usr/bin/false", &codec).unwrap();
     // A replacement signed helper still cannot receive the selected FD. Re-seal the
@@ -137,5 +146,6 @@ fn sealed_bundle_round_trip_and_mismatched_helper_is_refused() {
             .args(["--force", "--sign", "-"])
             .arg(&app),
     );
-    run(true);
+    run(&host, true);
+    run(&cli, true);
 }

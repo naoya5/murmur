@@ -1,7 +1,9 @@
 # Read Meetings from a terminal or a local agent
 
 The bundled `murmur` executable reads retained meeting transcripts without starting the app,
-a model, a microphone, or a network listener. It is not a general history or filesystem tool.
+a model, a microphone, or a network listener. These read-only commands are not general history
+or filesystem tools. The separate [explicit file transcription command](file-transcription-cli.md)
+runs a recognizer only on a file you name. It is never available through the Meetings MCP server.
 
 1. Open **Settings > Recording**. Enable **Meetings**, then **Allow CLI and MCP access**.
    Both are off by default. Capture and finish a meeting in the app.
