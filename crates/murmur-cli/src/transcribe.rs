@@ -14,7 +14,8 @@ const HELP: &str = "murmur transcribe <file> [--language ja|en] [--model <catalo
 Transcribe one local WAV (PCM) or M4A (AAC-LC/ALAC) to stdout; maximum one hour.
 Japanese is the default. Only installed recognition and Silero VAD models are used.
 No recording, downloads, clipboard, history, or saved meeting. Ctrl-C cancels.
-Use -- before a filename starting with -. Errors go to stderr; no partial transcript.";
+Use -- before a filename starting with -. Errors go to stderr. Output starts only after
+recognition succeeds; an interrupted or failed write can leave partial output.";
 type Failure = (u8, &'static str);
 const USAGE: Failure = (2, "Invalid arguments. Run murmur transcribe --help.");
 
