@@ -335,6 +335,18 @@ With Meetings on, a separate **Allow CLI and MCP access** switch lets local tool
 saved captured-meeting transcripts, not imported audio files. A connected agent may send them off this Mac. See the
 [read-only CLI and MCP guide](docs/meetings-cli.md) before enabling it.
 
+To transcribe a local file **without saving a meeting**:
+
+```sh
+/Applications/Murmur.app/Contents/MacOS/murmur transcribe ./interview.m4a --language ja
+```
+
+The bundled CLI prints the transcript to stdout. It uses an already installed
+recognizer and Silero VAD; no downloads, microphone, history, or clipboard.
+This does not grant access to meeting records or add an MCP tool.
+[File formats, model selection and exit codes](docs/file-transcription-cli.md).
+
+
 To hand off only a relevant part, select a saved meeting and choose **Share excerpt**.
 Enter start and end times up to five minutes apart, review the quoted turns, then choose
 **Copy this excerpt**. A turn that crosses a boundary is omitted, not clipped. The excerpt

@@ -151,6 +151,12 @@ const ENTRIES: &[Entry] = &[
         suggestion,
         "meeting prompt notification 会議 通知"
     ),
+    Entry {
+        tab: Recording,
+        key: "settings-agent-setup",
+        label: |s| s.agent_setup().title,
+        aliases: "agents setup mcp codex claude code opencode cli エージェント 連携 接続",
+    },
     entry!(
         Recording,
         "settings-meetings-agent-access",
@@ -420,6 +426,7 @@ fn jump(main: &mut Main, tx: &mut Tx, entry: Entry) {
 }
 
 fn open(main: &mut Main, tx: &mut Tx) {
+    main.settings_ui.agent_setup.close();
     main.settings_ui.open = None;
     main.settings_ui.listening = None;
     main.settings_ui.clear_retention_preview();

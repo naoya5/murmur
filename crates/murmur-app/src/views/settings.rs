@@ -31,6 +31,7 @@ use crate::theme::{Tokens, space, text as type_};
 use crate::ui::{self, Confirm, Recorded};
 use crate::updater;
 
+pub(crate) mod agent_setup;
 mod completed_retention;
 mod microphone;
 mod modes;
@@ -111,6 +112,7 @@ pub struct State {
     #[cfg(test)]
     pub(crate) device_fixture: Option<Vec<InputDevice>>,
     modes: modes::Editor,
+    pub(crate) agent_setup: agent_setup::Setup,
     completed_retention: completed_retention::Editor,
     pub(crate) rules: rules::Editor,
 }
@@ -130,6 +132,7 @@ impl Default for State {
             #[cfg(test)]
             device_fixture: None,
             modes: Default::default(),
+            agent_setup: Default::default(),
             completed_retention: Default::default(),
             rules: Default::default(),
         }
@@ -154,6 +157,7 @@ impl State {
             self.invalidate_profile_pick();
             self.clear_retention_preview();
             self.rules.close();
+            self.agent_setup.close();
             self.tab = tab;
             if tab == SettingsTab::Recording {
                 self.devices.take();
@@ -187,6 +191,7 @@ pub fn view(main: &Main, t: Tokens) -> El {
     }
     let body = match state.tab {
         SettingsTab::General => general(main, t),
+        SettingsTab::Recording if state.agent_setup.open => agent_setup::view(main, t),
         SettingsTab::Recording => recording(main, t),
         SettingsTab::Output => output(main, t),
         SettingsTab::Privacy => privacy(main, t),
@@ -920,6 +925,7 @@ fn meetings_group(main: &Main, t: Tokens) -> El {
             |settings, allow| settings.meetings_agent_access = allow,
         ));
     }
+    rows.push(agent_setup::trigger(main, t));
     if main.meeting_privacy_saving {
         rows.push(ui::note_row(
             t,
