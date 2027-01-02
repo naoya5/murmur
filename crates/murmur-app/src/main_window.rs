@@ -970,6 +970,7 @@ impl Main {
         if !accepted {
             return false;
         }
+        self.history.reformat.close();
         self.settings_ui.agent_setup.close();
         self.library.clear_chapters();
         self.toasts.clear();
@@ -1017,6 +1018,7 @@ impl Main {
 
     pub(crate) fn close_annotation_review(&mut self) {
         if let Some(draft) = self.annotation_review.take() {
+            self.history.reformat.close();
             if draft.return_to_other_app
                 && let Some(handle) = self.handle()
             {
@@ -1083,7 +1085,9 @@ impl Main {
             services.with_annotation_review(&expected, session, || {
                 if permitted() && draft.opened.elapsed() < Duration::from_secs(180) {
                     valid = true;
-                    draft.spelling_action(session, index, generation, action, copy);
+                    draft.spelling_action(session, index, generation, action, |term| {
+                        self.history.reformat.try_annotation_copy(|| copy(term))
+                    });
                 }
             });
             if !valid && draft.session == session {
@@ -1113,8 +1117,16 @@ impl Main {
                     session,
                     index,
                     picture,
-                    |bytes| murmur_runtime::adapters::output::copy_png(bytes).is_ok(),
-                    |text| murmur_runtime::adapters::output::copy_text(text).is_ok(),
+                    |bytes| {
+                        self.history.reformat.try_annotation_copy(|| {
+                            murmur_runtime::adapters::output::copy_png(bytes).is_ok()
+                        })
+                    },
+                    |text| {
+                        self.history.reformat.try_annotation_copy(|| {
+                            murmur_runtime::adapters::output::copy_text(text).is_ok()
+                        })
+                    },
                 );
             }) {
                 tx.settle();

@@ -744,7 +744,7 @@ impl AnnotationReviewText {
                 copy_term: "単語をコピー",
                 copy_image: "この画像をコピー",
                 copy_words: "この説明をコピー",
-                error: "コピーできませんでした。",
+                error: "コピーできませんでした。少し待ってもう一度試してください。",
             }
         } else {
             Self {
@@ -760,7 +760,7 @@ impl AnnotationReviewText {
                 copy_term: "Copy term",
                 copy_image: "Copy this image",
                 copy_words: "Copy these words",
-                error: "Could not copy.",
+                error: "Could not copy. Wait a moment and try again.",
             }
         }
     }

@@ -260,3 +260,69 @@ fn spelling_review_never_rewrites_and_fences_every_manual_copy() {
     screen.settle();
     assert!(!screen.has("annotation-review"));
 }
+
+#[test]
+fn history_result_cannot_publish_across_annotation_admission_or_overwrite_term_copy() {
+    use crate::views::annotation_review::spelling::Action;
+    use murmur_core::settings::{DictionaryEntry, DictionaryScope};
+    let mut screen = screen();
+    let mut settings = (*screen.services.settings()).clone();
+    settings.history_reformat_enabled = true;
+    settings.dictionary.push(DictionaryEntry {
+        id: "test".into(),
+        written: "Rust".into(),
+        readings: vec!["ラスト".into()],
+        scope: DictionaryScope::Ja,
+    });
+    screen.services.replace_settings(settings);
+    let settings = screen.services.settings();
+    let mut review = fixture(&screen);
+    review.cards[0].caption = "ラスト".into();
+    let admission = Admission::new(Instant::now() + Duration::from_secs(2));
+    let mut permit = None;
+    let mut ticket = 0;
+    screen.rt.update(|m, _| {
+        m.tab = Tab::History;
+        ticket = m.history.reformat.start("prior", Default::default());
+        permit = Some(m.history.reformat.copy_permit());
+    });
+    let old = permit.unwrap();
+    old.serialized(|| {
+        screen.rt.update(|m, tx| {
+            assert!(m.load_annotation_review(review, settings, tx, &admission, || true));
+            assert!(!old.current() && !m.history.reformat.accepts(ticket));
+            m.spelling_with((7, 0, 0), Action::Open, tx, || true, |_| panic!());
+            m.spelling_with(
+                (7, 0, 1),
+                Action::Copy(0),
+                tx,
+                || true,
+                |_| panic!("prior write in flight"),
+            );
+            assert_eq!(m.annotation_review.as_ref().unwrap().feedback, Some(false));
+        });
+    })
+    .unwrap();
+    assert!(
+        old.serialized(|| panic!("queued obsolete History write"))
+            .is_none()
+    );
+    let mut copied = None;
+    screen.rt.update(|m, tx| {
+        m.spelling_with(
+            (7, 0, 1),
+            Action::Copy(0),
+            tx,
+            || true,
+            |term| {
+                copied = Some(term.to_owned());
+                true
+            },
+        );
+        assert_eq!(m.annotation_review.as_ref().unwrap().feedback, Some(true));
+        m.close_annotation_review();
+        assert!(!old.current());
+        assert!(m.history.reformat.copy_permit().current());
+    });
+    assert_eq!(copied.as_deref(), Some("Rust"));
+}
