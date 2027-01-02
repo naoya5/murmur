@@ -4,7 +4,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-// Only the user-launched QA binary presents a window. --self-test runs in memory; neither mode
+// Only the user-launched QA binary presents a window. --self-test uses generated fixtures; neither mode
 // requests TCC, samples another app, changes settings, writes speech/history or uses a pasteboard.
 @MainActor final class Demo: NSObject, NSApplicationDelegate, NSWindowDelegate {
     lazy var window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 430),
@@ -108,6 +108,25 @@ func selfTest() throws {
     CGImageDestinationAddImage(dst, img, nil); try check(CGImageDestinationFinalize(dst))
     let snapshot = Strip.decode(bytes as Data); try check(snapshot != nil)
     try check(Strip.decode(Data()) == nil && Strip.decode(Data(repeating: 1, count: Strip.maxBytes+1)) == nil)
+    // Only test-owned scratch files go through the same descriptor path as an explicit pick.
+    let fm = FileManager.default, dir = FileManager.default.temporaryDirectory.appendingPathComponent("murmur-ocr-" + UUID().uuidString)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? fm.removeItem(at: dir) }
+    let file = dir.appendingPathComponent("fixture.png"), link = dir.appendingPathComponent("alias.png")
+    try (bytes as Data).write(to: file)
+    try check(Strip.openSelected(file) != nil && Strip.openSelected(dir) == nil)
+    try fm.createSymbolicLink(at: link, withDestinationURL: file)
+    try check(Strip.openSelected(link) == nil)
+    try Data([0x50,0x4e,0x47]).write(to: file); try check(Strip.openSelected(file) == nil)
+    try Data(repeating: 0, count: Strip.maxBytes + 1).write(to: file); try check(Strip.openSelected(file) == nil)
+    for (w,h) in [(961,1),(1,145)] {
+        let ctx = CGContext(data: nil,width: w,height: h,bitsPerComponent: 8,bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(),bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        let big = NSMutableData()
+        guard let image = ctx?.makeImage(), let out = CGImageDestinationCreateWithData(big, UTType.png.identifier as CFString, 1, nil) else { throw FixtureError.image }
+        CGImageDestinationAddImage(out,image,nil); try check(CGImageDestinationFinalize(out))
+        try (big as Data).write(to: file); try check(Strip.openSelected(file) == nil)
+    }
     var r = Review()
     r.set(snapshot, sample: .last)
     try check(r.verdict == .preview && r.original == "ラスト")

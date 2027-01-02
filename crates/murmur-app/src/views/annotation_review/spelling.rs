@@ -26,10 +26,8 @@ fn kana(c: char) -> bool {
     ('ァ'..='ヺ').contains(&c) || c == 'ー'
 }
 
-fn boundary(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(c, '、' | '。' | '「' | '」' | '『' | '』' | '！' | '？'
-        | 'ぁ'..='ゖ' | '一'..='鿿')
+fn phrase_break(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '、' | '。' | '「' | '」' | '『' | '』' | '！' | '？')
 }
 
 fn suggestions(caption: &str, dictionary: &[DictionaryEntry]) -> Vec<(String, String)> {
@@ -37,27 +35,39 @@ fn suggestions(caption: &str, dictionary: &[DictionaryEntry]) -> Vec<(String, St
         return Vec::new();
     }
     let mut readings = HashSet::new();
-    // Retain whole runs only. Do not look inside URLs, identifiers, or compound katakana.
-    let mut start = None;
-    let mut previous = None;
-    let mut eligible_start = false;
-    for (i, ch) in caption
-        .char_indices()
-        .chain(std::iter::once((caption.len(), ' ')))
-    {
-        if kana(ch) {
-            if start.is_none() {
-                start = Some(i);
-                eligible_start = previous.is_none_or(boundary);
-            }
-        } else if let Some(a) = start.take()
-            && eligible_start
-            && boundary(ch)
-            && i - a <= 128
+    // Skip mixed ASCII/code phrases altogether, including a kana reading in the middle
+    // of an otherwise Japanese URL path. A missed offer is preferable to a misleading one.
+    for phrase in caption.split(phrase_break) {
+        if phrase.is_empty()
+            || phrase.bytes().any(|b| b.is_ascii())
+            || phrase
+                .chars()
+                .any(|c| matches!(c, '／' | '＿' | '＠' | '：'))
         {
-            readings.insert(&caption[a..i]);
+            continue;
         }
-        previous = Some(ch);
+        let boundary = |c: char| matches!(c, ' ' | 'ぁ'..='ゖ' | '一'..='鿿');
+        let mut start = None;
+        let mut previous = None;
+        let mut eligible_start = false;
+        for (i, ch) in phrase
+            .char_indices()
+            .chain(std::iter::once((phrase.len(), ' ')))
+        {
+            if kana(ch) {
+                if start.is_none() {
+                    start = Some(i);
+                    eligible_start = previous.is_none_or(boundary);
+                }
+            } else if let Some(a) = start.take()
+                && eligible_start
+                && boundary(ch)
+                && i - a <= 128
+            {
+                readings.insert(&phrase[a..i]);
+            }
+            previous = Some(ch);
+        }
     }
     let mut rows = BTreeSet::new();
     for e in dictionary {
@@ -124,6 +134,8 @@ mod tests {
             "myラスト",
             "ラスト_0",
             "x.test/ラスト",
+            "https://example.test/日本語ラストです",
+            "my_日本ラストです",
             "ラスト・チャンス",
             "ラストスパート",
         ] {
