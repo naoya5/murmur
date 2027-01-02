@@ -39,20 +39,30 @@ use crate::updater;
 
 mod history_reformat;
 
+use crate::views::{
+    self, Snapshot, dictionary, history, home, meetings, models, onboarding, settings,
+};
+use murmur_runtime::meetings::ControlStamp;
+
 struct PlainCopy {
     permit: crate::views::history::reformat::CopyPermit,
     body: String,
 }
 
 impl PlainCopy {
-    fn write(self, write: impl FnOnce(&str) -> bool) -> Option<bool> {
-        self.permit.serialized(|| write(&self.body))
+    fn write(
+        self,
+        secure: impl FnOnce() -> bool,
+        write: impl FnOnce(&str) -> bool,
+    ) -> Option<bool> {
+        self.permit
+            .serialized(|| {
+                let denied = secure();
+                self.permit.current().then(|| !denied && write(&self.body))
+            })
+            .flatten()
     }
 }
-use crate::views::{
-    self, Snapshot, dictionary, history, home, meetings, models, onboarding, settings,
-};
-use murmur_runtime::meetings::ControlStamp;
 
 /// The window's size in points: room for the sidebar and a content panel.
 pub const SIZE: (f32, f32) = (980.0, 660.0);
@@ -1496,9 +1506,8 @@ impl Main {
         let receipt = job.permit.clone();
         self.run(
             move || {
-                job.write(|value| {
-                    !macos::secure_input_enabled()
-                        && murmur_runtime::adapters::output::copy_text(value).is_ok()
+                job.write(macos::secure_input_enabled, |value| {
+                    murmur_runtime::adapters::output::copy_text(value).is_ok()
                 })
             },
             move |main, result| main.finish_plain_copy(&receipt, result),

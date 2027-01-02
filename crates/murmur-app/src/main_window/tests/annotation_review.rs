@@ -341,7 +341,10 @@ fn annotation_invalidates_deferred_raw_text_and_its_receipt_but_not_a_fresh_copy
         assert!(!receipt.current());
         assert!(
             prior
-                .write(|_| panic!("stale raw text published"))
+                .write(
+                    || panic!("stale OS query"),
+                    |_| panic!("stale raw text published")
+                )
                 .is_none()
         );
         assert!(m.prepare_plain_copy("old control").is_none());
@@ -350,9 +353,25 @@ fn annotation_invalidates_deferred_raw_text_and_its_receipt_but_not_a_fresh_copy
         m.close_annotation_review();
         m.finish_plain_copy(&receipt, Some(true));
         assert!(m.toasts.is_empty());
+        let delayed = m
+            .prepare_plain_copy("cancel during secure-input lookup")
+            .unwrap();
+        let ok = delayed.write(
+            || {
+                m.history.reformat.close();
+                false
+            },
+            |_| panic!("revoked during OS check"),
+        );
+        assert!(ok.is_none());
+        let denied = m.prepare_plain_copy("explicit but protected").unwrap();
+        assert_eq!(
+            denied.write(|| true, |_| panic!("secure input")),
+            Some(false)
+        );
         let fresh = m.prepare_plain_copy("explicit fresh memo").unwrap();
         let current = fresh.permit.clone();
-        let ok = fresh.write(|s| s == "explicit fresh memo");
+        let ok = fresh.write(|| false, |s| s == "explicit fresh memo");
         assert_eq!(ok, Some(true));
         m.finish_plain_copy(&current, ok);
         assert_eq!(m.toasts.len(), 1);
