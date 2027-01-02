@@ -2358,7 +2358,9 @@ name = "murmur-cli"
 version = "0.4.0"
 dependencies = [
  "chrono",
+ "libc",
  "murmur-core",
+ "murmur-runtime",
  "rusqlite",
  "serde",
  "serde_json",

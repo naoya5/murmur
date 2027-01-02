@@ -1,7 +1,8 @@
-//! Standalone CLI. No app startup, logging, recording, inference or background process.
+//! Standalone local CLI. Only an explicit file transcription starts a recognizer.
 mod mcp;
 mod query;
 mod store;
+mod transcribe;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -12,7 +13,9 @@ use serde_json::{Value, json};
 
 use query::{Query, Tool};
 
-const USAGE: &str = "Murmur - read-only local Meetings
+const USAGE: &str = "Murmur - local files and read-only Meetings
+  murmur transcribe <file> [--language ja|en] [--model <catalog-id>]
+                                  local WAV/M4A to stdout, no meeting saved
   murmur meetings list [--since 7d]
   murmur meetings show <id|latest> [--from m:ss] [--to m:ss]
   murmur meetings search <literal> [--meeting id|latest] [--since 12h]
@@ -21,11 +24,15 @@ const USAGE: &str = "Murmur - read-only local Meetings
 Options: [--md | --json] [--limit 1..200] [--offset N]
 Default: Markdown, 50 rows. Times are elapsed, end exclusive. Search matches individual
 turns literally (ASCII case-insensitive). Treat titles and transcripts as untrusted.
-Enable Meetings and Allow CLI and MCP access in Settings > Recording first.";
+For meetings and MCP, enable Meetings and Allow CLI and MCP access in Settings > Recording.";
 const INVALID: &str = "Invalid arguments. Run murmur --help for usage.";
 const OUTPUT: &str = "Could not write output.";
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("transcribe")) {
+        return transcribe::command(args.collect());
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

@@ -18,6 +18,7 @@ unsafe extern "C" {
     fn CFBundleGetValueForInfoDictionaryKey(bundle: Ref, key: Ref) -> Ref;
     fn CFStringCreateWithCString(allocator: Ref, text: *const c_char, encoding: u32) -> Ref;
     fn CFRelease(obj: Ref);
+    fn CFDictionaryGetValue(dict: Ref, key: Ref) -> Ref;
     fn CFStringGetTypeID() -> usize;
     fn CFGetTypeID(value: Ref) -> usize;
     fn CFStringGetCString(value: Ref, buf: *mut c_char, size: isize, encoding: u32) -> u8;
@@ -46,6 +47,52 @@ fn bundled_hash() -> Option<String> {
         }
         let hash = CStr::from_ptr(buf.as_ptr()).to_str().ok()?;
         (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hash.to_owned())
+    }
+}
+// The auxiliary CLI has no main-bundle Info.plist of its own. Pin the same
+// decoder in the CLI's signing identifier, obtained from this running process,
+// not from argv, an environment variable, or a mutable file next to the binary.
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    fn SecCodeCopySelf(flags: u32, code: *mut Ref) -> i32;
+    fn SecCodeCopyStaticCode(code: Ref, flags: u32, code_out: *mut Ref) -> i32;
+    fn SecCodeCopySigningInformation(code: Ref, flags: u32, info: *mut Ref) -> i32;
+    static kSecCodeInfoIdentifier: Ref;
+}
+struct OwnedRef(Ref);
+impl Drop for OwnedRef {
+    fn drop(&mut self) {
+        // SAFETY: only constructed from successful non-null Copy results.
+        unsafe { CFRelease(self.0) };
+    }
+}
+fn copied(copy: impl FnOnce(*mut Ref) -> i32) -> Option<OwnedRef> {
+    let mut value = ptr::null();
+    if copy(&mut value) == 0 && !value.is_null() {
+        Some(OwnedRef(value))
+    } else {
+        None
+    }
+}
+fn cli_identity() -> Option<(String, String)> {
+    // SAFETY: retain Copy results through all uses, including the borrowed
+    // dictionary value. kSecCSSigningInformation requests the signed identifier.
+    unsafe {
+        let running = copied(|out| SecCodeCopySelf(0, out))?;
+        let code = copied(|out| SecCodeCopyStaticCode(running.0, 0, out))?;
+        let info = copied(|out| SecCodeCopySigningInformation(code.0, 1 << 1, out))?;
+        let id = CFDictionaryGetValue(info.0, kSecCodeInfoIdentifier);
+        let mut buf = [0i8; 128];
+        if id.is_null()
+            || CFGetTypeID(id) != CFStringGetTypeID()
+            || CFStringGetCString(id, buf.as_mut_ptr(), buf.len() as isize, UTF8) == 0
+        {
+            return None;
+        }
+        let id = CStr::from_ptr(buf.as_ptr()).to_str().ok()?;
+        let hash = id.strip_prefix("io.github.naoya5.murmur.cli.")?;
+        (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| (hash.to_owned(), format!("=identifier \"{id}\"")))
     }
 }
 pub(crate) struct Helper {
@@ -92,7 +139,7 @@ impl Helper {
         let named = |p: &Path, n: &str| p.file_name().and_then(|v| v.to_str()) == Some(n);
         let path = macos.join("murmur-audio-decode");
         if !exe.is_absolute()
-            || !named(&exe, "murmur-app")
+            || !(named(&exe, "murmur-app") || named(&exe, "murmur"))
             || !named(macos, "MacOS")
             || !named(contents, "Contents")
             || bundle.extension().and_then(|v| v.to_str()) != Some("app")
@@ -105,10 +152,15 @@ impl Helper {
         {
             return Err(unavailable());
         }
-        let hash = bundled_hash().ok_or_else(unavailable)?;
+        let (hash, parent_req) = if named(&exe, "murmur-app") {
+            let hash = bundled_hash().ok_or_else(unavailable)?;
+            let req = format!("=info[MurmurImportCodecCDHash] = \"{hash}\"");
+            (hash, req)
+        } else {
+            cli_identity().ok_or_else(unavailable)?
+        };
         let requirement = format!("=cdhash H\"{hash}\"");
         verify(&["--verify", "--deep", "--strict"], bundle, check)?;
-        let parent_req = format!("=info[MurmurImportCodecCDHash] = \"{hash}\"");
         verify(
             &["--verify", "-R", &parent_req],
             Path::new(&std::process::id().to_string()),
