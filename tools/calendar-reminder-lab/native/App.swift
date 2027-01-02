@@ -21,12 +21,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var source: Source?, scope = Fence(), operation = Fence(), observer: NSObjectProtocol?
     var options: [CalendarOption] = [], handles: [String: UInt64] = [:], next: UInt64 = 0
     var selected: String?, asking = false, listing = false, busy = false
-    var choices: [UInt64] = [], visibleNotice: UInt64 = 0, published: (Int64,UInt64)?
+    var choices: Set<UInt64> = [], visibleNotice: UInt64 = 0, published: (Int64,UInt64)?
     var buttons: [NSButton] = []
     var timer: Timer?, pendingSince: (Int64,UInt64)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        window.title = "Murmur  •  Calendar QA"; window.delegate = self
+        window.title = "Murmur  •  Calendar QA"; window.delegate = self; window.isRestorable = false
         column.orientation = .vertical; column.alignment = .leading; column.spacing = 11
         column.edgeInsets = NSEdgeInsets(top: 22,left: 24,bottom: 22,right: 24)
         window.contentView = column
@@ -54,7 +54,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func clearView() {
         choices = []; visibleNotice = 0; published = nil; times.removeAllItems()
-        times.addItem(withTitle:"時刻を選択…"); times.isEnabled = false
+        times.menu?.addItem(pickerItem("時刻を選択…")); times.isEnabled = false
     }
     func controls() {
         calendars.isEnabled = selected == nil && !options.isEmpty
@@ -136,26 +136,27 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.async {
                 guard self.scope === fence, fence.open, self.listing, NSApp.isActive, source.granted else { return }
                 self.options = result ?? []; self.listing = false
-                self.calendars.removeAllItems(); self.calendars.addItem(withTitle:"カレンダーを選択…")
-                for option in self.options { self.calendars.addItem(withTitle:option.label) }
+                self.calendars.removeAllItems(); self.calendars.menu?.addItem(pickerItem("カレンダーを選択…"))
+                for option in self.options { self.calendars.menu?.addItem(pickerItem(option.label,value:option.id)) }
                 if self.options.isEmpty { self.status.stringValue = "特定できるカレンダーがありません（同名は非表示）。" }
                 self.controls()
             }
         }
     }
     @objc func selectCalendar() {
-        let i = calendars.indexOfSelectedItem - 1
-        guard NSApp.isActive, scope.open, source?.granted == true, options.indices.contains(i) else { return }
-        selected = options[i].id; let label = options[i].label; options = []
+        guard NSApp.isActive, scope.open, source?.granted == true,
+              let choice = calendarChoice(calendars.selectedItem, in: options) else { return }
+        selected = choice.id; let label = choice.label; options = []
         calendars.removeAllItems(); calendars.addItem(withTitle:label)
         qa_select(); controls(); status.stringValue = "選択済みです。「候補を確認」を押してください。"
     }
     @objc func refresh() { perform(0, 0) }
     @objc func openNotice() { perform(1, visibleNotice) }
     @objc func link() {
-        let i = times.indexOfSelectedItem - 1
-        guard choices.indices.contains(i) else { status.stringValue = "先に時刻を選んでください。"; return }
-        perform(2, choices[i])
+        guard let choice = timeChoice(times.selectedItem, in: choices) else {
+            status.stringValue = "先に時刻を選んでください。"; return
+        }
+        perform(2, choice)
     }
     func perform(_ action:UInt8,_ nonce:UInt64) {
         check()
@@ -192,9 +193,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.busy = false; self.pendingSince = nil; self.visibleNotice = qa_notice()
                 var i: UInt32 = 0
                 while qa_choice(i) != 0 {
-                    self.choices.append(qa_choice(i))
+                    let choice = qa_choice(i); self.choices.insert(choice)
                     let date = Date(timeIntervalSince1970:Double(qa_time(i)))
-                    self.times.addItem(withTitle:DateFormatter.localizedString(from:date,dateStyle:.short,timeStyle:.medium))
+                    let label = DateFormatter.localizedString(from:date,dateStyle:.short,timeStyle:.medium)
+                    self.times.menu?.addItem(pickerItem(label,value:NSNumber(value:choice)))
                     i += 1
                 }
                 self.published = (wall,mono)

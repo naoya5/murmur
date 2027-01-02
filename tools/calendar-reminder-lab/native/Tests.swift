@@ -1,6 +1,6 @@
-import Foundation
+import AppKit
 
-// Deliberately no NativeSource or NSApplication construction anywhere in the tests.
+// No NativeSource, visible windows, TCC or real data. NSMenu is tested offscreen.
 final class Probe: Source {
     var granted = true, reads = 0
     var after: () -> Void = {}
@@ -13,6 +13,20 @@ final class Probe: Source {
 }
 @main struct Tests {
     static func main() {
+        let menu = NSMenu()
+        let reserved = "カレンダーを選択…"
+        let options = [CalendarOption(id:"a",label:"A"), .init(id:"p",label:reserved), .init(id:"b",label:"B")]
+        menu.addItem(pickerItem(reserved))
+        for o in options { menu.addItem(pickerItem(o.label,value:o.id)) }
+        precondition(menu.items.count == 4 && calendarChoice(menu.items[0],in:options) == nil)
+        precondition(calendarChoice(menu.items[2],in:options)?.id == "p")
+        precondition(calendarChoice(menu.items[3],in:options)?.id == "b")
+        precondition(calendarChoice(pickerItem("B",value:"a"),in:options) == nil)
+        precondition(calendarChoice(menu.items[3],in:options + [options[2]]) == nil)
+        menu.removeAllItems()
+        for n: UInt64 in [17,18] { menu.addItem(pickerItem("同一の時刻表示",value:NSNumber(value:n))) }
+        precondition(menu.items.count == 2 && timeChoice(menu.items[0],in:[17,18]) == 17)
+        precondition(timeChoice(menu.items[1],in:[17,18]) == 18 && timeChoice(menu.items[1],in:[17]) == nil)
         let p = Probe(), w = Window(utc:1000,first:970,last:1300,tick:10)
         var now: (Int64,UInt64) = (1000,10)
         var s = Fence(), o = Fence()
