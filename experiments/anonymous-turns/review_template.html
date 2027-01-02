@@ -1,0 +1,90 @@
+<!doctype html><html lang="ja"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Murmur｜話者交替レビュー室</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f5f0;--card:#fff;--ink:#142b2a;--line:#d0d7cd;--accent:#006a59}
+@media(prefers-color-scheme:dark){:root{--bg:#18201f;--card:#222c29;--ink:#e7eee4;--line:#52635c;--accent:#8ddec4}}
+*{box-sizing:border-box}body{background:var(--bg);color:var(--ink);font:16px/1.58 system-ui,sans-serif;margin:auto;padding:2rem 1rem 5rem;max-width:48rem}h1{letter-spacing:-.05em;font-size:clamp(2rem,7vw,3rem);line-height:1.16;margin:.3em 0}h2{font-size:1.1rem;margin:0 0 .7rem}
+section{border:1px solid var(--line);padding:1.1rem;border-radius:12px;background:var(--card);margin:1rem 0}
+label,small{font-size:.88rem}.eyebrow{color:var(--accent);letter-spacing:.14em;font-size:.8rem}
+button,select{border:1px solid var(--line);border-radius:6px;color:var(--ink);background:var(--card);font:inherit;padding:.45rem .7rem;cursor:pointer;margin:.2rem .25rem .2rem 0}
+button:disabled,select:disabled{opacity:.55;cursor:default}button:focus-visible,select:focus-visible{outline:3px solid var(--accent)}
+audio{width:100%;margin:.5rem 0}p{margin:.4rem 0 .75rem}ul{padding-left:1.5rem}li{margin:.3rem 0}
+</style>
+<main><header><span class="eyebrow">MURMUR &nbsp;/&nbsp; LOCAL QA LAB</span><h1>話者交替レビュー室</h1>
+<p>聞こえ方が変わっても、人が変わったとは限りません。短い合成音を聴いて、交替に聞こえた箇所と実験の推定を比べます。</p>
+<small>実験ページです。録音・通信・保存はしません。表示中の選択はページを閉じると消えます。再生は音量を下げてから。</small></header>
+<section><label for="which">サンプルを選択（正解は最後に表示）</label><br><select id="which"></select>
+<audio controls preload="metadata" id="player" aria-label="合成テスト音声"></audio>
+<p><small>左＝マイク役、右＝Mac音声役。片方だけに音がある場合もあります。音源をまたぐ切替は判定対象外です。</small></p>
+<h2>1. 耳で印をつける</h2>
+<p>同じ音源の中で別の人に変わったと感じたら、その開始位置に合わせて記録。わからないときは印なしで進めます。</p>
+<select id="channel" aria-label="印をつける音源"><option value="1">Mac音声役（右）</option><option value="0">マイク役（左）</option></select>
+<button id="mark">再生位置に印をつける</button><p id="lock" aria-live="polite"></p><ul id="marks"></ul></section>
+<section><h2>2. 機械が気づいた箇所を確認</h2><p>「要確認」は音響変化の印です。話者番号は付けません。候補を見ると、自分でつけた印は確定し、編集できなくなります。</p><button id="show">候補を見る</button><div id="cues"></div></section>
+<section><h2>3. 参照と比較</h2><p>合成時に設定した交替時刻と照合します。±0.08秒以内を一致とし、未検出も数えます。</p><button id="reveal">答え合わせ</button><div id="result" aria-live="polite"></div></section>
+</main><script>
+"use strict";
+const data = /* FIXED_FIXTURES */[];
+const $=id=>document.getElementById(id);
+const state=data.map(()=>({marks:[],show:false,reveal:false,decisions:new Map()}));
+const channel=c=>c===1?"Mac音声役":"マイク役";
+const stamp=([t,c])=>(t*.04).toFixed(2)+"秒 · "+channel(c);
+const make=(tag,s)=>{const n=document.createElement(tag);n.textContent=s;return n};
+function scores(truth,marks){
+ let hit=0,miss=0,extra=0;
+ for(const ch of [0,1]){
+  const times=a=>a.filter(v=>v[1]===ch).map(v=>v[0]).sort((a,b)=>a-b);
+  const a=times(truth),b=times(marks);let i=0,j=0;
+  while(i<a.length&&j<b.length){
+   if(b[j]<a[i]-2){extra++;j++}else if(a[i]<b[j]-2){miss++;i++}else{hit++;i++;j++}
+  }
+  miss+=a.length-i;extra+=b.length-j;
+ }
+ return "一致 "+hit+" ／ 誤った印 "+extra+" ／ 見逃し "+miss;
+}
+for(let i=0;i<data.length;i++){
+ const op=make("option","サンプル "+(i+1)+" / "+data.length);op.value=i;$("which").append(op);
+}
+function draw(){
+ const i=+$("which").value,d=data[i],s=state[i],tr=$("marks"),cu=$("cues"),res=$("result");
+ tr.replaceChildren();cu.replaceChildren();res.replaceChildren();
+ $("mark").disabled=s.show;$("channel").disabled=s.show;
+ $("lock").textContent=s.show?"耳でつけた印は確定しました。このサンプルでは変更できません。":"";$("show").disabled=s.show;$("reveal").disabled=s.reveal;
+ if(!s.marks.length)tr.append(make("li","印なし"));
+ s.marks.forEach((p,k)=>{const row=make("li",stamp(p)+" ");if(!s.show){const del=make("button","削除");del.onclick=()=>{s.marks.splice(k,1);draw()};row.append(del)}tr.append(row)});
+ if(s.show){
+  if(!d.proposals.length)cu.append(make("p","候補なし。交替がないという意味ではありません。"));
+  d.proposals.forEach((p,k)=>{const row=make("p","要確認 "+stamp(p)+" ");
+    const play=make("button","直前から再生");play.onclick=()=>{$("player").currentTime=Math.max(0,p[0]*.04-.55);$("player").play().catch(()=>{})};
+    const choice=make("select","");choice.setAttribute("aria-label",stamp(p)+" の判定");
+    for(const [v,t] of [["","未判定"],["yes","交替に聞こえる"],["no","交替ではない"],["unsure","わからない"]]){
+      const op=make("option",t);op.value=v;choice.append(op);
+    }
+    choice.value=s.decisions.get(k)||"";choice.disabled=s.reveal;
+    choice.onchange=()=>s.decisions.set(k,choice.value);row.append(play,choice);cu.append(row);
+  });
+ }
+ if(s.reveal){
+  res.append(make("p","参照："+(d.reference.map(stamp).join("、")||"同じ音源内での交替なし")));
+  res.append(make("p","耳でつけた印："+scores(d.reference,s.marks)));
+  res.append(make("p","機械の全候補："+scores(d.reference,d.proposals)));
+  const yes=d.proposals.filter((_,k)=>s.decisions.get(k)==="yes");
+  res.append(make("p","あなたが採用した候補："+scores(d.reference,yes)));
+  res.append(make("small","正解は合成上の設定です。同じ音でも話者の設定だけが異なるサンプルがあります。"));
+ }
+}
+function select(){
+ const d=data[+$("which").value];$("player").pause();$("player").src="data:audio/wav;base64,"+d.audio;draw();
+}
+$("which").onchange=select;
+$("mark").onclick=()=>{const i=+$("which").value,s=state[i];if(s.show)return;
+ const p=[Math.max(0,Math.min(data[i].frames-1,Math.round($("player").currentTime/.04))),+$("channel").value];
+ if(!s.marks.some(x=>x[0]===p[0]&&x[1]===p[1]))s.marks.push(p);
+ draw();
+};
+$("show").onclick=()=>{state[+$("which").value].show=true;draw()};
+$("reveal").onclick=()=>{const s=state[+$("which").value];s.show=s.reveal=true;draw()};
+select();
+</script></html>
