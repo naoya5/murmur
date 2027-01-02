@@ -3,11 +3,20 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
-out="$(mktemp -d "${TMPDIR:-/tmp}/murmur-app-source.XXXXXX")"
+if [[ "$#" != 0 && !( "$#" == 1 && "$1" == --check ) ]]; then
+    echo "Usage: build.sh [--check]" >&2; exit 2
+fi
 arch="$(uname -m)"
 if [[ "$arch" != arm64 ]]; then echo "Experiment currently restricted to Apple Silicon macOS 26+" >&2; exit 2; fi
+out="$(mktemp -d "${TMPDIR:-/tmp}/murmur-app-source.XXXXXX")"
+if [[ "${1:-}" == --check ]]; then
+    # mktemp created this directory solely for this verification run.
+    trap 'rm -rf -- "$out"' EXIT
+fi
 rustc --edition 2024 -D warnings --test src/lib.rs -o "$out/pure-tests"
 "$out/pure-tests"
+rustc --edition 2024 -D warnings -O --test src/lib.rs -o "$out/pure-tests-release"
+"$out/pure-tests-release"
 rustc --edition 2024 -D warnings -C opt-level=2 --crate-type staticlib src/lib.rs -o "$out/libpure.a"
 for spec in "Harness:source-harness" "EmitterA:source-a" "EmitterB:source-b"; do
     name="${spec%%:*}"; suffix="${spec#*:}"; app="$out/$name.app/Contents"
@@ -33,4 +42,8 @@ PLIST
     codesign --force --sign - "$out/$name.app"
     codesign --verify --strict "$out/$name.app"
 done
+if [[ "${1:-}" == --check ]]; then
+    echo 'Offline checks passed; no app, emitter or tap was started.'
+    exit 0
+fi
 printf '\nBuild only; NOT executed. Output: %s\n' "$out"

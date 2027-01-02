@@ -14,6 +14,8 @@ pub struct Coverage {
     pub expected_seconds: f64,
     pub max_gap_seconds: f64,
     pub capture_frames: u64,
+    pub total_gap_seconds: f64,
+    pub total_overlap_seconds: f64,
     pub target: OutputDelta,
     pub other: OutputDelta,
     pub target_on: u32,
@@ -29,6 +31,10 @@ pub fn qualifies(c: Coverage) -> bool {
         || !(8_000..=384_000).contains(&c.rate)
         || !interval.contains(&c.expected_seconds)
         || !(0.0..=0.04).contains(&c.max_gap_seconds)
+        // Repeated short gaps or overlaps can hide entire bursts even when their
+        // counts cancel out and no individual discontinuity exceeds 40 ms.
+        || !(0.0..=c.expected_seconds * 0.05).contains(&c.total_gap_seconds)
+        || !(0.0..=c.expected_seconds * 0.05).contains(&c.total_overlap_seconds)
         || (c.capture_frames as f64) < c.expected_seconds * f64::from(c.rate) * 0.95
         || (c.capture_frames as f64) > (c.expected_seconds * 1.05 + 0.05) * f64::from(c.rate)
     {
@@ -61,6 +67,8 @@ mod tests {
             expected_seconds: 3.6,
             max_gap_seconds: 0.005,
             capture_frames: 172800,
+            total_gap_seconds: 0.005,
+            total_overlap_seconds: 0.0,
             target: OutputDelta {
                 frames: 172800,
                 ..Default::default()
@@ -115,6 +123,22 @@ mod tests {
                 second_tone_frames: 15000
             },
             ..negative()
+        }));
+    }
+    #[test]
+    fn individually_small_discontinuities_cannot_cancel_each_other() {
+        let c = negative();
+        for (gaps, overlaps) in [(0.19, 0.0), (0.0, 0.19), (0.20, 0.20), (0.0, f64::NAN)] {
+            assert!(!qualifies(Coverage {
+                total_gap_seconds: gaps,
+                total_overlap_seconds: overlaps,
+                ..c
+            }));
+        }
+        assert!(qualifies(Coverage {
+            total_gap_seconds: 0.02,
+            total_overlap_seconds: 0.02,
+            ..c
         }));
     }
     #[test]

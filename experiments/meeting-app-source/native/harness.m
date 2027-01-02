@@ -188,7 +188,7 @@ typedef struct {
     atomic_bool fenced, collecting, exited, malformed;
     Detector *detector;
     unsigned channels,rate;
-    double host_seconds_per_tick,last_host_end,max_gap_seconds;
+    double host_seconds_per_tick,last_host_start,last_host_end,max_gap_seconds,total_gap_seconds,total_overlap_seconds;
     bool has_host;
     AudioObjectID tap, aggregate;
     AudioDeviceIOProcID proc;
@@ -213,11 +213,14 @@ static OSStatus capture(AudioObjectID device,const AudioTimeStamp *nowp,const Au
     }
     double host=(double)it->mHostTime*c->host_seconds_per_tick;
     if(c->has_host) {
-        double gap=fabs(host-c->last_host_end);
+        if(host<=c->last_host_start) {atomic_store(&c->malformed,true);atomic_store(&c->fenced,true);return noErr;}
+        double delta=host-c->last_host_end, gap=fabs(delta);
+        if(delta>0) c->total_gap_seconds+=delta;
+        else c->total_overlap_seconds-=delta;
         if(gap>c->max_gap_seconds) c->max_gap_seconds=gap;
         if(gap>0.04) {atomic_store(&c->malformed,true);atomic_store(&c->fenced,true);return noErr;}
     }
-    c->has_host=true;
+    c->has_host=true;c->last_host_start=host;
     c->last_host_end=host+(double)(samples/c->channels)/c->rate;
     if(!atomic_load_explicit(&c->fenced,memory_order_acquire))
         detector_push(c->detector,input->mBuffers[0].mData,samples);
@@ -372,6 +375,7 @@ static bool measure(Child *target,Child *other,bool want_target,bool want_other,
     bool malformed=atomic_load(&c->malformed);
     bool exited=atomic_load(&c->exited);
     Coverage coverage={.rate=c->rate,.exit_case=exit_target,.expected_seconds=finished-began,
+        .total_gap_seconds=c->total_gap_seconds,.total_overlap_seconds=c->total_overlap_seconds,
         .max_gap_seconds=c->max_gap_seconds,.capture_frames=m.frames,.target=target_delta,.other=other_delta,
         .target_on=want_target,.other_on=want_other};
     bool enough=c->has_host&&qualifies_coverage(coverage);
@@ -382,12 +386,23 @@ static bool measure(Child *target,Child *other,bool want_target,bool want_other,
     // and a low peak 20-ms RMS (not merely silence inferred from a transcript).
     bool signal=want_target?target_markers>=2:m.peak_window_rms<=0.001;
     ok=ok&&played&&!malformed&&!m.invalid&&enough&&other_windows==0&&signal&&(exit_target==exited);
-    printf("%s: %s frames=%llu markers(A/B)=%llu/%llu tone-windows(A/B)=%llu/%llu peak-window-rms=%.6f duration=%.3fs max-gap=%.6fs emitted-target=%llu/%llu/%llu emitted-other=%llu/%llu/%llu coverage=%s close=ACK\n",
-        label,ok?"PASS":"FAIL/INCONCLUSIVE",(unsigned long long)m.frames,(unsigned long long)m.markers_a,
-        (unsigned long long)m.markers_b,(unsigned long long)m.tone_windows_a,(unsigned long long)m.tone_windows_b,m.peak_window_rms,coverage.expected_seconds,coverage.max_gap_seconds,
+    printf("%s: %s frames=%llu markers(A/B)=%llu/%llu tone-windows(A/B)=%llu/%llu peak-window-rms=%.6f duration=%.3fs max-gap=%.6fs gaps/overlap=%.6f/%.6fs emitted-target=%llu/%llu/%llu emitted-other=%llu/%llu/%llu coverage=%s close=ACK\n",
+        label,ok?"SIGNAL OK (listener pending)":"FAIL/INCONCLUSIVE",(unsigned long long)m.frames,(unsigned long long)m.markers_a,
+        (unsigned long long)m.markers_b,(unsigned long long)m.tone_windows_a,(unsigned long long)m.tone_windows_b,m.peak_window_rms,coverage.expected_seconds,coverage.max_gap_seconds,coverage.total_gap_seconds,coverage.total_overlap_seconds,
         (unsigned long long)target_delta.frames,(unsigned long long)target_delta.first_tone_frames,(unsigned long long)target_delta.second_tone_frames,
         (unsigned long long)other_delta.frames,(unsigned long long)other_delta.first_tone_frames,(unsigned long long)other_delta.second_tone_frames,enough?"OK":"FAILED");
-    return ok;
+    if(!ok) return false;
+    // An AudioQueue write alone cannot prove the intended sounds were audible on
+    // the selected output. Ask only after physical tap closure, with emitters OFF.
+    bool audible_a=target->fixture==1?want_target:want_other;
+    bool audible_b=target->fixture==2?want_target:want_other;
+    const char *expected=audible_a?(audible_b?"AB\n":"A\n"):(audible_b?"B\n":"NONE\n");
+    char heard[32];
+    puts("聞こえた合成音を入力: A=低音、B=高音、AB=両方、NONE=無音（不明なら ? で中止）");
+    fflush(stdout);
+    bool witnessed=!stopping&&fgets(heard,sizeof(heard),stdin)&&!stopping&&!strcmp(heard,expected);
+    printf("%s: %s\n",label,witnessed?"WITNESS OK":"INCONCLUSIVE: no matching listener observation");
+    return witnessed;
 }
 
 int main(int argc,const char *argv[]) {
@@ -403,7 +418,10 @@ int main(int argc,const char *argv[]) {
         char response[32];
         if(!fgets(response,sizeof(response),stdin)||strcmp(response,"START\n")) return 2;
         signal(SIGPIPE,SIG_IGN);
-        signal(SIGINT,on_interrupt); signal(SIGTERM,on_interrupt);
+        // Unlike signal(), do not restart a blocking consent prompt after Ctrl+C.
+        struct sigaction interrupt={.sa_handler=on_interrupt};
+        sigemptyset(&interrupt.sa_mask);
+        if(sigaction(SIGINT,&interrupt,NULL)||sigaction(SIGTERM,&interrupt,NULL)) return 2;
         Child a=EMPTY_CHILD,b=EMPTY_CHILD;
         bool ok=launch(1,&a)&&launch(2,&b);
         if(ok) ok=measure(&b,&a,true,false,false,1,"B positive control");

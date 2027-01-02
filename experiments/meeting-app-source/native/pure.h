@@ -12,7 +12,7 @@ typedef struct {
 } Metrics;
 typedef struct { uint64_t frames, first_tone_frames, second_tone_frames; } OutputDelta;
 typedef struct { uint32_t rate, exit_case; double expected_seconds, max_gap_seconds; uint64_t capture_frames;
-    OutputDelta target, other; uint32_t target_on, other_on; } Coverage;
+    double total_gap_seconds, total_overlap_seconds; OutputDelta target, other; uint32_t target_on, other_on; } Coverage;
 bool qualifies_coverage(Coverage);
 typedef struct Session Session;
 typedef struct Detector Detector;
@@ -26,5 +26,5 @@ uint32_t close_assessment(uint32_t,uint32_t,uint32_t,uint32_t);
 Detector *detector_new(uint32_t,uint32_t);
 void detector_push(Detector *,const float *,size_t);
 Metrics detector_finish(Detector *);
-_Static_assert(sizeof(Instance)==32 && sizeof(Resolution)==48 && sizeof(Metrics)==64 && sizeof(Coverage)==88,"FFI ABI");
+_Static_assert(sizeof(Instance)==32 && sizeof(Resolution)==48 && sizeof(Metrics)==64 && sizeof(Coverage)==104,"FFI ABI");
 #endif

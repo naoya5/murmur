@@ -105,6 +105,7 @@ impl Detector {
     fn finish(&mut self) {
         let n = f64::from(self.window);
         let mut present = [false; 4];
+        let mut above_floor = [false; 4];
         for ch in 0..self.channels {
             let energy = self.energies[ch];
             self.metrics.peak_window_rms = self.metrics.peak_window_rms.max((energy / n).sqrt());
@@ -112,12 +113,17 @@ impl Detector {
                 let [a, b] = self.filters[ch][i];
                 let power = (a * a + b * b - self.coefficients[i] * a * b).max(0.0);
                 // tone RMS inferred from Goertzel power; reject spurious minute signals.
-                *hit |= power >= MIN_RATIO * energy * n && (2.0 * power).sqrt() / n >= MIN_RMS;
+                let audible_bin = (2.0 * power).sqrt() / n >= MIN_RMS;
+                // A strong target masks quieter contamination in an energy-ratio test.
+                // Reject a foreign bin above the absolute floor regardless of dominance;
+                // retain the stricter ratio + sequence only for positive target proof.
+                above_floor[i] |= audible_bin;
+                *hit |= audible_bin && power >= MIN_RATIO * energy * n;
             }
         }
         self.metrics.windows += 1;
-        self.metrics.tone_windows_a += u64::from(present[0] || present[1]);
-        self.metrics.tone_windows_b += u64::from(present[2] || present[3]);
+        self.metrics.tone_windows_a += u64::from(above_floor[0] || above_floor[1]);
+        self.metrics.tone_windows_b += u64::from(above_floor[2] || above_floor[3]);
         self.metrics.markers_a += u64::from(self.patterns[0].visit(present[0], present[1]));
         self.metrics.markers_b += u64::from(self.patterns[1].visit(present[2], present[3]));
         self.filters = [[[0.0; 2]; 4]; 2];
@@ -170,6 +176,8 @@ mod tests {
                     assert_eq!(m.invalid, 0);
                     assert_eq!(m.markers_a, if a { 3 } else { 0 });
                     assert_eq!(m.markers_b, if b { 3 } else { 0 });
+                    assert_eq!(m.tone_windows_a > 0, a);
+                    assert_eq!(m.tone_windows_b > 0, b);
                     if !a && !b {
                         assert_eq!(m.peak_window_rms, 0.0);
                     }
@@ -177,6 +185,25 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn quieter_foreign_tone_is_still_evidence_when_target_dominates() {
+        for rate in [44_100, 48_000] {
+            for (target, foreign) in [(0, 2), (2, 0)] {
+                let mut d = Detector::new(rate, 2).unwrap();
+                for i in 0..rate {
+                    let phase = std::f64::consts::TAU * f64::from(i) / f64::from(rate);
+                    let strong = 0.055 * (TONES[target] * phase).sin();
+                    let weak = 0.008 * (TONES[foreign] * phase).sin();
+                    // Mix only into one channel; a stereo average would dilute this cue.
+                    d.push(&[strong as f32, (strong + weak) as f32]);
+                }
+                assert_eq!(d.metrics.tone_windows_a, d.metrics.windows);
+                assert_eq!(d.metrics.tone_windows_b, d.metrics.windows);
+                assert_eq!(d.metrics.invalid, 0);
+            }
+        }
+    }
+
     #[test]
     fn invalid_data_and_layout_flag_failure() {
         assert!(Detector::new(0, 1).is_none());
