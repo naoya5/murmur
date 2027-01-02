@@ -58,7 +58,7 @@ pub trait NoticePort {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Choice(u64);
+pub struct Choice(pub(crate) u64);
 // The private picker pins the revision while it is visible. A deleted/recreated or
 // edited meeting is not the one the user selected.
 #[derive(Clone, Copy, PartialEq, Eq)]

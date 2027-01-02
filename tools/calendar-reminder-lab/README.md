@@ -143,3 +143,10 @@ provider freshness, permission-change races, privacy-preserving attendance/meeti
 and stable recurring identity are unresolved. Start with an owner-approved dedicated synthetic
 test calendar only if those design gates are resolved; no permission prompt or new entitlement
 is justified just to view the prototype.
+
+## Native QA candidate
+
+The original Rust lab above is unchanged in scope. A separate **macOS 26+ test
+app**, not a Murmur setting, now runs its actual Rust coordinator with either a
+synthetic source or an explicitly opted-in, one-calendar EventKit adapter.
+[Native QA build and acceptance steps (日本語)](native/README.md).

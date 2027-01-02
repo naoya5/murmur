@@ -11,10 +11,10 @@ pub struct Clock {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Ticket(u64);
+pub struct Ticket(pub(crate) u64);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Notice(u64);
+pub struct Notice(pub(crate) u64);
 
 pub struct Query {
     pub selected: BTreeSet<Calendar>,
