@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>io.github.naoya5.murmur.qa.calendar</string>
+<key>CFBundleExecutable</key><string>CalendarQA</string>
+<key>CFBundleName</key><string>Murmur Calendar QA</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>LSMinimumSystemVersion</key><string>26.0</string>
+<key>NSCalendarsFullAccessUsageDescription</key><string>検証用のカレンダーを1つ選び、直近5分の参加予定を確認します。macOSは全カレンダーの読み書き許可を求めますが、このアプリは書き込みません。</string>
+</dict></plist>

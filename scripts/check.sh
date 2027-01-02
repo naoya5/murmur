@@ -60,6 +60,13 @@ cargo test --workspace
 step 'scripts/guardrails.sh'
 bash scripts/guardrails.sh
 
+step 'synthetic calendar reminder lab'
+bash tools/calendar-reminder-lab/run.sh
+if [[ "$(uname -s)" = Darwin ]]; then
+  step 'isolated native calendar QA bundle (fixtures only)'
+  bash tools/calendar-reminder-lab/native/build.sh test
+fi
+
 if [ "$WANT_SIDECAR" -eq 1 ]; then
   llm=(--manifest-path crates/murmur-llm/Cargo.toml)
   step 'cargo fmt --check (crates/murmur-llm)'
