@@ -10,6 +10,7 @@
 //!        `crates/murmur-app/src/views/settings.rs`.
 
 mod dictation_modes;
+pub mod manual_sites;
 pub use dictation_modes::{DictationModes, ModeError, NamedDictationMode};
 
 use serde::{Deserialize, Serialize};
@@ -309,6 +310,8 @@ pub struct Settings {
     pub dictionary: Vec<DictionaryEntry>,
     pub dictation_profiles_enabled: bool,
     pub dictation_profiles: Vec<AppDictationProfile>,
+    #[serde(default, deserialize_with = "manual_sites::decode")]
+    pub manual_sites: manual_sites::ManualSites,
     pub dictation_modes: DictationModes,
     #[serde(default, deserialize_with = "crate::output_rules::decode")]
     pub output_rules: crate::output_rules::Assignments,
@@ -390,6 +393,7 @@ impl Default for Settings {
             dictionary: Vec::new(),
             dictation_profiles_enabled: false,
             dictation_profiles: Vec::new(),
+            manual_sites: Default::default(),
             dictation_modes: DictationModes::default(),
             output_rules: Default::default(),
             typing_wpm_en: 40,
@@ -438,6 +442,7 @@ pub enum SettingKey {
     Dictionary,
     DictationProfilesEnabled,
     DictationProfiles,
+    ManualSites,
     DictationModes,
     OutputRules,
     TypingWpmEn,
@@ -535,6 +540,7 @@ impl Settings {
             dictionary,
             dictation_profiles_enabled,
             dictation_profiles,
+            manual_sites,
             dictation_modes,
             output_rules,
             typing_wpm_en,
@@ -604,6 +610,7 @@ impl Settings {
             *dictation_modes != new.dictation_modes,
             SettingKey::DictationModes,
         );
+        check(*manual_sites != new.manual_sites, SettingKey::ManualSites);
         check(*output_rules != new.output_rules, SettingKey::OutputRules);
         check(*typing_wpm_en != new.typing_wpm_en, SettingKey::TypingWpmEn);
         check(*typing_cpm_ja != new.typing_cpm_ja, SettingKey::TypingCpmJa);

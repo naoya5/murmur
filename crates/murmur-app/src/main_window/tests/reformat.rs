@@ -355,3 +355,124 @@ fn delayed_general_settings_writes_cannot_restore_revoked_consent_on_disk_or_in_
             .history_reformat_enabled
     );
 }
+
+#[test]
+fn site_preset_registers_only_after_add_and_copies_only_the_manually_selected_row() {
+    use super::super::history_reformat::copy_checked;
+    use murmur_runtime::settings_apply::{SiteEdit, edit_manual_site};
+    for language in [UiLanguage::En, UiLanguage::Ja] {
+        let entry = TranscriptRow {
+            language: Some(Language::En),
+            raw_text: Some("um, testing the panel".into()),
+            ..row("explicit", 1, "delivered earlier")
+        };
+        let mut screen = Screen::sized(
+            "manual-site-style",
+            Settings {
+                onboarding_completed: true,
+                ui_language: language,
+                ..Default::default()
+            },
+            std::slice::from_ref(&entry),
+            (1160., 1800.),
+        );
+        screen.press("nav-settings");
+        screen.press(&format!("tab-{}", screen.rt.state.t().settings.privacy_tab));
+        assert!(!screen.has("site-host-input"));
+        screen.press("settings-history-reformat");
+        // OFF is being saved: an old Add callback cannot win the race to the settings lock.
+        screen.rt.state.history.reformat_saving = true;
+        screen.settle();
+        assert!(!screen.has("site-host-input"));
+        screen
+            .rt
+            .state
+            .write_manual_site(SiteEdit::Add("late.example".into(), Style::Plain));
+        assert!(screen.services.settings().manual_sites.entries().is_empty());
+        screen.rt.state.history.reformat_saving = false;
+        screen.settle();
+        screen.press("site-host-input");
+        screen.rt.ime(Ime::Commit("DOCS.Example".into()));
+        assert!(screen.services.settings().manual_sites.entries().is_empty());
+        screen.press("site-add");
+        let saved = screen.services.settings();
+        let preset = &saved.manual_sites.entries()[0];
+        assert_eq!(preset.host, "docs.example");
+        assert_eq!(preset.style, Style::Casual);
+        let id = preset.id;
+        screen.press("nav-history");
+        screen.press("hist-reformat");
+        screen.press("hist-reformat-modes-trigger");
+        screen.press(&format!("option-history-site-{id}"));
+        let draft = &screen.rt.state.history.reformat;
+        let preview = draft.preview.as_ref().unwrap().clone();
+        assert!(matches!(preview.choice,Choice::ManualSite(i) if i==id));
+        assert!(
+            screen
+                .text()
+                .contains(screen.rt.state.t().manual_site().manual)
+        );
+        let permit = draft.copy_permit();
+        assert!(
+            copy_checked(
+                &screen.services,
+                &preview,
+                &permit,
+                || true,
+                |_| panic!("secure copy")
+            )
+            .is_err()
+        );
+        let delivered = std::cell::RefCell::new(String::new());
+        assert!(
+            copy_checked(
+                &screen.services,
+                &preview,
+                &permit,
+                || false,
+                |text| {
+                    *delivered.borrow_mut() = text.to_owned();
+                    Ok(())
+                }
+            )
+            .is_ok()
+        );
+        assert!(delivered.borrow().as_str() == "Testing the panel");
+        assert!(screen.services.store().get(&entry.id).unwrap().as_ref() == Some(&entry));
+        edit_manual_site(&screen.services, SiteEdit::Remove(id)).unwrap();
+        edit_manual_site(
+            &screen.services,
+            SiteEdit::Add("docs.example".into(), Style::Casual),
+        )
+        .unwrap();
+        assert!(
+            copy_checked(
+                &screen.services,
+                &preview,
+                &permit,
+                || false,
+                |_| panic!("reassigned preset")
+            )
+            .is_err()
+        );
+        // The two direct backend calls above deliberately raced a still-visible preview.
+        // Deliver the same publish notification as the real editor before testing UI removal.
+        screen.rt.state.settings_changed();
+        screen.settle();
+        assert!(!screen.rt.state.history.reformat.is_open(&entry.id));
+        screen.press("nav-settings");
+        screen.press(&format!("tab-{}", screen.rt.state.t().settings.privacy_tab));
+        screen.press("settings-history-reformat");
+        assert!(!screen.has("site-host-input"));
+        let new_id = screen.services.settings().manual_sites.entries()[0].id;
+        screen.press(&format!("site-remove-{new_id}"));
+        assert!(screen.services.settings().manual_sites.entries().is_empty());
+        assert!(
+            edit_manual_site(
+                &screen.services,
+                SiteEdit::Add("docs.example".into(), Style::Casual)
+            )
+            .is_err()
+        );
+    }
+}

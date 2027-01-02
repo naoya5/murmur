@@ -445,6 +445,7 @@ impl Main {
         if self.tab == Tab::Settings {
             self.settings_ui.search.close();
             self.settings_ui.rules.close();
+            self.settings_ui.site_editor = Default::default();
             self.settings_ui.agent_setup.close();
             self.settings_ui.invalidate_profile_pick();
             self.settings_ui.clear_retention_preview();
@@ -745,6 +746,9 @@ impl Main {
     // Used for both the optimistic switch click and the eventual persistence acknowledgement.
     fn display_settings(&mut self, settings: &Settings) {
         self.settings_ui.rules.reconcile(&self.settings, settings);
+        if !settings.history_reformat_enabled {
+            self.settings_ui.site_editor = Default::default();
+        }
         if self.settings.dictation_profiles_enabled && !settings.dictation_profiles_enabled {
             self.settings_ui.invalidate_profile_pick();
         }
