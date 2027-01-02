@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 // Only the user-launched QA binary presents a window. --self-test runs in memory; neither mode
 // requests TCC, samples another app, changes settings, writes speech/history or uses a pasteboard.
 @MainActor final class Demo: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 430),
+    lazy var window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 430),
                           styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
     let picker = NSPopUpButton()
     let picture = NSImageView()
@@ -19,9 +19,13 @@ import UniformTypeIdentifiers
     func applicationDidFinishLaunching(_ note: Notification) {
         window.title = "Murmur · 表記確認ラボ"; window.delegate = self
         window.isReleasedWhenClosed = false; window.isRestorable = false
+        window.contentView = content()
+        loadSample(); window.center(); window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    func content() -> NSView {
         let stack = NSStackView(); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
         stack.edgeInsets = NSEdgeInsets(top: 24, left: 24, bottom: 24, right: 24)
-        window.contentView = stack
         let title = NSTextField(labelWithString: "画像1枚で表記を確認"); title.font = .boldSystemFont(ofSize: 21)
         let help = NSTextField(wrappingLabelWithString: "公開してよいテスト画像のみ。サンプルを選ぶか、切り抜き済みPNGを選んで目視してから読み取ります。画面の撮影・自動訂正・コピー・保存はしません。")
         help.preferredMaxLayoutWidth = 620
@@ -42,8 +46,7 @@ import UniformTypeIdentifiers
         }
         stack.addArrangedSubview(NSStackView(views: [run, keep, accept, clear]))
         status.preferredMaxLayoutWidth = 620; stack.addArrangedSubview(status)
-        loadSample(); window.center(); window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        return stack
     }
     func applicationDidResignActive(_ note: Notification) { reset() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -123,6 +126,25 @@ func selfTest() throws {
     guard let (both,_,_) = r.start() else { throw FixtureError.image }
     r.finish(both, ["Docker","docker"]); try check(r.verdict == .noMatch)
     r.set(nil); r.finish(both, ["Docker"]); try check(r.image == nil && r.original.isEmpty && r.verdict == .empty)
+    // Exercise the actual AppKit controls detached from a window. Never order a window,
+    // activate an app, open the chooser or write to the pasteboard in this path.
+    try MainActor.assumeIsolated {
+        _ = NSApplication.shared
+        let demo = Demo()
+        let tree = demo.content()
+        try check(!tree.subviews.isEmpty)
+        demo.picker.selectItem(at: Sample.last.rawValue)
+        demo.loadSample()
+        try check(demo.source.stringValue.contains("ラスト") && demo.run.isEnabled && !demo.accept.isEnabled)
+        guard let (ticket, _, _) = demo.review.start() else { throw FixtureError.image }
+        demo.review.finish(ticket, ["Rust"]); demo.sync()
+        try check(demo.keep.isEnabled && demo.accept.isEnabled && !demo.run.isEnabled)
+        demo.keepOriginal()
+        try check(demo.status.stringValue.contains("原文を残しました") && demo.review.original == "ラスト")
+        demo.reset()
+        try check(demo.picture.image == nil && !demo.accept.isEnabled && !demo.run.isEnabled)
+    }
+    print("native_appkit_controls=pass")
     print("review_lab=pass real_vision_png=1 wrong_candidate_never_applied_implicitly=1 stale_result_dropped=1")
 }
 if CommandLine.arguments.dropFirst() == ["--self-test"] {
