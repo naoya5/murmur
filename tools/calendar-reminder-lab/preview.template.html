@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Murmur | 予定リマインダー実験</title>
+<style>
+:root{font:14px/1.55 -apple-system,BlinkMacSystemFont,"Hiragino Sans","Yu Gothic",sans-serif;color:#292926;background:#eeefeb;--line:#dedfda;--accent:#315f52;--muted:#747771;--paper:#fff;--quiet:#f4f5f2}
+*{box-sizing:border-box} body{margin:0} button{font:inherit;cursor:pointer} button:focus-visible,a:focus-visible{outline:3px solid #759b88;outline-offset:3px}
+.container{max-width:1190px;margin:0 auto;padding:38px 28px 50px} .eyebrow{font-size:11px;letter-spacing:.19em;color:var(--muted);font-weight:700}.hero{display:flex;justify-content:space-between;align-items:end;gap:30px;margin:14px 0 25px}h1{font-size:clamp(24px,4.5vw,40px);letter-spacing:-.05em;line-height:1.2;margin:0 0 10px}p{margin:0;color:var(--muted)}.badge{display:inline-flex;align-items:center;gap:7px;padding:6px 10px;border:1px solid var(--line);border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap;background:#fff}.badge::before{content:"";width:7px;height:7px;background:#c3a266;border-radius:50%}
+.grid{display:grid;grid-template-columns:252px minmax(0,1fr);gap:20px;align-items:start}.rail,.panel,.facts{background:var(--paper);border:1px solid var(--line);border-radius:17px;overflow:hidden}.rail{padding:16px 10px}.rail-head{padding:0 10px 12px;color:var(--muted);font-size:11px;font-weight:700}.rail button{display:flex;align-items:center;gap:12px;border:0;background:transparent;text-align:left;padding:12px;width:100%;color:#3e403a;border-radius:8px}.rail button[aria-selected=true]{background:#e8eee8;color:#234e41;font-weight:600}.rail .no{font-size:11px;color:#7e8579;font-weight:700}.rail .desc{font-weight:400;font-size:11px;color:var(--muted);display:block}.rail hr{border:0;border-top:1px solid var(--line);margin:13px 8px}.rail-note{padding:3px 10px 5px;font-size:12px;color:var(--muted)}
+.toolbar{display:flex;align-items:center;gap:9px;padding:13px 16px;border-bottom:1px solid var(--line);background:#fafaf9}.dot{height:9px;width:9px;border-radius:50%;background:#dadbd6}.toolbar b{font-size:12px;flex:1;text-align:center;margin-right:24px}
+.desktop{background:linear-gradient(150deg,#dfe6dc,#f0f1ed 62%,#e3e6e1);min-height:410px;padding:18px clamp(12px,3vw,34px) 22px}.menu{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:600;margin-bottom:16px}.menu span:last-child{font-weight:400;color:#61665f}.notice{min-height:76px;display:flex;justify-content:flex-end;align-items:center;margin:-2px 0 14px}.notice-card{border:1px solid #d4d8d0;border-radius:13px;box-shadow:0 5px 18px #26392f14;background:#fff;padding:11px 14px;width:min(100%,275px);font-size:12px}.notice-card.actionable{cursor:pointer;text-align:left}.notice-card.actionable:hover{border-color:#88a797}.notice-card b{display:block;font-size:12px;letter-spacing:.02em}.notice-card p{color:#4b514a;margin:5px 0}.notice-card small{color:var(--accent);font-weight:600}.notice-placeholder{font-size:11px;color:#737a70;border:1px dashed #c6ccc2;border-radius:12px;padding:12px 18px}.mock-window{display:flex;max-width:615px;margin:0 auto;min-height:244px;border-radius:16px;border:1px solid #d0d4ca;box-shadow:0 16px 38px #3d463c13;background:#fff;overflow:hidden}
+.mock-nav{background:#f7f7f5;min-width:136px;display:flex;flex-direction:column;padding:16px 12px;gap:9px;border-right:1px solid #e7e8e3;color:#747872;font-size:11px}.logo{font-size:15px;letter-spacing:-.03em;font-weight:750;color:#282e27;margin-bottom:10px}.mock-nav .on{color:#315f52;padding:6px 7px;border-radius:5px;font-weight:650;background:#e5ece5;margin:-5px -7px}.mock-main{flex:1;padding:20px;min-width:0}.mock-main .crumb{font-size:10px;color:var(--muted);margin-bottom:12px}h2{font-size:19px;line-height:1.35;letter-spacing:-.025em;margin:0 0 7px} .mock-main p{font-size:11px}.controls{display:grid;gap:8px;margin:16px 0 8px}.item{border:1px solid #e2e4de;border-radius:8px;padding:10px;font-size:11px;display:flex;align-items:center;gap:8px;justify-content:space-between;min-height:37px}.item b{font-size:12px;font-weight:650}.fakebutton,.fakecheck{white-space:nowrap;font-size:10px;font-weight:650;border-radius:6px;padding:4px 7px;background:#eceee9;color:#59605a}.fakebutton.active,.fakecheck.active{background:#e0ebe2;color:#315f52}.feedback{font-size:11px;color:#315f52;margin-top:8px;font-weight:600;min-height:17px}.actionbar{padding:17px 19px;display:flex;justify-content:space-between;align-items:center;gap:12px}.steptext{flex:1}.steptext b{font-size:15px;display:block;margin-bottom:4px}.steptext p{font-size:12px}.buttons{display:flex;gap:8px}.buttons button{border:1px solid var(--line);border-radius:8px;padding:10px 13px;min-height:43px;color:#343c33;background:white;white-space:nowrap}.buttons button.primary{background:#315f52;color:#fff;border-color:#315f52;font-weight:650}.buttons button:disabled{opacity:.42;cursor:default}
+.progress{display:flex;gap:4px;margin-top:8px}.progress i{width:18px;height:3px;background:#e7e9e2;border-radius:4px}.progress i.done{background:#7a9f8d}
+.facts{margin-top:14px;padding:16px 18px}.facts h3{font-size:12px;font-weight:700;margin:0 0 12px}.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.metric{background:var(--quiet);border-radius:9px;padding:9px 12px}.metric strong{font-size:20px;font-variant-numeric:tabular-nums;display:block;line-height:1.25;font-weight:650}.metric span{font-size:10px;color:var(--muted)}.foot{margin-top:13px;font-size:11px;color:var(--muted);display:flex;justify-content:space-between;gap:14px}.conclusion{margin-top:20px;border:1px solid var(--line);border-radius:14px;background:#fafbf8;padding:17px 20px;font-size:12px}.conclusion h3{margin:0 0 6px;font-size:14px}
+@media(max-width:780px){.container{padding:22px 12px 30px}.hero{display:block}.hero .badge{margin-top:11px}.grid{grid-template-columns:1fr;gap:12px}.rail{display:grid;grid-template-columns:1fr 1fr;gap:3px;padding:8px}.rail-head,.rail hr,.rail-note{display:none}.rail button{padding:10px 8px;gap:7px}.rail .desc{display:none}.desktop{min-height:0;padding-top:12px}.mock-nav{min-width:94px;max-width:94px;gap:8px;padding:14px 10px}.mock-main{padding:15px 13px}.actionbar{align-items:stretch;flex-direction:column;padding:15px}.buttons button{flex:1}.metrics{grid-template-columns:1fr 1fr}.foot{display:block}.foot span{display:block}}
+@media(max-width:350px){.mock-nav{display:none}.notice-card{width:100%}.container{padding:15px 7px}.rail button{font-size:12px}}
+@media(prefers-reduced-motion:no-preference){.notice-card,.mock-main{animation:appear .25s ease both}@keyframes appear{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}}
+</style>
+</head>
+<body>
+<main class="container">
+<div class="eyebrow">MURMUR / CALENDAR LAB · PR #80</div>
+<header class="hero"><div><h1>会議が始まる前に、そっと知らせる。</h1><p>予定から録音を始めるのではなく、本人が会議との関連付けを確認する実験。</p></div><span class="badge">実験用モックUI・未採用</span></header>
+<div class="grid">
+<aside class="rail"><div class="rail-head">動きを試す</div><button data-route="normal" aria-selected="true"><span class="no">01</span><span>通常の使い方<span class="desc">接続・候補・関連付け</span></span></button><button data-route="revoke" aria-selected="false"><span class="no">02</span><span>権限を取り消す<span class="desc">途中の読み込みを無効化</span></span></button><button data-route="offline" aria-selected="false"><span class="no">03</span><span>データを取得できない<span class="desc">古い予定を使わない</span></span></button><button data-route="change" aria-selected="false"><span class="no">04</span><span>予定が変更された<span class="desc">古い候補を無効化</span></span></button><hr><div class="rail-note">各画面は固定の架空データで動かしたRust実験のスナップショットを再生します。実際のmacOS画面ではありません。</div></aside>
+<section><article class="panel"><div class="toolbar"><i class="dot"></i><i class="dot"></i><i class="dot"></i><b>操作プレビュー · 架空のMac</b></div>
+<div class="desktop">
+<div class="menu"><span>● Murmur</span><span>⌁　09:58</span></div>
+<div class="notice" id="notice"></div>
+<div class="mock-window"><div class="mock-nav"><div class="logo">Murmur</div><span>ホーム</span><span>履歴</span><span id="meetnav">会議</span><span id="settingnav" class="on">設定</span></div><div class="mock-main" id="mock"></div></div>
+</div>
+<div class="actionbar"><div class="steptext"><div class="eyebrow" id="step"></div><b id="title" aria-live="polite"></b><p id="explain"></p><div class="progress" id="progress"></div></div><div class="buttons"><button id="back">戻る</button><button class="primary" id="next">次へ</button></div></div></article>
+<div class="facts"><h3>実際の合成テスト結果（このステップ）</h3><div class="metrics"><div class="metric"><strong id="mselected"></strong><span>選択カレンダー</span></div><div class="metric"><strong id="mreads"></strong><span>模擬読み込み累計</span></div><div class="metric"><strong id="mchoices"></strong><span>非公開画面の候補</span></div><div class="metric"><strong id="mlinked"></strong><span>模擬関連付け</span></div></div><div class="foot"><span>常に：実際の予定取得 0 ／ 実通知 0 ／ 録音開始 0</span><span>このページは通信・保存しません</span></div></div>
+<div class="conclusion"><h3>何が便利？ どこまで安全？</h3><p>設定したカレンダーだけから、会議開始前に候補を思い出せます。通知のプレビューには会議名・参加者・URLを表示しません。macOSのEventKitは実際の読み取りに広い権限が必要です。予定とMurmurの関連付けには本人の操作が必要で、録音は別の判断です。現在は実カレンダー未接続・実環境の権限挙動は未確認です。</p></div>
+</section>
+</div>
+</main>
+<script>
+// The following record sequence is emitted by the compiled Rust lab.
+const traces =
+/* FIXTURE_TRACE */
+;
+const copy={
+off:["接続前は何もしない","初期状態はオフ。カレンダーを読まず、録音も通知もしません。","模擬接続を開始"],
+connect:["読み取り許可と対象選択は別","この操作では実際のOS権限は変更されません。許可だけでは予定を読みません。","仕事用だけ選択"],
+selected:["必要なカレンダーだけ選ぶ","架空の仕事用カレンダーを選択。個人用と新規カレンダーは対象外です。","候補を確認"],
+notice:["会議開始の候補が届く","プレビューに予定名や時間を含めない、汎用の候補通知です。","通知から確認する"],
+picker:["関連付けたい予定と会議を確認","予定の時刻と既存会議を選択する模擬画面。録音は開始しません。","確認して関連付け"],
+linked:["関連付けが完了","模擬会議への関連付けだけを実行。録音や会議参加は行っていません。","最初から"],
+pending:["再取得の応答を待つ","通知を押しただけでは確定しません。現在の予定を再確認します。","状態を変更する"],
+revoked:["読み取り権限を失った","選択、通知、候補を取り消します。再許可だけでは元に戻りません。","古い応答を受け取る"],
+discarded:["古い応答を破棄した","待機中に状態が変わったため、以前の読み込み結果は使いません。","続ける"],
+regrant:["再許可しても自動で再開しない","対象を選び直さない限り、読み込みは再開しません。","最初から"],
+offline:["取得できない場合は候補を隠す","予定データが利用不能になったため、古い通知・候補を表示しません。","取得を再開"],
+recovered:["最新の読み込み後に候補を表示","許可が有効で対象を維持していれば、取得回復後に新しい候補を表示できます。","最初から"],
+changed:["カレンダー内の予定変更を検知","以前の候補を失効させ、遅れて返った読み込み結果も破棄します。","古い応答を受け取る"]
+};
+let route=0,index=0;
+const $=id=>document.getElementById(id);
+function item(text,right,active=false){const el=document.createElement("div");el.className="item";const b=document.createElement("b");b.textContent=text;const status=document.createElement("span");status.className="fakecheck"+(active?" active":"");status.textContent=right;el.append(b,status);return el}
+function render(){
+ const scenario=traces[route], state=scenario.steps[index], text=copy[state.phase];
+ document.querySelectorAll("[data-route]").forEach((b,i)=>b.setAttribute("aria-selected",String(i===route)));
+ $("step").textContent=String(index+1).padStart(2,"0")+" / "+String(scenario.steps.length).padStart(2,"0");
+ $("title").textContent=text[0];$("explain").textContent=text[1];$("next").textContent=index===scenario.steps.length-1?"最初から":scenario.scenario==="offline"&&state.phase==="notice"?"取得不能を試す":text[2];$("back").disabled=index===0;
+ $("progress").replaceChildren(...scenario.steps.map((_,i)=>{const el=document.createElement("i");if(i<=index)el.className="done";return el}));
+ $("notice").replaceChildren();let n=document.createElement("div");
+ if(state.notice){const clickable=["picker","pending"].includes(scenario.steps[index+1]?.phase);if(clickable){n=document.createElement("button");n.type="button";n.addEventListener("click",advance)}n.className="notice-card"+(clickable?" actionable":"");n.innerHTML="<b>Murmur　·　今</b><p>候補があります。Murmurで確認する</p><small>詳細は通知に表示されません　↗</small>";}
+ else {n.className="notice-placeholder";n.textContent="通知なし";}$("notice").append(n);
+ const showPicker=state.choices>0||state.linked; $("meetnav").className=showPicker?"on":"";$("settingnav").className=showPicker?"":"on";
+ const mock=$("mock");mock.replaceChildren();
+ const path=document.createElement("div");path.className="crumb";path.textContent=showPicker?"会議 / 関連付け":"設定 / 会議予定";
+ const h=document.createElement("h2");h.textContent=showPicker?"会議との関連付け":"予定リマインダー";
+ const desc=document.createElement("p");desc.textContent=showPicker?"架空の会議と予定時刻を本人が確認":"対象に選んだカレンダーだけを利用します";
+ const controls=document.createElement("div");controls.className="controls";const feedback=document.createElement("div");feedback.className="feedback";
+ if(showPicker){
+  if(state.choices>0) controls.append(item("10:00 開始（架空）","✓ 選択済み",true),item("既存の会議（架空）","✓ 選択済み",true),item("関連付けを確認","録音しない"));
+  else controls.append(item("既存の会議（架空）","✓ 関連付け済み",true)); feedback.textContent=state.linked?"関連付け済み · 録音なし":"確認操作が必要";
+ }else{
+  const access=state.access==="granted"?"許可済み（模擬）":state.access==="revoked"?"取り消し（模擬）":state.access==="offline"?"取得不能":"未接続";
+  controls.append(item("カレンダー接続",access,state.access==="granted"),item("仕事用（架空）",state.selected?"✓ 対象":"対象外",state.selected>0),item("個人用（架空）","対象外"));
+  feedback.textContent=state.phase==="pending"?"最新の候補を確認中…":state.phase==="discarded"?"以前の取得結果は破棄済み":state.notice?"確認できる候補があります":state.phase==="offline"?"古い予定を使いません":"録音の自動開始はありません";
+ }
+ mock.append(path,h,desc,controls,feedback);
+ $("mselected").textContent=state.selected;$("mreads").textContent=state.reads;$("mchoices").textContent=state.choices;$("mlinked").textContent=state.linked?"済":"なし";
+}
+document.querySelectorAll("[data-route]").forEach((b,i)=>b.addEventListener("click",()=>{route=i;index=0;render()}));
+$("back").addEventListener("click",()=>{if(index>0)index--;render()});
+function advance(){index=(index+1)%traces[route].steps.length;render()}
+$("next").addEventListener("click",advance);
+render();
+</script>
+</body></html>
