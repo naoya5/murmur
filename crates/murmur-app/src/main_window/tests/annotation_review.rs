@@ -33,7 +33,7 @@ fn fixture(screen: &Screen) -> AnnotationReview {
     let mut cards = Vec::new();
     for (i, words) in WORDS.iter().enumerate() {
         let mut bitmap = image::Bitmap::new(600, 286).unwrap();
-        for (n, pixel) in bitmap.bgra.chunks_exact_mut(4).enumerate() {
+        for (n, pixel) in bitmap.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (n % 600, n / 600);
             let rgb = if x < 87 {
                 [27, 41, 61]
@@ -42,7 +42,7 @@ fn fixture(screen: &Screen) -> AnnotationReview {
                     [51, 101, 213]
                 } else if i == 1 && (125..555).contains(&x) && (142..180).contains(&y) {
                     [213, 234, 245]
-                } else if x > 130 && x < 537 && y > 65 && y % 32 < 2 {
+                } else if (131..537).contains(&x) && y > 65 && y % 32 < 2 {
                     [218, 224, 230]
                 } else if (132..312).contains(&x) && (43..49).contains(&y) {
                     [60, 76, 94]

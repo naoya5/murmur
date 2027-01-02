@@ -1223,7 +1223,12 @@ impl Machine {
             }
             Delivery::Words => {
                 fx.push(Effect::SaveAnnotation { session, outcome });
-                self.idle_with(Some(Notice::Delivered { outcome }), fx)
+                let notice = if outcome == DeliveryOutcome::Previewed {
+                    Notice::AnnotationDelivered { outcome, images: 0 }
+                } else {
+                    Notice::Delivered { outcome }
+                };
+                self.idle_with(Some(notice), fx)
             }
             Delivery::Bundle { images } => {
                 fx.push(Effect::SaveAnnotation { session, outcome });

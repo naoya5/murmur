@@ -943,14 +943,16 @@ fn annotation_text(outcome: DeliveryOutcome, images: u32, t: &Strings) -> Notice
     if outcome == DeliveryOutcome::Previewed {
         return NoticeText {
             tone: Tone::Ok,
-            text: t.settings.annotations_review.to_owned(),
+            text: if t.is_ja() {
+                "注釈を確認"
+            } else {
+                "Review annotations"
+            }
+            .to_owned(),
             sub: None,
         };
     }
-    if matches!(
-        outcome,
-        DeliveryOutcome::Previewed | DeliveryOutcome::PreviewUnavailable
-    ) {
+    if outcome == DeliveryOutcome::PreviewUnavailable {
         return delivered_text(outcome, t);
     }
     if outcome == DeliveryOutcome::Unconfirmed {
@@ -1564,6 +1566,18 @@ mod tests {
     fn pill_notice(ui_ja: bool, notice: Notice) -> NoticeText {
         let pill = Pill::new(ui_ja);
         pill.notice(notice)
+    }
+
+    #[test]
+    fn annotation_review_notices_never_claim_a_paste_or_a_development_prompt() {
+        for images in [0, 2] {
+            let notice = Notice::AnnotationDelivered {
+                outcome: DeliveryOutcome::Previewed,
+                images,
+            };
+            assert_eq!(pill_notice(false, notice).text, "Review annotations");
+            assert_eq!(pill_notice(true, notice).text, "注釈を確認");
+        }
     }
 
     #[test]

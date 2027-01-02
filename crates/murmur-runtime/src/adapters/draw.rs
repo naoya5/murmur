@@ -452,7 +452,7 @@ mod review_tests {
         let mut sizes = Vec::new();
         for style in 0..3 {
             let mut bmp = Bitmap::new(1200, 745).unwrap();
-            for (i, px) in bmp.bgra.chunks_exact_mut(4).enumerate() {
+            for (i, px) in bmp.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let x = i % 1200;
                 let y = i / 1200;
                 let level = match style {
