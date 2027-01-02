@@ -2405,6 +2405,7 @@ impl Controller {
                 &annotation.chunks,
                 &planned.speech_spans(),
                 status,
+                annotation.review_at_start.is_some(),
             );
             Some((annotation.bundle_dir.clone(), summary, json))
         } else {

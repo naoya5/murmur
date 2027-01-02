@@ -240,7 +240,7 @@ process, no model. Turn them on in **Settings > Recording > Experimental**.
 |---|---|
 | Cleanup (LLM) | Lightly cleans up Japanese dictation (fillers, self-corrections, optional bullet lists) with a local model before the paste. Texts over 150 characters, and very short texts without fillers or corrections, skip it. If cleanup fails, the rule-formatted text is pasted. |
 | Translation (Japanese to English) | A second hotkey (default `Option + Shift + E`) records Japanese and pastes English. If a translation fails, nothing is pasted and the Japanese is copied. |
-| Screen annotations | A hotkey (default `Option + Shift + S`) records your voice and your screen. Hold `Shift` and drag to draw. At the stop, Murmur pastes the screens you drew on and your words, with marks that point to each drawing. Pictures are kept on your Mac for 7 days by default. |
+| Screen annotations | A hotkey (default `Option + Shift + S`) records your voice and your screen. Hold `Shift` and drag to draw. At the stop, Murmur pastes the screens you drew on and your words, with marks that point to each drawing. For copy-only review instead, turn on **Settings → Recording → Screen annotations → Review before sharing** before starting. Stop, select a frame, then copy that image or its time-assigned words yourself. No automatic paste in review mode. Closing review does not delete the bundle; pictures are kept on your Mac for 7 days by default. |
 
 **Meetings (macOS 15 or later):** Enable Meetings above. Get everyone's consent first:
 Murmur does not notify participants. Choose **Meetings > Start recording** and confirm. A brief

@@ -126,7 +126,14 @@ fn review_selects_one_timeline_pair_and_closes_without_pasting() {
 
 #[test]
 fn review_admission_rechecks_timeout_epoch_permissions_and_settings_after_preparation() {
-    for case in ["timeout", "epoch", "permission", "settings"] {
+    for case in [
+        "timeout",
+        "epoch",
+        "permission",
+        "settings",
+        "confirm",
+        "import",
+    ] {
         let mut screen = screen();
         let settings = screen.services.settings();
         let services = screen.services.clone();
@@ -142,6 +149,12 @@ fn review_admission_rechecks_timeout_epoch_permissions_and_settings_after_prepar
         let calls = std::cell::Cell::new(0);
         let review = fixture(&screen);
         screen.rt.update(|main, tx| {
+            if case == "confirm" {
+                main.ask_forget_haas_voice();
+            }
+            if case == "import" {
+                main.imports.active = true;
+            }
             let ok = main.load_annotation_review(review, settings.clone(), tx, &admission, || {
                 let count = calls.get() + 1;
                 calls.set(count);
@@ -154,6 +167,12 @@ fn review_admission_rechecks_timeout_epoch_permissions_and_settings_after_prepar
                 !(count == 2 && case == "permission")
             });
             assert!(!ok);
+            if case == "confirm" {
+                assert!(main.confirm().is_some());
+            }
+            if case == "import" {
+                assert!(main.imports.active);
+            }
         });
         screen.settle();
         assert!(!screen.has("annotation-review") && !screen.text().contains(WORDS[0]));

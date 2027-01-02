@@ -931,7 +931,6 @@ impl Main {
             || self.imports.active
             || self.private_editor_open()
             || !settings.onboarding_completed
-            || !permitted()
         {
             return false;
         }
@@ -939,7 +938,7 @@ impl Main {
         let Some(services) = self.services.clone() else {
             return false;
         };
-        if !services.with_annotation_review(&settings, session, || {}) {
+        if !services.with_annotation_review(&settings, session, || {}) || !permitted() {
             return false;
         }
         let Some(draft) = views::annotation_review::Draft::new(

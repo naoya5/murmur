@@ -201,6 +201,8 @@ was drawn (estimated from the spoken time inside the segment, then moved to a se
 engine gives no per-word times with a dictionary). Nothing drawn: the words alone, as a dictation. The bundle goes to the app that was in front when
 the hotkey was pressed, not to whatever is in front at the stop.
 
+**Optional review** (Settings → Recording, defaults off) replaces that last delivery with an ephemeral, copy-only window. Grouping is by the actual sample immediately preceding each stroke, in chronological order, not a grid similarity estimate. Up to six sampled scenes are supported. If an exact sample is missing or a group exceeds the limit, save words only (the review record has no image references), rather than exporting a substitute frame. A copied image uses the exact saved full-resolution PNG; only the in-window thumbnail is reduced to 800 px. Review never activates a paste destination. Clipboard writes require a fresh explicit selection while settings, capture epoch, screen permission and privacy state are still current. Closing the window clears the preview, not the existing locally retained recording.
+
 New parts:
 
 | Where | Role |

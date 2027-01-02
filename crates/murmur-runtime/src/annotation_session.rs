@@ -543,6 +543,7 @@ pub fn compose(
         chunks,
         &planned.speech_spans(),
         status,
+        review,
     );
     bundles::write_bundle_files(output, &summary, &json).map_err(|e| e.to_string())?;
     Ok(Composed { rendered, stage })
