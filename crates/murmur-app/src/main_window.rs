@@ -38,6 +38,17 @@ use crate::ui::{self, Confirm, Toast};
 use crate::updater;
 
 mod history_reformat;
+
+struct PlainCopy {
+    permit: crate::views::history::reformat::CopyPermit,
+    body: String,
+}
+
+impl PlainCopy {
+    fn write(self, write: impl FnOnce(&str) -> bool) -> Option<bool> {
+        self.permit.serialized(|| write(&self.body))
+    }
+}
 use crate::views::{
     self, Snapshot, dictionary, history, home, meetings, models, onboarding, settings,
 };
@@ -1454,18 +1465,43 @@ impl Main {
         );
     }
 
-    /// Copies `body` to the clipboard, on a blocking thread, and says so.
+    /// Raw/delivered History text and the active meeting memo share the same write order
+    /// as History formatting. An annotation modal invalidates pending work, including its toast.
+    fn prepare_plain_copy(&self, body: &str) -> Option<PlainCopy> {
+        (!self.private_editor_open()).then(|| PlainCopy {
+            permit: self.history.reformat.copy_permit(),
+            body: body.to_owned(),
+        })
+    }
+
+    fn finish_plain_copy(
+        &mut self,
+        receipt: &crate::views::history::reformat::CopyPermit,
+        ok: Option<bool>,
+    ) {
+        if !receipt.current() || self.private_editor_open() {
+            return;
+        }
+        match ok {
+            Some(true) => self.toast(self.t().common.copied),
+            Some(false) => self.toast(self.t().history_reformat().clipboard),
+            None => {}
+        }
+    }
+
     pub fn copy(&mut self, body: &str) {
-        let body = body.to_owned();
+        let Some(job) = self.prepare_plain_copy(body) else {
+            return;
+        };
+        let receipt = job.permit.clone();
         self.run(
-            move || murmur_runtime::adapters::output::copy_text(&body).map_err(|e| e.to_string()),
-            |main: &mut Main, result: Result<(), String>| match result {
-                Ok(()) => {
-                    let sentence = main.strings.common.copied;
-                    main.toast(sentence);
-                }
-                Err(error) => main.toast(error),
+            move || {
+                job.write(|value| {
+                    !macos::secure_input_enabled()
+                        && murmur_runtime::adapters::output::copy_text(value).is_ok()
+                })
             },
+            move |main, result| main.finish_plain_copy(&receipt, result),
         );
     }
 

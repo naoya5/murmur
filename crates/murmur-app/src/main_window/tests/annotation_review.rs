@@ -326,3 +326,35 @@ fn history_result_cannot_publish_across_annotation_admission_or_overwrite_term_c
     });
     assert_eq!(copied.as_deref(), Some("Rust"));
 }
+
+#[test]
+fn annotation_invalidates_deferred_raw_text_and_its_receipt_but_not_a_fresh_copy() {
+    let mut screen = screen();
+    let review = fixture(&screen);
+    let settings = screen.services.settings();
+    let admission = Admission::new(Instant::now() + Duration::from_secs(2));
+    screen.rt.update(|m, tx| {
+        let prior = m.prepare_plain_copy("older memo or transcript").unwrap();
+        let receipt = prior.permit.clone();
+        assert!(receipt.current());
+        assert!(m.load_annotation_review(review, settings, tx, &admission, || true));
+        assert!(!receipt.current());
+        assert!(
+            prior
+                .write(|_| panic!("stale raw text published"))
+                .is_none()
+        );
+        assert!(m.prepare_plain_copy("old control").is_none());
+        m.finish_plain_copy(&receipt, Some(true));
+        assert!(m.toasts.is_empty());
+        m.close_annotation_review();
+        m.finish_plain_copy(&receipt, Some(true));
+        assert!(m.toasts.is_empty());
+        let fresh = m.prepare_plain_copy("explicit fresh memo").unwrap();
+        let current = fresh.permit.clone();
+        let ok = fresh.write(|s| s == "explicit fresh memo");
+        assert_eq!(ok, Some(true));
+        m.finish_plain_copy(&current, ok);
+        assert_eq!(m.toasts.len(), 1);
+    });
+}
