@@ -18,3 +18,8 @@ unicode-segmentation.workspace = true
 
 [lints]
 workspace = true
+
+# A fixture-only policy experiment. Never linked into the library or the app.
+[[test]]
+name = "site_profiles_lab"
+path = "../../experiments/site-profiles/lab.rs"
