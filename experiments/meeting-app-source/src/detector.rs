@@ -102,6 +102,15 @@ impl Detector {
             }
         }
     }
+    pub fn into_metrics(mut self) -> Metrics {
+        if self.count != 0 {
+            // Evaluate the final partial window on the same 20-ms scale as a
+            // full window. Zero input contributes no energy and leaves the
+            // Goertzel magnitude invariant, so no fictitious frames are needed.
+            self.finish();
+        }
+        self.metrics
+    }
     fn finish(&mut self) {
         let n = f64::from(self.window);
         let mut present = [false; 4];
@@ -202,6 +211,27 @@ mod tests {
                 assert_eq!(d.metrics.invalid, 0);
             }
         }
+    }
+
+    #[test]
+    fn native_finish_checks_foreign_audio_in_the_last_partial_window() {
+        let mut samples = vec![0.0_f32; 172_800];
+        samples.extend((0..959).map(|i| {
+            (0.055 * (std::f64::consts::TAU * TONES[2] * f64::from(i) / 48_000.0).sin()) as f32
+        }));
+        let d = crate::detector_new(48_000, 1);
+        assert!(!d.is_null());
+        // SAFETY: this test owns the detector, and the initialized buffer
+        // remains alive during the synchronous call. Finish consumes it once.
+        let m = unsafe {
+            crate::detector_push(d, samples.as_ptr(), samples.len());
+            crate::detector_finish(d)
+        };
+        assert_eq!(m.frames, samples.len() as u64);
+        assert_eq!(m.windows, 181);
+        assert_eq!(m.tone_windows_b, 1);
+        assert!(m.peak_window_rms > 0.001);
+        assert_eq!(m.invalid, 0);
     }
 
     #[test]

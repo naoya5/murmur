@@ -76,7 +76,7 @@ pub unsafe extern "C" fn detector_finish(d: *mut Detector) -> Metrics {
             ..Metrics::default()
         };
     }
-    unsafe { Box::from_raw(d) }.metrics
+    unsafe { Box::from_raw(d) }.into_metrics()
 }
 
 #[unsafe(no_mangle)]
