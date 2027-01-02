@@ -455,6 +455,11 @@ fn site_preset_registers_only_after_add_and_copies_only_the_manually_selected_ro
             )
             .is_err()
         );
+        // The two direct backend calls above deliberately raced a still-visible preview.
+        // Deliver the same publish notification as the real editor before testing UI removal.
+        screen.rt.state.settings_changed();
+        screen.settle();
+        assert!(!screen.rt.state.history.reformat.is_open(&entry.id));
         screen.press("nav-settings");
         screen.press(&format!("tab-{}", screen.rt.state.t().settings.privacy_tab));
         screen.press("settings-history-reformat");
