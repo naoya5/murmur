@@ -23,6 +23,7 @@ fn safe() -> Surface<'static> {
 
 struct Fixture {
     before: Option<Surface<'static>>,
+    at_read: Option<Surface<'static>>,
     origin: Option<Authority<'static>>,
     after: Option<Surface<'static>>,
     surfaces: usize,
@@ -33,10 +34,12 @@ impl Fixture {
     fn regular() -> Self {
         Self {
             before: Some(safe()),
+            at_read: Some(safe()),
             after: Some(safe()),
             origin: Some(Authority {
                 target: TARGET,
                 https: true,
+                userinfo_absent: Some(true),
                 port: Some(443),
                 hostname: "Docs.Example.Test.",
             }),
@@ -55,7 +58,10 @@ impl Source for Fixture {
             self.after
         }
     }
-    fn authority(&mut self, _target: Target) -> Option<Authority<'_>> {
+    fn authority(&mut self, target: Target) -> Option<Authority<'_>> {
+        if self.at_read?.eligible()? != target {
+            return None;
+        }
         self.authorities += 1;
         self.origin
     }
@@ -346,5 +352,42 @@ fn enrolled_chat_and_plain_styles_are_not_guessed_from_the_page() {
         f.origin.as_mut().unwrap().hostname = name;
         let t = lab.begin(true, &mut f).unwrap();
         assert_eq!(lab.finish(t, &mut f), Finish::Preview(style));
+    }
+}
+
+#[test]
+fn absent_userinfo_must_be_proven_separately_from_parsed_hostname() {
+    // A parsed hostname is identical with or without URL userinfo.
+    for proof in [None, Some(false)] {
+        let mut f = Fixture::regular();
+        f.origin.as_mut().unwrap().userinfo_absent = proof;
+        assert!(enabled().begin(true, &mut f).is_none());
+        let mut lab = enabled();
+        let ticket = lab.begin(true, &mut Fixture::regular()).unwrap();
+        let mut f = Fixture::regular();
+        f.origin.as_mut().unwrap().userinfo_absent = proof;
+        assert_eq!(lab.finish(ticket, &mut f), Finish::OriginalForManualCopy);
+    }
+}
+
+#[test]
+fn revoked_or_moved_at_adapter_read_never_fetches_the_hostname() {
+    for barrier in blocked_surfaces().into_iter().chain([Some(Surface {
+        target: Some(Target {
+            continuity: 77,
+            ..TARGET
+        }),
+        ..safe()
+    })]) {
+        let mut f = Fixture::regular();
+        f.at_read = barrier;
+        assert!(enabled().begin(true, &mut f).is_none());
+        assert_eq!(f.authorities, 0);
+        let mut lab = enabled();
+        let ticket = lab.begin(true, &mut Fixture::regular()).unwrap();
+        let mut f = Fixture::regular();
+        f.at_read = barrier;
+        assert_eq!(lab.finish(ticket, &mut f), Finish::OriginalForManualCopy);
+        assert_eq!(f.authorities, 0);
     }
 }

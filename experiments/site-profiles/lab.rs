@@ -57,12 +57,15 @@ impl Surface<'_> {
 struct Authority<'a> {
     target: Target,
     https: bool,
+    userinfo_absent: Option<bool>,
     port: Option<u16>,
     hostname: &'a str,
 }
 
 trait Source {
     fn surface(&mut self) -> Option<Surface<'_>>;
+    // Verify eligibility and target at the point of reading; return None without
+    // fetching a hostname if either changed. A post-read check cannot undo a read.
     fn authority(&mut self, target: Target) -> Option<Authority<'_>>;
 }
 
@@ -148,7 +151,11 @@ impl Lab {
             return None;
         }
         let a = source.authority(before)?;
-        if a.target != before || !a.https || !matches!(a.port, None | Some(443)) {
+        if a.target != before
+            || !a.https
+            || a.userinfo_absent != Some(true)
+            || !matches!(a.port, None | Some(443))
+        {
             return None;
         }
         let observed = host(a.hostname)?;
