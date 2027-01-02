@@ -80,7 +80,7 @@ final class NativeSource: Source {
         guard allowed() else { return nil }
         store.enumerateEvents(matching: predicate) { event, stop in
             seen += 1
-            guard seen <= 128, allowed(), event.calendar.calendarIdentifier == id else {
+            guard seen <= 128, allowed(), event.calendar?.calendarIdentifier == id else {
                 complete = false; stop.pointee = true; return
             }
             guard let start = event.startDate, let end = event.endDate else { return }
