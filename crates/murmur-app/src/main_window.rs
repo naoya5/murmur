@@ -38,10 +38,31 @@ use crate::ui::{self, Confirm, Toast};
 use crate::updater;
 
 mod history_reformat;
+
 use crate::views::{
     self, Snapshot, dictionary, history, home, meetings, models, onboarding, settings,
 };
 use murmur_runtime::meetings::ControlStamp;
+
+struct PlainCopy {
+    permit: crate::views::history::reformat::CopyPermit,
+    body: String,
+}
+
+impl PlainCopy {
+    fn write(
+        self,
+        secure: impl FnOnce() -> bool,
+        write: impl FnOnce(&str) -> bool,
+    ) -> Option<bool> {
+        self.permit
+            .serialized(|| {
+                let denied = secure();
+                self.permit.current().then(|| !denied && write(&self.body))
+            })
+            .flatten()
+    }
+}
 
 /// The window's size in points: room for the sidebar and a content panel.
 pub const SIZE: (f32, f32) = (980.0, 660.0);
@@ -970,6 +991,7 @@ impl Main {
         if !accepted {
             return false;
         }
+        self.history.reformat.close();
         self.settings_ui.agent_setup.close();
         self.library.clear_chapters();
         self.toasts.clear();
@@ -1017,6 +1039,7 @@ impl Main {
 
     pub(crate) fn close_annotation_review(&mut self) {
         if let Some(draft) = self.annotation_review.take() {
+            self.history.reformat.close();
             if draft.return_to_other_app
                 && let Some(handle) = self.handle()
             {
@@ -1043,8 +1066,55 @@ impl Main {
             && index < draft.cards.len()
         {
             tx.settle();
+            draft.spelling.clear();
             draft.selected = index;
             draft.feedback = None;
+        }
+    }
+
+    pub(crate) fn annotation_spelling(
+        &mut self,
+        session: u64,
+        index: usize,
+        generation: u64,
+        action: views::annotation_review::spelling::Action,
+        tx: &mut rune::Tx,
+    ) {
+        self.spelling_with(
+            (session, index, generation),
+            action,
+            tx,
+            Self::annotation_review_permitted,
+            |value| murmur_runtime::adapters::output::copy_text(value).is_ok(),
+        );
+    }
+
+    fn spelling_with(
+        &mut self,
+        (session, index, generation): (u64, usize, u64),
+        action: views::annotation_review::spelling::Action,
+        tx: &mut rune::Tx,
+        permitted: impl Fn() -> bool,
+        copy: impl FnOnce(&str) -> bool,
+    ) {
+        if self.reconcile_review_with(tx, &permitted) {
+            return;
+        }
+        if let (Some(services), Some(draft)) = (&self.services, self.annotation_review.as_mut()) {
+            let expected = draft.settings.clone();
+            let mut valid = false;
+            services.with_annotation_review(&expected, session, || {
+                if permitted() && draft.opened.elapsed() < Duration::from_secs(180) {
+                    valid = true;
+                    draft.spelling_action(session, index, generation, action, |term| {
+                        self.history.reformat.try_annotation_copy(|| copy(term))
+                    });
+                }
+            });
+            if !valid && draft.session == session {
+                self.close_annotation_review();
+            }
+            tx.settle();
         }
     }
 
@@ -1068,8 +1138,16 @@ impl Main {
                     session,
                     index,
                     picture,
-                    |bytes| murmur_runtime::adapters::output::copy_png(bytes).is_ok(),
-                    |text| murmur_runtime::adapters::output::copy_text(text).is_ok(),
+                    |bytes| {
+                        self.history.reformat.try_annotation_copy(|| {
+                            murmur_runtime::adapters::output::copy_png(bytes).is_ok()
+                        })
+                    },
+                    |text| {
+                        self.history.reformat.try_annotation_copy(|| {
+                            murmur_runtime::adapters::output::copy_text(text).is_ok()
+                        })
+                    },
                 );
             }) {
                 tx.settle();
@@ -1397,18 +1475,42 @@ impl Main {
         );
     }
 
-    /// Copies `body` to the clipboard, on a blocking thread, and says so.
+    /// Raw/delivered History text and the active meeting memo share the same write order
+    /// as History formatting. An annotation modal invalidates pending work, including its toast.
+    fn prepare_plain_copy(&self, body: &str) -> Option<PlainCopy> {
+        (!self.private_editor_open()).then(|| PlainCopy {
+            permit: self.history.reformat.copy_permit(),
+            body: body.to_owned(),
+        })
+    }
+
+    fn finish_plain_copy(
+        &mut self,
+        receipt: &crate::views::history::reformat::CopyPermit,
+        ok: Option<bool>,
+    ) {
+        if !receipt.current() || self.private_editor_open() {
+            return;
+        }
+        match ok {
+            Some(true) => self.toast(self.t().common.copied),
+            Some(false) => self.toast(self.t().history_reformat().clipboard),
+            None => {}
+        }
+    }
+
     pub fn copy(&mut self, body: &str) {
-        let body = body.to_owned();
+        let Some(job) = self.prepare_plain_copy(body) else {
+            return;
+        };
+        let receipt = job.permit.clone();
         self.run(
-            move || murmur_runtime::adapters::output::copy_text(&body).map_err(|e| e.to_string()),
-            |main: &mut Main, result: Result<(), String>| match result {
-                Ok(()) => {
-                    let sentence = main.strings.common.copied;
-                    main.toast(sentence);
-                }
-                Err(error) => main.toast(error),
+            move || {
+                job.write(macos::secure_input_enabled, |value| {
+                    murmur_runtime::adapters::output::copy_text(value).is_ok()
+                })
             },
+            move |main, result| main.finish_plain_copy(&receipt, result),
         );
     }
 

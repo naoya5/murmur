@@ -206,6 +206,14 @@ impl Draft {
     pub(crate) fn is_open(&self, id: &str) -> bool {
         self.selected.as_ref().is_some_and(|s| s.0 == id)
     }
+    /// Annotation is a different private surface. Never wait on its UI thread for an old
+    /// History writer already inside the OS call: fail visibly and allow an explicit retry.
+    pub(crate) fn try_annotation_copy(&self, copy: impl FnOnce() -> bool) -> bool {
+        let Ok(_writer) = self.copy_gate.write.try_lock() else {
+            return false;
+        };
+        copy()
+    }
     pub(crate) fn copy_permit(&self) -> CopyPermit {
         CopyPermit {
             generation: self

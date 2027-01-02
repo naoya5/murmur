@@ -719,6 +719,11 @@ pub(crate) struct AnnotationReviewText {
     pub image: &'static str,
     pub words: &'static str,
     pub empty: &'static str,
+    pub show_spellings: &'static str,
+    pub hide_spellings: &'static str,
+    pub spelling_hint: &'static str,
+    pub spelling_empty: &'static str,
+    pub copy_term: &'static str,
     pub copy_image: &'static str,
     pub copy_words: &'static str,
     pub error: &'static str,
@@ -732,9 +737,14 @@ impl AnnotationReviewText {
                 image: "画像",
                 words: "対応する説明",
                 empty: "この場面の説明はありません。",
+                show_spellings: "辞書の表記を確認",
+                hide_spellings: "候補を閉じる",
+                spelling_hint: "この説明の読みと日本語辞書を照合しました。画面は読み取りません。コピーするのは選んだ単語だけで、原文は変わりません。",
+                spelling_empty: "表示できる辞書候補はありません。",
+                copy_term: "単語をコピー",
                 copy_image: "この画像をコピー",
                 copy_words: "この説明をコピー",
-                error: "コピーできませんでした。",
+                error: "コピーできませんでした。少し待ってもう一度試してください。",
             }
         } else {
             Self {
@@ -743,9 +753,14 @@ impl AnnotationReviewText {
                 image: "Frame",
                 words: "Associated words",
                 empty: "No words for this frame.",
+                show_spellings: "Check dictionary spellings",
+                hide_spellings: "Dismiss spellings",
+                spelling_hint: "Matches use these words and your Japanese dictionary, not the image. Copying a chosen term leaves the original unchanged.",
+                spelling_empty: "No dictionary suggestions to display.",
+                copy_term: "Copy term",
                 copy_image: "Copy this image",
                 copy_words: "Copy these words",
-                error: "Could not copy.",
+                error: "Could not copy. Wait a moment and try again.",
             }
         }
     }

@@ -44,7 +44,8 @@ impl Main {
     }
 
     pub(crate) fn start_reformat(&mut self, id: &str, choice: Choice) {
-        if self.tab != Tab::History
+        if self.private_editor_open()
+            || self.tab != Tab::History
             || self.history.reformat_saving
             || !self.settings.history_reformat_enabled
         {
@@ -84,7 +85,8 @@ impl Main {
     }
 
     pub(crate) fn copy_history_reformat(&mut self, preview: Arc<Preview>) {
-        if self.tab != Tab::History
+        if self.private_editor_open()
+            || self.tab != Tab::History
             || !self
                 .history
                 .reformat

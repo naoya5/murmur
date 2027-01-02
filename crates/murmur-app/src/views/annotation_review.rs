@@ -1,6 +1,7 @@
 //! Private, transient annotation review. The selected frame's pixels and words have a common
 //! immutable source. No paste, file reopen, clipboard read, or inter-app action is available.
 
+pub(crate) mod spelling;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -63,6 +64,7 @@ pub(crate) struct Draft {
     pub opened: Instant,
     pub cards: Vec<Card>,
     pub selected: usize,
+    pub spelling: spelling::Review,
     pub feedback: Option<bool>,
     pub return_to_other_app: bool,
 }
@@ -113,9 +115,43 @@ impl Draft {
             opened: Instant::now(),
             cards,
             selected: 0,
+            spelling: spelling::Review::default(),
             feedback: None,
             return_to_other_app,
         })
+    }
+
+    pub(crate) fn spelling_action(
+        &mut self,
+        session: u64,
+        index: usize,
+        generation: u64,
+        action: spelling::Action,
+        copy: impl FnOnce(&str) -> bool,
+    ) {
+        if session != self.session
+            || index != self.selected
+            || generation != self.spelling.generation
+        {
+            return;
+        }
+        match action {
+            spelling::Action::Open if self.spelling.rows.is_none() => {
+                self.spelling
+                    .open(&self.cards[index].data.caption, &self.settings.dictionary);
+                self.feedback = None;
+            }
+            spelling::Action::Dismiss => {
+                self.spelling.clear();
+                self.feedback = None;
+            }
+            spelling::Action::Copy(i) => {
+                if let Some((_, word)) = self.spelling.rows.as_ref().and_then(|rows| rows.get(i)) {
+                    self.feedback = Some(copy(word));
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn copy_with(
@@ -230,6 +266,51 @@ pub(crate) fn view(main: &Main, t: Tokens, draft: &Draft) -> El {
             .color(t.ink)
             .wrap(),
         );
+    let gen_id = draft.spelling.generation;
+    if let Some(rows) = &draft.spelling.rows {
+        detail = detail.child(text(l.spelling_hint).font(ty::SMALL).color(t.ink2).wrap());
+        if rows.is_empty() {
+            detail = detail.child(
+                text(l.spelling_empty)
+                    .role("status")
+                    .font(ty::SMALL)
+                    .color(t.ink2),
+            );
+        }
+        for (i, (reading, word)) in rows.iter().enumerate() {
+            detail = detail.child(ui::button_tx(
+                t,
+                format!("annotation-spelling-copy-{i}"),
+                format!("{reading} → {word} · {}", l.copy_term),
+                false,
+                false,
+                move |m: &mut Main, tx| {
+                    m.annotation_spelling(session, index, gen_id, spelling::Action::Copy(i), tx)
+                },
+            ));
+        }
+        detail = detail.child(ui::button_tx(
+            t,
+            "annotation-spelling-dismiss",
+            l.hide_spellings,
+            false,
+            false,
+            move |m: &mut Main, tx| {
+                m.annotation_spelling(session, index, gen_id, spelling::Action::Dismiss, tx)
+            },
+        ));
+    } else if !card.data.caption.is_empty() {
+        detail = detail.child(ui::button_tx(
+            t,
+            "annotation-spelling-open",
+            l.show_spellings,
+            false,
+            false,
+            move |m: &mut Main, tx| {
+                m.annotation_spelling(session, index, gen_id, spelling::Action::Open, tx)
+            },
+        ));
+    }
     let controls = row()
         .gap(space::S2)
         .child(ui::button_tx(
