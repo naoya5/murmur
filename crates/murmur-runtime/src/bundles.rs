@@ -226,7 +226,7 @@ pub fn annotation_json(
             json!({
                 "start_ms": c.start_ms,
                 "end_ms": c.end_ms,
-                "picture": c.keyframe,
+                "picture": keyframes.iter().any(|k| k.n == c.keyframe).then_some(c.keyframe),
                 "text": c.text.0,
             })
         })

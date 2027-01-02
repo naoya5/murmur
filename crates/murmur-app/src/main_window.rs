@@ -902,11 +902,15 @@ impl Main {
         review: murmur_runtime::host::AnnotationReview,
         settings: Arc<Settings>,
         tx: &mut rune::Tx,
+        admission: &views::annotation_review::Admission,
     ) -> bool {
-        if !Self::annotation_review_permitted() {
-            return false;
-        }
-        self.load_annotation_review(review, settings, tx)
+        self.load_annotation_review(
+            review,
+            settings,
+            tx,
+            admission,
+            Self::annotation_review_permitted,
+        )
     }
 
     fn annotation_review_permitted() -> bool {
@@ -919,31 +923,47 @@ impl Main {
         review: murmur_runtime::host::AnnotationReview,
         settings: Arc<Settings>,
         tx: &mut rune::Tx,
+        admission: &views::annotation_review::Admission,
+        permitted: impl Fn() -> bool,
     ) -> bool {
         if self.meeting_records_hidden
+            || self.confirm.is_some()
+            || self.imports.active
             || self.private_editor_open()
-            || !settings.annotations_enabled
-            || !settings.annotations_review
             || !settings.onboarding_completed
-            || !self
-                .services
-                .as_ref()
-                .is_some_and(|s| Arc::ptr_eq(&settings, &s.settings()))
+            || !permitted()
         {
             return false;
         }
-        let Some(draft) =
-            views::annotation_review::Draft::new(review, settings, !self.main_window_focused)
-        else {
+        let session = review.session;
+        let Some(services) = self.services.clone() else {
+            return false;
+        };
+        if !services.with_annotation_review(&settings, session, || {}) {
+            return false;
+        }
+        let Some(draft) = views::annotation_review::Draft::new(
+            review,
+            settings.clone(),
+            !self.main_window_focused,
+        ) else {
             return false;
         };
         let closed = draft.closed.clone();
+        // Allocation is done. Check *again* at the final commit, under the settings
+        // and recording epoch fences. Never open a private window for a timed-out caller.
+        let mut accepted = false;
+        services.with_annotation_review(&settings, session, || {
+            if permitted() {
+                accepted = admission.publish(|| self.annotation_review = Some(draft));
+            }
+        });
+        if !accepted {
+            return false;
+        }
         self.library.clear_chapters();
-        self.close_imports();
-        self.confirm = None;
         self.toasts.clear();
         tx.settle();
-        self.annotation_review = Some(draft);
         self.sync_meeting_edge();
         if let Some(handle) = self.handle() {
             handle.open();
@@ -967,15 +987,17 @@ impl Main {
         self.annotation_review.as_ref().is_some_and(|draft| {
             self.services
                 .as_ref()
-                .is_some_and(|s| Arc::ptr_eq(&s.settings(), &draft.settings))
+                .is_some_and(|s| s.with_annotation_review(&draft.settings, draft.session, || {}))
                 && draft.opened.elapsed() < Duration::from_secs(180)
         })
     }
 
     pub(crate) fn reconcile_annotation_review(&mut self, tx: &mut rune::Tx) -> bool {
-        if self.annotation_review.is_none()
-            || (self.annotation_review_current() && Self::annotation_review_permitted())
-        {
+        self.reconcile_review_with(tx, Self::annotation_review_permitted)
+    }
+
+    fn reconcile_review_with(&mut self, tx: &mut rune::Tx, permitted: impl Fn() -> bool) -> bool {
+        if self.annotation_review.is_none() || (self.annotation_review_current() && permitted()) {
             return false;
         }
         tx.settle();
@@ -995,7 +1017,17 @@ impl Main {
     }
 
     pub(crate) fn select_annotation_card(&mut self, session: u64, index: usize, tx: &mut rune::Tx) {
-        if !self.reconcile_annotation_review(tx)
+        self.select_review_with(session, index, tx, Self::annotation_review_permitted);
+    }
+
+    fn select_review_with(
+        &mut self,
+        session: u64,
+        index: usize,
+        tx: &mut rune::Tx,
+        permitted: impl Fn() -> bool,
+    ) {
+        if !self.reconcile_review_with(tx, permitted)
             && let Some(draft) = self.annotation_review.as_mut()
             && draft.session == session
             && index < draft.cards.len()
@@ -1018,7 +1050,7 @@ impl Main {
         }
         if let (Some(services), Some(draft)) = (&self.services, self.annotation_review.as_mut()) {
             let expected = draft.settings.clone();
-            if !services.with_annotation_review(&expected, || {
+            if !services.with_annotation_review(&expected, session, || {
                 if !Self::annotation_review_permitted() {
                     return;
                 }
@@ -2362,7 +2394,11 @@ pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
         );
     }
     if let Some(draft) = &main.annotation_review {
-        return root.child(views::annotation_review::view(main, t, draft));
+        return if main.annotation_review_current() {
+            root.child(views::annotation_review::view(main, t, draft))
+        } else {
+            root
+        };
     }
     if let Some(draft) = &main.development_prompt {
         return root.child(views::development_prompt::view(main, t, draft));

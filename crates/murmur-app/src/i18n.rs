@@ -728,7 +728,7 @@ impl AnnotationReviewText {
         if ja {
             Self {
                 title: "注釈を確認",
-                help: "画像番号を選ぶと、同じ場面の説明が表示されます。自動貼り付けはしません。閉じても保存期間中は元の記録が残ります。",
+                help: "画像番号を選ぶと、録音時刻から割り当てた発言が表示されます。自動貼り付けはしません。閉じても保存期間中は元の記録が残ります。",
                 image: "画像",
                 words: "対応する説明",
                 empty: "この場面の説明はありません。",
@@ -739,7 +739,7 @@ impl AnnotationReviewText {
         } else {
             Self {
                 title: "Review annotations",
-                help: "Select a frame to see its words. Nothing is pasted automatically. Closing does not delete the saved bundle.",
+                help: "Select a frame to see the words assigned by recording time. Nothing is pasted automatically. Closing does not delete the saved bundle.",
                 image: "Frame",
                 words: "Associated words",
                 empty: "No words for this frame.",

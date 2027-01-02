@@ -12,6 +12,50 @@ use murmur_core::settings::Settings;
 use murmur_runtime::host::{AnnotationCard, AnnotationReview};
 use rune::{El, Pixels, col, el, row, text};
 
+/// One bounded handoff. Publication and timeout compete for the same decision, so a
+/// delayed shell cannot install a draft after the controller has reported a timeout.
+pub(crate) struct Admission {
+    deadline: Instant,
+    outcome: std::sync::Mutex<Option<bool>>,
+    ready: std::sync::Condvar,
+}
+impl Admission {
+    pub fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            outcome: std::sync::Mutex::new(None),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+    pub fn publish(&self, commit: impl FnOnce()) -> bool {
+        let mut outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        if outcome.is_some() || Instant::now() >= self.deadline {
+            return false;
+        }
+        commit();
+        *outcome = Some(true);
+        self.ready.notify_one();
+        true
+    }
+    pub fn reject(&self) {
+        let mut outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        outcome.get_or_insert(false);
+        self.ready.notify_one();
+    }
+    pub fn wait(&self) -> bool {
+        let outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut outcome, _) = self
+            .ready
+            .wait_timeout_while(
+                outcome,
+                self.deadline.saturating_duration_since(Instant::now()),
+                |v| v.is_none(),
+            )
+            .unwrap_or_else(|e| e.into_inner());
+        *outcome.get_or_insert(false)
+    }
+}
+
 pub(crate) struct Draft {
     pub session: u64,
     pub settings: Arc<Settings>,

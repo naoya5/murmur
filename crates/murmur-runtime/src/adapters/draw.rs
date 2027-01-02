@@ -86,8 +86,17 @@ pub fn render_for_delivery(
         return Err(DrawError::TooMany(frames.len()));
     }
     let frames_dir = out_dir.join("frames");
-    ensure_folder(out_dir)?;
-    ensure_folder(&frames_dir)?;
+    if review {
+        // Parent belongs to this live worker and must already exist. A discard may
+        // remove it at any point; never recreate it from a late worker.
+        std::fs::DirBuilder::new()
+            .mode(FOLDER_MODE)
+            .create(&frames_dir)
+            .map_err(|e| DrawError::Folder(e.to_string()))?;
+    } else {
+        ensure_folder(out_dir)?;
+        ensure_folder(&frames_dir)?;
+    }
     let fonts = Fonts::load();
     let mut draw_ms = 0u64;
     let mut encode_ms = 0u64;
@@ -472,6 +481,7 @@ mod review_tests {
                 marks: &marks,
             }];
             let base = render(&frames, &fixture.join(format!("original-{style}"))).unwrap();
+            std::fs::create_dir(fixture.join(format!("review-{style}"))).unwrap();
             let reviewed =
                 render_for_delivery(&frames, &fixture.join(format!("review-{style}")), true)
                     .unwrap();

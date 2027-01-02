@@ -78,7 +78,7 @@ const REFINE_BACKSTOP_EXTRA_MS: u64 = refine::REFINER_START_TIMEOUT_MS * 2
 /// What the compose step came back with.
 pub enum ComposeResult {
     /// The pictures are drawn and the files written; the time it took.
-    Rendered(crate::adapters::draw::Rendered, u64),
+    Rendered(ann_session::Composed, u64),
     /// Nothing was drawn: no picture was wanted, the words go out alone.
     WordsOnly,
     /// A picture was wanted but could not be made.
@@ -215,6 +215,7 @@ struct PendingCapture {
 
 /// Per-session data that the pure machine does not hold.
 struct SessionCtx {
+    annotation_review_at_start: Option<Arc<Settings>>,
     _mode_lease: Option<Arc<()>>,
     recipe_settings: Option<Arc<Settings>>,
     profile: Option<ActiveProfile>,
@@ -1076,6 +1077,7 @@ impl Controller {
     }
 
     fn start_capture(&mut self, session: SessionId, kind: SessionKind) {
+        self.services.begin_review_epoch(session.0);
         let (settings, generation) = self.services.capture_settings();
         let language = self.language_override.take().unwrap_or(settings.language);
         let PendingProfile {
@@ -1177,6 +1179,8 @@ impl Controller {
         self.sessions.insert(
             session,
             SessionCtx {
+                annotation_review_at_start: (annotation && settings.annotations_review)
+                    .then(|| settings.clone()),
                 _mode_lease: self.mode_lease.take(),
                 recipe_settings,
                 profile,
@@ -1645,10 +1649,7 @@ impl Controller {
             candidates_dir: annotation.candidates_dir.clone(),
             origin: ctx.t_hotkey,
         };
-        let capture_settings = self.services.settings();
-        annotation.review_at_start = capture_settings
-            .annotations_review
-            .then_some(capture_settings);
+        annotation.review_at_start = ctx.annotation_review_at_start.take();
         annotation.front = self.front_at_hotkey.take();
         annotation.target_bundle_id = annotation.front.as_ref().and_then(|f| f.bundle_id.clone());
         ctx.annotation = Some(annotation);
@@ -2145,7 +2146,7 @@ impl Controller {
                 review,
             )
             .map_or_else(ComposeResult::Failed, |c| {
-                ComposeResult::Rendered(c.rendered, started.elapsed().as_millis() as u64)
+                ComposeResult::Rendered(c, started.elapsed().as_millis() as u64)
             });
             let _ = tx.send(Msg::Composed { session, result });
         });
@@ -2169,7 +2170,16 @@ impl Controller {
         }
         let annotation = self.sessions.get_mut(&session)?.annotation.as_mut()?;
         let outcome = match result {
-            ComposeResult::Rendered(rendered, compose_ms) => {
+            ComposeResult::Rendered(composed, compose_ms) => {
+                let rendered = match composed.publish(&annotation.bundle_dir) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        return Some(Event::Composed {
+                            session,
+                            outcome: ComposeOutcome::Failed,
+                        });
+                    }
+                };
                 tracing::info!(
                     session = session.0,
                     images = rendered.frames.len(),

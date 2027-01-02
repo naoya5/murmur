@@ -272,6 +272,7 @@ impl AnnotationCtx {
 }
 
 /// What the controller hands to `plan` (its own copies: the plan runs on another thread).
+#[derive(Clone)]
 pub struct PlanInput {
     pub review: bool,
     pub signals: Signals,
@@ -340,6 +341,19 @@ pub fn plan(
             None => missing.push(i),
         }
     }
+    // An exact-review bundle must not persist a nearest-kept substitute, or renumber
+    // a later scene onto words from a dropped one. Segment and save words only.
+    if input.review && !exact_pictures {
+        let lost = selection
+            .dropped_groups
+            .saturating_add(selection.marks.len());
+        selection = Selection {
+            dropped_groups: lost,
+            ..Selection::default()
+        };
+        pictures.clear();
+        missing.clear();
+    }
     // A picture without any file cannot be drawn: its groups are dropped and the rest renumbered.
     if !missing.is_empty() {
         tracing::warn!(dropped = missing.len(), "pictures without a file dropped");
@@ -403,7 +417,56 @@ pub fn chunk_of(segment: &pipeline::Segment, text: String) -> Chunk {
 
 /// What the compose step produced besides the files.
 pub struct Composed {
-    pub rendered: Rendered,
+    rendered: Rendered,
+    stage: Option<ReviewStage>,
+}
+
+/// Workers may finish after discard or the compose timeout. Only the controller may
+/// publish a current result. Non-recursive directory creation never resurrects a bundle.
+struct ReviewStage(PathBuf);
+impl ReviewStage {
+    fn new(bundle: &Path) -> Result<Self, String> {
+        let stage = bundle.join(format!(".review-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage)
+            .map_err(|e| e.to_string())?;
+        Ok(Self(stage))
+    }
+    fn publish(&self, bundle: &Path) -> Result<(), String> {
+        let mut installed = Vec::new();
+        for name in ["frames", "summary.md", "annotation.json"] {
+            let dst = bundle.join(name);
+            if let Err(err) = std::fs::rename(self.0.join(name), &dst) {
+                for p in installed {
+                    if p == bundle.join("frames") {
+                        let _ = std::fs::remove_dir_all(p);
+                    } else {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+                return Err(err.to_string());
+            }
+            installed.push(dst);
+        }
+        Ok(())
+    }
+}
+impl Drop for ReviewStage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+impl Composed {
+    pub fn publish(mut self, bundle: &Path) -> Result<Rendered, String> {
+        if let Some(stage) = self.stage {
+            stage.publish(bundle)?;
+            for (index, frame) in self.rendered.frames.iter_mut().enumerate() {
+                *frame = bundle.join("frames").join(format!("{}.png", index + 1));
+            }
+        }
+        Ok(self.rendered)
+    }
 }
 
 /// Draws the pictures and writes `summary.md` and `annotation.json`. Blocking.
@@ -421,6 +484,11 @@ pub fn compose(
     target_bundle_id: Option<&str>,
     review: bool,
 ) -> Result<Composed, String> {
+    if review && !planned.exact_pictures {
+        return Err("exact review frames unavailable".into());
+    }
+    let stage = review.then(|| ReviewStage::new(bundle_dir)).transpose()?;
+    let output = stage.as_ref().map_or(bundle_dir, |s| s.0.as_path());
     let mut pictures: Vec<Bitmap> = Vec::with_capacity(planned.pictures.len());
     for path in &planned.pictures {
         pictures.push(image::read_png(path).map_err(|e| e.to_string())?);
@@ -452,8 +520,7 @@ pub fn compose(
             marks,
         })
         .collect();
-    let rendered =
-        draw::render_for_delivery(&frames, bundle_dir, review).map_err(|e| e.to_string())?;
+    let rendered = draw::render_for_delivery(&frames, output, review).map_err(|e| e.to_string())?;
     let status = status_of(words, true, true);
     // The saved text is the one an ordinary app receives (no paths).
     let summary = summary_text(
@@ -477,8 +544,8 @@ pub fn compose(
         &planned.speech_spans(),
         status,
     );
-    bundles::write_bundle_files(bundle_dir, &summary, &json).map_err(|e| e.to_string())?;
-    Ok(Composed { rendered })
+    bundles::write_bundle_files(output, &summary, &json).map_err(|e| e.to_string())?;
+    Ok(Composed { rendered, stage })
 }
 
 /// The text to paste: the words with the marks of the pictures (and their paths for a
@@ -654,6 +721,21 @@ mod tests {
             candidates_dir: candidates_dir.clone(),
             stopped_ms: 4_000,
         };
+        let strict = plan(
+            PlanInput {
+                review: true,
+                ..input.clone()
+            },
+            &[region(0.0, 3.0)],
+            64_000,
+            &[],
+        );
+        assert!(!strict.exact_pictures);
+        assert!(
+            strict.pictures.is_empty()
+                && strict.selection.keyframes.is_empty()
+                && strict.selection.marks.is_empty()
+        );
         let planned = plan(input, &[region(0.0, 3.0)], 64_000, &[]);
         assert_eq!(planned.selection.keyframes.len(), 1);
         // The sample before 2.1 s is frame 4 (2.0 s); it is not kept, the nearest kept is 3.
@@ -686,6 +768,26 @@ mod tests {
         assert!(planned.selection.marks.is_empty());
         assert_eq!(planned.selection.dropped_groups, 1);
         assert!(planned.pictures_wanted());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delayed_review_worker_cannot_resurrect_or_publish_a_discarded_bundle() {
+        let dir = scratch();
+        let bundle = dir.join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let stage = ReviewStage::new(&bundle).unwrap();
+        std::fs::remove_dir_all(&bundle).unwrap();
+        assert!(ReviewStage::new(&bundle).is_err());
+        let pixels = Bitmap::new(4, 4).unwrap();
+        let input = FrameInput {
+            n: 1,
+            picture: &pixels,
+            marks: &[],
+        };
+        assert!(draw::render_for_delivery(&[input], &stage.0, true).is_err());
+        assert!(stage.publish(&bundle).is_err());
+        assert!(!bundle.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

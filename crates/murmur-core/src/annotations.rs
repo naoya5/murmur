@@ -271,7 +271,9 @@ pub fn select_keyframes(signals: &Signals) -> Selection {
 /// Consecutive strokes on the exact same sample still share a numbered picture.
 pub fn review_keyframes(signals: &Signals) -> Selection {
     let mut selected = Selection::default();
-    for stroke in &signals.strokes {
+    let mut strokes: Vec<_> = signals.strokes.iter().collect();
+    strokes.sort_by_key(|s| (s.t0_ms, s.t1_ms));
+    for stroke in strokes {
         let Some(sample) = sample_before(&signals.samples, stroke.t0_ms)
             .filter(|i| signals.samples[*i].t_ms <= stroke.t0_ms)
         else {
@@ -820,6 +822,23 @@ mod tests {
         assert_eq!(preview.marks[0].strokes.len(), 2);
         assert_eq!(preview.keyframes[1].sample, 5);
         assert_eq!(select_keyframes(&s).keyframes.len(), 1);
+    }
+
+    #[test]
+    fn reviewed_strokes_follow_the_audio_clock_not_callback_order() {
+        let mut s = signals(5_000);
+        s.strokes = vec![stroke(3_100, 3_200), stroke(1_100, 1_250)];
+        let preview = review_keyframes(&s);
+        assert_eq!(
+            preview
+                .keyframes
+                .iter()
+                .map(|k| (k.n, k.t_ms, k.sample))
+                .collect::<Vec<_>>(),
+            [(1, 1_100, 2), (2, 3_100, 6)]
+        );
+        assert_eq!(keyframe_for_segment(3_200, &preview.keyframes), Some(2));
+        assert_eq!(preview.marks[0].t0_ms, 1_100);
     }
 
     #[test]

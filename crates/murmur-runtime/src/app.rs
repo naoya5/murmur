@@ -215,6 +215,7 @@ pub struct App {
     haas_just_installed: OnceLock<PathBuf>,
     paths: Paths,
     settings: PublishedSettings,
+    review_epoch: RwLock<u64>,
     pub(crate) settings_update: Mutex<()>,
     pub settings_exit: crate::settings_apply::SettingsExitGate,
     store: Arc<Store>,
@@ -265,6 +266,7 @@ impl App {
             haas_just_installed: OnceLock::new(),
             paths,
             settings: PublishedSettings::new(settings),
+            review_epoch: RwLock::new(0),
             settings_update: Mutex::new(()),
             settings_exit: Default::default(),
             store: Arc::new(store),
@@ -286,10 +288,22 @@ impl App {
         Arc::clone(&self.settings.read())
     }
 
+    /// Fence old preview actions immediately when a new capture starts.
+    pub fn begin_review_epoch(&self, session: u64) {
+        *self.review_epoch.write().unwrap_or_else(|p| p.into_inner()) = session;
+    }
+
     /// Serialize an explicit annotation copy against revocation (including off/on ABA).
-    pub fn with_annotation_review(&self, expected: &Arc<Settings>, action: impl FnOnce()) -> bool {
+    pub fn with_annotation_review(
+        &self,
+        expected: &Arc<Settings>,
+        session: u64,
+        action: impl FnOnce(),
+    ) -> bool {
+        let epoch = self.review_epoch.read().unwrap_or_else(|p| p.into_inner());
         let current = self.settings.read();
-        if Arc::ptr_eq(&current, expected)
+        if *epoch == session
+            && Arc::ptr_eq(&current, expected)
             && current.annotations_enabled
             && current.annotations_review
         {

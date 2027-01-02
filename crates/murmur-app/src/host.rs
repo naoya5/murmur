@@ -413,15 +413,16 @@ impl RuntimeHost for RuneHost {
         let Some(main) = self.main.lock().ok().and_then(|slot| slot.clone()) else {
             return false;
         };
-        let budget = Duration::from_secs(1);
-        let deadline = std::time::Instant::now() + budget;
-        let (tx, rx) = mpsc::channel();
+        let admission = Arc::new(crate::views::annotation_review::Admission::new(
+            std::time::Instant::now() + Duration::from_secs(1),
+        ));
+        let decision = admission.clone();
         main.update(move |state, transaction| {
-            let accepted = std::time::Instant::now() < deadline
-                && state.open_annotation_review(review, settings, transaction);
-            let _ = tx.send(accepted);
+            if !state.open_annotation_review(review, settings, transaction, &decision) {
+                decision.reject();
+            }
         });
-        rx.recv_timeout(budget).unwrap_or(false)
+        admission.wait()
     }
 
     fn show_development_prompt(&self, original: String, language: murmur_core::Language) -> bool {
