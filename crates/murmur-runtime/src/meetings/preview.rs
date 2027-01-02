@@ -13,6 +13,11 @@ use crate::adapters::track::host_now_ns;
 use crate::inference::{Inference, InferenceError, MeetingWindowText};
 
 const WINDOW: u64 = 2 * meetings::FRAME_HZ;
+// A revision always starts at the same audio anchor. There are no ASR token timestamps to
+// safely splice two differently worded hypotheses, especially in unspaced Japanese.
+const MAX_CONTEXT: u64 = 4 * WINDOW;
+const PAUSE: u64 = meetings::FRAME_HZ * 640 / 1_000;
+const SENTENCE_PAUSE: u64 = meetings::FRAME_HZ * 240 / 1_000;
 const MAX_ROWS: usize = 12;
 const POLL: Duration = Duration::from_millis(400);
 const DEADLINE: Duration = Duration::from_secs(8);
@@ -22,7 +27,10 @@ const DEADLINE: Duration = Duration::from_secs(8);
 #[derive(Debug, Clone)]
 pub struct Caption {
     pub source: Source,
+    /// Identity in this preview activation: (source, anchor_frame). Never shared or stored.
+    pub anchor_frame: u64,
     pub start_frame: u64,
+    pub updating: bool,
     pub raw: Arc<RawTranscript>,
 }
 
@@ -34,11 +42,21 @@ pub struct PreviewSnapshot {
 }
 
 impl PreviewSnapshot {
-    fn push(&mut self, row: Caption) {
+    fn publish(&mut self, row: Caption) {
+        // A revised model result covers the whole pending range. Replace that hypothesis;
+        // never deduplicate matching words (real speech can repeat them intentionally).
+        self.rows
+            .retain(|old| old.source != row.source || old.anchor_frame != row.anchor_frame);
         self.rows.push(row);
         self.rows
             .sort_by_key(|row| (std::cmp::Reverse(row.start_frame), row.source.order()));
         self.rows.truncate(MAX_ROWS);
+    }
+
+    fn settle(&mut self, source: Source) {
+        for row in self.rows.iter_mut().filter(|row| row.source == source) {
+            row.updating = false;
+        }
     }
 }
 
@@ -208,11 +226,22 @@ impl Reader {
             let Some(window) = tail.next(scratch, &self.id, source, trim, floor)? else {
                 continue;
             };
-            if let Some(row) = window.recognize(pipeline, &self.cancel, &mut recognize)? {
-                self.display
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(row);
+            let index = usize::from(source.order());
+            let anchor = window.start;
+            // If ASR/VAD returns no text (e.g. a clipped syllable at turn onset), the
+            // next contiguous hop can still recover it. Retain at most ONE unpublished
+            // hop, never a previously displayed word or a range before activation.
+            let recover = window.recovery_anchor();
+            let row = window.recognize(pipeline, &self.cancel, &mut recognize)?;
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            let mut display = self.display.lock().unwrap_or_else(PoisonError::into_inner);
+            display.settle(source);
+            tail.open[index] = recover;
+            if let Some(row) = row {
+                tail.open[index] = row.updating.then_some(anchor);
+                display.publish(row);
             }
         }
         Ok(())
@@ -228,6 +257,7 @@ fn unavailable(display: &Mutex<PreviewSnapshot>) {
 #[derive(Default)]
 struct Tail {
     cursors: [u64; 2],
+    open: [Option<u64>; 2],
 }
 
 struct Window {
@@ -256,11 +286,16 @@ impl Tail {
         if end < (*cursor).max(floor).saturating_add(WINDOW) {
             return Ok(None);
         }
-        let start = end - WINDOW;
+        // If we fell behind, go to the most recent complete hop; never replay a backlog
+        // or imply continuity across an interval we did not preview.
+        let last_hop = end - WINDOW;
+        let start = self.open[usize::from(source.order())]
+            .filter(|&anchor| last_hop == *cursor && end - anchor <= MAX_CONTEXT)
+            .unwrap_or(last_hop);
         let pcm = scratch
             .read_frames(id, source, trim + start, trim + end)
             .map_err(|_| ())?;
-        if pcm.len() as u64 != WINDOW {
+        if pcm.len() as u64 != end - start {
             return Err(());
         }
         *cursor = end;
@@ -269,6 +304,15 @@ impl Tail {
 }
 
 impl Window {
+    fn recovery_anchor(&self) -> Option<u64> {
+        let hop = WINDOW as usize;
+        let offset = self.pcm.len().checked_sub(hop)?;
+        self.pcm[offset..]
+            .iter()
+            .any(|&sample| sample != 0.0)
+            .then_some(self.start + offset as u64)
+    }
+
     fn recognize(
         self,
         pipeline: &Pipeline,
@@ -297,13 +341,27 @@ impl Window {
         if cancel.is_cancelled() {
             return Ok(None);
         }
-        let (start_frame, _) = turn_interval(self.start, &window.span, take);
+        let (start_frame, speech_end) = turn_interval(self.start, &window.span, take);
+        let tail_silence = (self.start + take as u64).saturating_sub(speech_end);
+        // Some ASRs add a full stop to every clipped slice. It is not, on its own,
+        // evidence of an acoustic boundary. The hard cap bounds repeated model work.
+        let settled = take as u64 >= MAX_CONTEXT
+            || tail_silence >= PAUSE
+            || (tail_silence >= SENTENCE_PAUSE && sentence_end(&window.raw.text));
         Ok(Some(Caption {
             source: self.source,
+            anchor_frame: self.start,
             start_frame,
+            updating: !settled,
             raw: Arc::new(window.raw),
         }))
     }
+}
+
+fn sentence_end(text: &str) -> bool {
+    text.trim_end()
+        .trim_end_matches(['」', '』', '）', ')', '”', '"', '’'])
+        .ends_with(['。', '！', '？', '.', '!', '?'])
 }
 
 #[cfg(test)]

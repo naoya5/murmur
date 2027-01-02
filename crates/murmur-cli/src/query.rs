@@ -1,6 +1,6 @@
 //! The command line and the stdio server share one vocabulary and one validator.
 
-use murmur_core::meetings::{MAX_CAPTURE_MS, TRANSCRIPT_RETENTION_MS};
+use murmur_core::meetings::{CompletedRetention, MAX_CAPTURE_MS};
 use serde_json::{Value, json};
 
 const DEFAULT_LIMIT: u32 = 50;
@@ -107,7 +107,7 @@ impl<'a> Query<'a> {
             return None;
         }
         let since_ms = match args["since"].as_str() {
-            None => TRANSCRIPT_RETENTION_MS,
+            None => CompletedRetention::Thirty.duration_ms(),
             Some(s) => {
                 let (n, unit) = s.split_at_checked(s.len().checked_sub(1)?)?;
                 let factor = match unit {
@@ -118,7 +118,7 @@ impl<'a> Query<'a> {
                 n.parse::<u64>()
                     .ok()?
                     .checked_mul(factor)?
-                    .min(TRANSCRIPT_RETENTION_MS)
+                    .min(CompletedRetention::Thirty.duration_ms())
             }
         };
         let from_ms = args["from"].as_str().map_or(Some(0), elapsed)?;

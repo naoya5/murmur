@@ -19,11 +19,19 @@ use murmur_runtime::app::App;
 use murmur_runtime::host::{Host, OverlayPhase, PillSnapshot, RuntimeHost};
 use rune::{Env, Ime, Key, KeyEvent, Runtime};
 
+mod agent_setup;
+mod annotation_review;
+mod dictionary_packs;
+
 use super::*;
 use crate::i18n;
 use crate::tests::{Scratch, app_on_scratch};
 
 mod desktop;
+mod meeting_tags;
+mod meetings_clarity;
+#[cfg(target_os = "macos")]
+mod profile_picker;
 
 /// The runtime port, with no shell behind it: every notification and window operation is a no-op.
 struct SilentHost;
@@ -146,6 +154,12 @@ impl Screen {
     /// Changes the window's own state through the runtime's update channel.
     fn update(&mut self, change: impl FnOnce(&mut Main)) {
         self.rt.update(|state: &mut Main, _tx| change(state));
+        self.rt.frame(0.0);
+    }
+
+    /// Exercise a real handler's transaction, including immediate privacy concealment.
+    fn update_tx(&mut self, change: impl FnOnce(&mut Main, &mut rune::Tx)) {
+        self.rt.update(change);
         self.rt.frame(0.0);
     }
 
@@ -325,6 +339,8 @@ fn home_offers_no_preview_before_the_first_dictation() {
     assert!(screen.has("screen-home"));
     assert!(!screen.has("home-chart"), "no chart before the first row");
 }
+
+mod reformat;
 
 #[test]
 fn history_pages_searches_and_opens_the_original_text() {
@@ -932,6 +948,55 @@ fn settings_renders_in_both_languages_and_a_toggle_saves() {
 }
 
 #[test]
+fn recording_screen_pins_backup_uids_and_changing_primary_withdraws_them() {
+    use murmur_runtime::adapters::audio::InputDevice;
+    let settings = Settings {
+        onboarding_completed: true,
+        microphone: Some("USB".into()),
+        ui_language: UiLanguage::En,
+        ..Default::default()
+    };
+    let mut screen = Screen::sized("backup-mic-settings", settings, &[], (1100.0, 1800.0));
+    screen.update(|m| {
+        m.settings_ui.device_fixture = Some(vec![
+            InputDevice {
+                name: "USB".into(),
+                is_default: false,
+                route_id: Some("usb-1".into()),
+            },
+            InputDevice {
+                name: "Internal".into(),
+                is_default: true,
+                route_id: Some("built-in".into()),
+            },
+            InputDevice {
+                name: "Ambiguous".into(),
+                is_default: false,
+                route_id: None,
+            },
+        ])
+    });
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("settings-backup-microphone-dropdown-trigger");
+    assert!(!screen.has("option-2")); // only the distinct, identifiable backup is offered
+    screen.press("option-1");
+    let stored = screen.services.settings();
+    let pair = stored.backup_microphone.as_ref().unwrap();
+    assert_eq!((&*pair.primary_id, &*pair.backup_id), ("usb-1", "built-in"));
+    screen.update(|m| m.settings_ui.device_fixture = Some(vec![]));
+    assert!(screen.text().contains("USB (Unavailable)"));
+    assert!(screen.text().contains("Internal (Unavailable)"));
+    screen.press("settings-microphone-dropdown-trigger");
+    screen.press("option-0"); // explicitly follow the system; the old pair is revoked
+    assert!(screen.services.settings().backup_microphone.is_none());
+    assert!(screen.services.settings().microphone.is_none());
+}
+
+mod named_modes;
+mod output_rules;
+
+#[test]
 fn app_profile_settings_add_validate_toggle_and_remove_through_rune() {
     use murmur_core::settings::DictationStyle;
     for language in [UiLanguage::En, UiLanguage::Ja] {
@@ -1017,11 +1082,15 @@ fn the_privacy_tab_shows_the_retention_and_the_permissions() {
 }
 
 /// A release the tests hand to the window: no network, only the words it draws.
-fn release(version: &str) -> crate::updater::UpdateInfo {
-    crate::updater::UpdateInfo {
-        version: version.to_owned(),
-        notes: Some("Faster paste on long dictations.".to_owned()),
-        date: Some("2025-02-01T09:00:00Z".to_owned()),
+fn release(version: &str) -> crate::updater::Release {
+    crate::updater::Release {
+        info: crate::updater::UpdateInfo {
+            version: version.to_owned(),
+            notes: Some("Faster paste on long dictations.".to_owned()),
+            date: Some("2025-02-01T09:00:00Z".to_owned()),
+        },
+        url: format!("https://example.invalid/{version}/fixture.app.tar.gz"),
+        signature: "test-only-signature".to_owned(),
     }
 }
 
@@ -1033,8 +1102,12 @@ fn the_banner_offers_a_release_and_can_be_put_away() {
         ..Settings::default()
     };
     let mut screen = Screen::open("updates-banner", &[]);
-    screen.rt.state.settings_changed(&settings);
-    screen.update(|main: &mut Main| main.updates.offer(release("9.9.9")));
+    screen.rt.state.apply_published_settings(&settings);
+    // Deliver the scheduler result through the real Rune host (even before a window attaches),
+    // then run the very same inbox dispatch closure that its attached AppHandle schedules.
+    let host = crate::host::RuneHost::new(Arc::clone(&screen.services), false);
+    host.offer_update(release("9.9.9"));
+    screen.update(|main| host.update_inbox.deliver(main));
     screen.settle();
     assert!(screen.has("update-banner"), "the banner is up");
     assert!(
@@ -1043,8 +1116,21 @@ fn the_banner_offers_a_release_and_can_be_put_away() {
         screen.text()
     );
     screen.press("banner-install");
-    // The window has no bundle and no event loop here, so nothing is installed: the press must
-    // still leave the banner where it was rather than take the window away.
+    // Real button, real install function; unbundled test binary refuses before network.
+    // This used to return silently because background checks dropped the URL and signature.
+    assert!(
+        screen.text().contains("not running from a .app bundle"),
+        "install was attempted"
+    );
+    assert!(screen.text().contains("Retry"));
+    screen.press("banner-install");
+    assert!(matches!(
+        screen.rt.state.updates.status,
+        updater::Status::Failed {
+            release: Some(_),
+            ..
+        }
+    ));
     screen.press("banner-dismiss");
     assert!(!screen.has("update-banner"), "the banner goes away");
     assert!(
@@ -1062,12 +1148,12 @@ fn a_failed_install_says_so_in_the_banner() {
     };
     let mut screen = Screen::new("updates-failed", settings, &[]);
     screen.update(|main: &mut Main| {
-        main.updates.offer(release("9.9.9"));
-        main.updates.begin_install();
-        main.updates
-            .install_failed(crate::updater::UpdateError::Install(
-                "the disk is full".into(),
-            ));
+        main.offer_update(release("9.9.9"));
+        let (attempt, _) = main.updates.begin_install(main.updates.revision()).unwrap();
+        main.updates.install_failed(
+            attempt,
+            crate::updater::UpdateError::Install("the disk is full".into()),
+        );
     });
     screen.settle();
     let text = screen.text();
@@ -1099,7 +1185,7 @@ fn the_about_tab_shows_the_updater_and_its_release() {
     );
     // A release on offer adds the install button and the notes.
     screen.update(|main: &mut Main| {
-        main.updates.offer(release("9.9.9"));
+        main.offer_update(release("9.9.9"));
     });
     screen.settle();
     assert!(screen.has("settings-install-update"));
@@ -1109,6 +1195,94 @@ fn the_about_tab_shows_the_updater_and_its_release() {
         "the notes are shown: {text}"
     );
     assert!(text.contains("Version 9.9.9 is available"), "{text}");
+}
+
+#[test]
+fn background_offer_about_button_installs_and_shows_japanese_progress() {
+    let settings = Settings {
+        onboarding_completed: true,
+        ui_language: UiLanguage::Ja,
+        ..Settings::default()
+    };
+    let mut screen = Screen::sized("update-jp-progress", settings, &[], (1200.0, 1200.0));
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::JA.settings.about));
+    screen.update(|main| main.offer_update(release("9.9.9")));
+    screen.press("settings-install-update");
+    assert!(screen.text().contains("not running from a .app bundle"));
+    assert!(screen.text().contains("再試行"));
+    let (attempt, _) = screen
+        .rt
+        .state
+        .updates
+        .begin_install(screen.rt.state.updates.revision())
+        .unwrap();
+    screen
+        .rt
+        .state
+        .updates
+        .advance(attempt, updater::Progress::Downloading(Some(40)));
+    screen.settle();
+    assert!(screen.text().contains("ダウンロード中 (40%)"));
+    screen
+        .rt
+        .state
+        .updates
+        .advance(attempt, updater::Progress::Verifying);
+    screen.settle();
+    assert!(screen.text().contains("署名を確認中"));
+    assert!(
+        screen
+            .rt
+            .state
+            .updates
+            .begin_install(screen.rt.state.updates.revision())
+            .is_none()
+    );
+}
+
+#[test]
+fn recording_blocks_install_and_completion_never_quits_a_later_transcription() {
+    use murmur_core::session::PillView;
+    let mut screen = Screen::sized(
+        "recording-update-guard",
+        Settings {
+            onboarding_completed: true,
+            ui_language: UiLanguage::Ja,
+            ..Settings::default()
+        },
+        &[],
+        (1100.0, 760.0),
+    );
+    screen.update(|main| main.offer_update(release("9.9.9")));
+    let idle = screen.services.pill_state();
+    let mut busy = idle.clone();
+    busy.view = PillView::Transcribing;
+    screen.services.set_pill_state(busy.clone());
+    screen.press("banner-install");
+    assert!(screen.text().contains("文字起こしを終えて"));
+    assert!(matches!(
+        screen.rt.state.updates.status,
+        updater::Status::Available(_)
+    ));
+    screen.services.set_pill_state(idle);
+    let rev = screen.rt.state.updates.revision();
+    let (request, _) = screen.rt.state.updates.begin_install(rev).unwrap();
+    screen.services.set_pill_state(busy);
+    screen.update(|main| main.updates.prepared(request));
+    screen.settle();
+    assert!(screen.text().contains("作業を終えて"));
+    screen.press("banner-install");
+    assert!(matches!(
+        screen.rt.state.updates.status,
+        updater::Status::Ready(_)
+    ));
+    assert!(matches!(
+        screen.services.pill_state().view,
+        PillView::Transcribing
+    ));
+    screen.update(|main| main.offer_update(release("10.0.0")));
+    assert_eq!(screen.rt.state.updates.info().unwrap().version, "9.9.9");
 }
 
 #[test]
@@ -1172,6 +1346,10 @@ fn meetings_screen(name: &str, enabled: bool, japanese: bool, viewport: (f32, f3
 
 /// A stored meeting: `minutes` old, with one turn per source.
 fn seed_meeting(screen: &Screen, minutes: i64) -> String {
+    seed_meeting_with_markers(screen, minutes, &[])
+}
+
+fn seed_meeting_with_markers(screen: &Screen, minutes: i64, markers: &[u64]) -> String {
     let meetings = screen
         .services
         .meetings()
@@ -1192,15 +1370,18 @@ fn seed_meeting(screen: &Screen, minutes: i64) -> String {
         warnings: Vec::new(),
         error: None,
         turns: 0,
+        content_revision: 0,
     };
     let turns = vec![
         murmur_runtime::adapters::store::TurnRow {
+            ordinal: murmur_core::meetings::TurnId(0),
             source: murmur_core::meetings::Source::Microphone,
             start_frame: 0,
             end_frame: 16_000,
             text: "the local side".to_owned(),
         },
         murmur_runtime::adapters::store::TurnRow {
+            ordinal: murmur_core::meetings::TurnId(1),
             source: murmur_core::meetings::Source::MacAudio,
             start_frame: 32_000,
             end_frame: 48_000,
@@ -1210,7 +1391,7 @@ fn seed_meeting(screen: &Screen, minutes: i64) -> String {
     screen
         .services
         .store()
-        .insert_meeting(&row, &turns)
+        .insert_meeting_with_markers(&row, &turns, markers)
         .expect("the meeting is stored");
     meetings.reload();
     id
@@ -1226,7 +1407,8 @@ fn meeting_handoff_reviews_one_time_slice_and_never_copies_a_changed_excerpt() {
         let record = store.meeting(&first).unwrap().unwrap();
         let mut turns = store.meeting_turns(&first).unwrap();
         turns[1].text = "確認用の発言".into();
-        store.complete_meeting(&record, &turns).unwrap();
+        store.delete_meeting(&record.id).unwrap();
+        store.insert_meeting(&record, &turns).unwrap();
         screen.press("nav-meetings");
         screen.press("meetings-row-1");
         screen.press("meetings-handoff-open");
@@ -1263,7 +1445,8 @@ fn meeting_handoff_reviews_one_time_slice_and_never_copies_a_changed_excerpt() {
         assert!(!excerpt.contains("the local side"));
         assert!(!excerpt.contains("the remote side"));
         turns[1].text = "更新後の発言".into();
-        store.complete_meeting(&record, &turns).unwrap();
+        store.delete_meeting(&record.id).unwrap();
+        store.insert_meeting(&record, &turns).unwrap();
         screen.press("meetings-handoff-copy");
         assert!(!screen.has("meetings-handoff-copy"));
         assert!(
@@ -1281,11 +1464,11 @@ fn meeting_handoff_reviews_one_time_slice_and_never_copies_a_changed_excerpt() {
         screen.press("meetings-handoff-open");
         screen.press("meetings-handoff-preview");
         assert!(screen.has("meetings-handoff-copy"));
-        screen.update(|main| {
+        screen.update_tx(|main, tx| {
             let mut settings = main.settings().clone();
             settings.meeting_app_suggestions = true;
-            main.settings_changed(&settings);
-            main.open_meeting_suggestion();
+            main.apply_published_settings(&settings);
+            main.open_meeting_suggestion(tx);
         });
         assert!(!screen.has("meetings-handoff-open"));
         assert!(!screen.has("meetings-handoff-copy"));
@@ -1353,7 +1536,7 @@ fn suggestion_shows_only_the_notice_until_the_user_reveals_recordings() {
     screen.update(move |main| main.meetings_select(Some(id)));
     screen.press("nav-meetings");
     assert!(screen.text().contains("the local side"));
-    screen.update(Main::open_meeting_suggestion);
+    screen.update_tx(Main::open_meeting_suggestion);
     screen.update(Main::reload);
     screen.settle();
     assert!(screen.has("meetings-notice-consent"));
@@ -1378,7 +1561,7 @@ fn opening_from_the_tray_shields_recordings_without_enabling_suggestions() {
     assert!(screen.text().contains("the local side"));
     screen.press("nav-settings");
     assert!(!screen.services.settings().meeting_app_suggestions);
-    screen.update(Main::open_private_meetings);
+    screen.update_tx(Main::open_private_meetings);
     screen.update(Main::reload);
     screen.settle();
     assert!(screen.has("screen-meetings"));
@@ -1392,7 +1575,7 @@ fn opening_from_the_tray_shields_recordings_without_enabling_suggestions() {
 #[test]
 fn a_stale_live_indicator_cannot_open_the_meeting_history() {
     let mut screen = meetings_screen("stale-live-indicator", true, false, SIZE);
-    screen.update(|main| main.open_live_meeting(murmur_core::meetings::Generation(42)));
+    screen.update_tx(|main, tx| main.open_live_meeting(murmur_core::meetings::Generation(42), tx));
     assert_eq!(screen.rt.state.tab(), Tab::Home);
     assert!(!screen.rt.state.meeting_records_hidden);
     assert!(!screen.services.paths().meetings.exists());
@@ -1443,6 +1626,33 @@ fn a_saved_meeting_lists_its_turns_and_copies_them() {
 }
 
 #[test]
+fn preview_cancel_and_confirm_completed_retention_in_recording_settings() {
+    use murmur_core::meetings::CompletedRetention;
+    let mut screen = meetings_screen("retention-settings", true, false, (1100., 2000.));
+    let id = seed_meeting(&screen, 2 * 24 * 60);
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("segment-1 day");
+    assert!(screen.has("meeting-retention-preview"));
+    assert!(screen.text().contains("expire now: 1"));
+    assert!(screen.services.store().meeting(&id).unwrap().is_some());
+    screen.press("meeting-retention-cancel");
+    assert!(!screen.has("meeting-retention-confirm"));
+    assert_eq!(
+        screen.services.store().completed_retention(),
+        CompletedRetention::Seven
+    );
+    screen.press("segment-1 day");
+    screen.press("meeting-retention-confirm");
+    assert_eq!(
+        screen.services.store().completed_retention(),
+        CompletedRetention::One
+    );
+    assert!(screen.services.store().meeting(&id).unwrap().is_none());
+    assert!(!screen.services.settings().meetings_agent_access);
+}
+
+#[test]
 fn cli_access_is_separate_and_disabling_meetings_revokes_it() {
     let mut screen = meetings_screen("agent-access", true, true, (980.0, 1_600.0));
     screen.press("nav-settings");
@@ -1459,6 +1669,94 @@ fn cli_access_is_separate_and_disabling_meetings_revokes_it() {
     screen.settle();
     assert!(screen.has("settings-meetings-agent-access"));
     assert!(!screen.services.settings().meetings_agent_access);
+}
+
+#[test]
+fn delayed_window_saves_cannot_restore_meeting_consent_suggestions_or_folder() {
+    use murmur_runtime::adapters::settings_file;
+    let mut screen = meetings_screen("meeting-delayed-settings", true, true, (980., 1600.));
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::JA.settings.recording));
+    screen.press("settings-meetings-agent-access");
+    screen.update(|m| m.save(|s| s.meeting_app_suggestions = true));
+    screen.update(|m| m.save(|s| s.meetings_export_folder = Some("/synthetic/old".into())));
+    let before = screen.services.settings();
+    assert!(before.meetings_agent_access && before.meeting_app_suggestions);
+    // An unrelated UI edit is formed while all three fields are set. Hold it until
+    // after the user has turned off access, stopped suggestions and cleared the folder.
+    screen.rt.state.save_active = true;
+    screen.update(|m| m.save(|s| s.sounds = true));
+    settings_apply::edit(&SilentHost, &screen.services, None, |s| {
+        s.meetings_agent_access = false;
+        s.meeting_app_suggestions = false;
+        s.meetings_export_folder = None;
+    })
+    .unwrap();
+    screen.rt.state.save_active = false;
+    screen.update(Main::start_next_save);
+    // Simulate an old notification being handled after that write has completed.
+    screen.update(|m| {
+        m.display_settings(&before);
+        m.settings_changed();
+    });
+    let disk = settings_file::load(&screen.services.paths().settings);
+    for current in [
+        screen.rt.state.settings(),
+        &*screen.services.settings(),
+        &disk.settings,
+    ] {
+        assert!(current.meetings_enabled && current.sounds);
+        assert!(!current.meetings_agent_access && !current.meeting_app_suggestions);
+        assert!(current.meetings_export_folder.is_none());
+    }
+}
+
+#[test]
+fn quit_while_a_meeting_revocation_is_waiting_keeps_the_app_and_consent_ui_honest() {
+    use murmur_runtime::adapters::settings_file;
+    let mut screen = meetings_screen("meeting-consent-quit", true, false, (980., 1600.));
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("settings-meetings-agent-access");
+    let path = screen.services.paths().settings.clone();
+    assert!(settings_file::load(&path).settings.meetings_agent_access);
+    let host = crate::host::RuneHost::new(Arc::clone(&screen.services), false);
+    let window = rune::App::new(super::spec());
+    host.attach_main(window.handle());
+
+    // Hold the worker. The actual click queues a revoke behind a second settings write.
+    screen.rt.state.save_active = true;
+    screen.update(|m| m.save(|s| s.sounds = true));
+    screen.press("settings-meetings-agent-access");
+    assert!(screen.has("settings-meetings-saving"));
+    assert!(screen.rt.state.settings().meetings_agent_access);
+    assert_eq!(screen.rt.state.queued_saves.len(), 2);
+    assert!(
+        !host.quit(),
+        "explicit Quit must not close the updater gate or the window"
+    );
+    assert_eq!(screen.rt.state.os_quit_request(), rune::QuitResponse::Defer);
+
+    // A genuine persistence failure must not paint a successful revocation or trigger exit.
+    let blocker = path.with_file_name("settings.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    screen.rt.state.save_active = false;
+    screen.update(Main::start_next_save);
+    assert!(!screen.has("settings-meetings-saving"));
+    assert!(screen.rt.state.settings().meetings_agent_access);
+    assert!(settings_file::load(&path).settings.meetings_agent_access);
+    std::fs::remove_dir(blocker).unwrap();
+
+    // User retries. The new settings are committed by the time we accept the second Quit.
+    screen.press("settings-meetings-agent-access");
+    assert!(!screen.rt.state.settings().meetings_agent_access);
+    assert!(!settings_file::load(&path).settings.meetings_agent_access);
+    assert_eq!(screen.rt.state.os_quit_request(), rune::QuitResponse::Quit);
+    screen.update(|m| m.save(|s| s.meetings_agent_access = true));
+    assert!(
+        !settings_file::load(&path).settings.meetings_agent_access,
+        "no saves accepted after quit"
+    );
 }
 
 #[test]
@@ -1523,7 +1821,7 @@ fn turning_it_off_returns_to_home_and_keeps_the_records() {
     screen.update(|main: &mut Main| {
         main.settings.meetings_enabled = true;
         main.tab = Tab::Meetings;
-        main.settings_changed(&Settings {
+        main.apply_published_settings(&Settings {
             meetings_enabled: false,
             ..Settings::default()
         });
@@ -1585,6 +1883,14 @@ fn meetings_require_confirmation_and_a_busy_microphone_never_opens_a_second_stre
         );
         assert!(!screen.services.paths().meetings.exists());
     }
+}
+
+// Headless dialog answers do not exercise Rune's native presenter. Keep its capability
+// linked for the same Mac target whose main window offers Open, Save and Choose Folder.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_shell_has_the_native_file_dialog_backend() {
+    let _dialogs = rune::FileDialogs::native();
 }
 
 #[test]
@@ -1661,6 +1967,171 @@ fn meetings_save_folder_is_only_a_hint_and_can_be_forgotten() {
 }
 
 #[test]
+fn clearing_search_does_not_restore_expired_or_old_epoch_recent_rows() {
+    use murmur_core::meetings::TRANSCRIPT_RETENTION_MS;
+    let mut screen = meetings_screen("stale-recent", true, true, SIZE);
+    let id = seed_meeting(&screen, 5);
+    screen.press("nav-meetings");
+    screen.update(|main| main.meetings_select(Some(id)));
+    let main = &screen.rt.state;
+    let view = main.snapshot().unwrap().meetings.as_ref().unwrap();
+    let snapshot = &view.snapshot;
+    let epoch = snapshot.content_epoch;
+    let started = snapshot.records[0].started_at_ms;
+    let at_boundary = started + TRANSCRIPT_RETENTION_MS as i64;
+    let rows = |e, now| main.library.rows(snapshot, Some(e), now).len();
+    assert_eq!(rows(epoch, at_boundary), 1);
+    assert_eq!(rows(epoch, at_boundary + 1), 0);
+    assert_eq!(rows(epoch.wrapping_add(1), started), 0);
+}
+
+#[test]
+fn delayed_detail_and_full_refresh_cannot_restore_a_previous_selection() {
+    let mut screen = meetings_screen("stale-search-jump", true, true, SIZE);
+    let a = seed_meeting(&screen, 5);
+    let b = seed_meeting(&screen, 3);
+    screen.press("nav-meetings");
+    screen.update(|main| main.meetings_select(Some(a.clone())));
+    let stale = screen.rt.state.snapshot().unwrap().clone();
+    screen.update(|main| main.meetings_select(Some(b.clone())));
+    let current = |m: &Main| {
+        m.snapshot()
+            .unwrap()
+            .meetings
+            .as_ref()
+            .unwrap()
+            .detail
+            .as_ref()
+            .unwrap()
+            .summary
+            .id
+            .clone()
+    };
+    let recent = screen
+        .rt
+        .state
+        .snapshot()
+        .unwrap()
+        .meetings
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        stale.meetings.as_ref().unwrap().snapshot.content_epoch,
+        recent.snapshot.content_epoch
+    );
+    assert_eq!(current(&screen.rt.state), b);
+    screen.update(|main| main.apply_meetings(stale.meetings.clone()));
+    assert_eq!(current(&screen.rt.state), b);
+    screen.update(|main| main.apply(stale));
+    assert_eq!(current(&screen.rt.state), b);
+}
+
+#[test]
+fn extended_retention_search_anchor_cannot_reappear_after_confirmed_shortening() {
+    use murmur_core::meetings::{CompletedRetention, TurnId};
+    let mut screen = meetings_screen("retention-search-anchor", true, true, SIZE);
+    let meetings = screen.services.meetings().unwrap().clone();
+    let change = meetings
+        .preview_completed_retention(CompletedRetention::Thirty)
+        .unwrap();
+    assert!(meetings.apply_completed_retention(&change).unwrap());
+
+    let id = seed_meeting(&screen, 9 * 24 * 60);
+    let store = screen.services.store();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let mut turns = store.meeting_turns(&id).unwrap();
+    turns[0].text = "ＡＰＩ　ﾊﾟﾈﾙを追加".into();
+    turns[1].text = "他の項目の確認".into();
+    store.delete_meeting(&id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
+    meetings.reload();
+    let hits = meetings.search("API パネル").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].record.id, id);
+    assert_eq!(hits[0].location.first(), Some((TurnId(0), 0)));
+
+    screen.press("nav-meetings");
+    screen.press("meetings-search");
+    screen.rt.ime(Ime::Commit("API パネル".into()));
+    screen.settle();
+    screen.key(Key::Enter);
+    screen.press("meetings-row-0");
+    assert!(screen.text().contains("ＡＰＩ　ﾊﾟﾈﾙを追加"));
+    let stale = screen.rt.state.snapshot().unwrap().clone();
+    let old_epoch = stale.meetings.as_ref().unwrap().snapshot.content_epoch;
+    let shorten = meetings
+        .preview_completed_retention(CompletedRetention::One)
+        .unwrap();
+    assert_eq!(shorten.count(), 1);
+    assert!(meetings.apply_completed_retention(&shorten).unwrap());
+    assert_ne!(meetings.content_epoch(), old_epoch);
+    assert!(meetings.search("API パネル").unwrap().is_empty());
+    assert!(meetings.detail(&id).unwrap().is_none());
+    // Before even the next refresh, old match/recent data must not be drawn.
+    let old = &stale.meetings.as_ref().unwrap().snapshot;
+    assert!(
+        screen
+            .rt
+            .state
+            .library
+            .rows(
+                old,
+                Some(meetings.content_epoch()),
+                chrono::Utc::now().timestamp_millis()
+            )
+            .is_empty()
+    );
+    screen.update(|main| main.apply_meetings(stale.meetings.clone()));
+    screen.update(|main| main.apply(stale));
+    screen.update(Main::meetings_changed);
+    screen.update_tx(Main::scroll_to_search_match);
+    assert!(!screen.text().contains("ＡＰＩ　ﾊﾟﾈﾙを追加"));
+    assert!(!screen.has("meetings-copy"));
+}
+
+#[test]
+fn word_search_opens_its_best_original_turn_in_the_detail_scroller() {
+    let mut screen = meetings_screen("search-anchor", true, true, SIZE);
+    let id = seed_meeting(&screen, 5);
+    let store = screen.services.store();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let mut turns = store.meeting_turns(&id).unwrap();
+    turns[0].text = "ﾊﾟﾈﾙをＡＰＩへ追加".into();
+    turns[1].text = "API パネルの更新です".into();
+    store.delete_meeting(&id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
+    screen.press("nav-meetings");
+    screen.press("meetings-search");
+    screen.rt.ime(Ime::Commit("API パネル".into()));
+    screen.settle();
+    screen.key(Key::Enter);
+    assert!(
+        screen.text().contains("0:02"),
+        "best is the literal second turn"
+    );
+    screen.press("meetings-row-0");
+    let elements = screen.rt.elements();
+    let find = |key| {
+        elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+    };
+    let best = find("meetings-turn-1");
+    let folded = find("meetings-turn-0");
+    assert!(screen.text().contains("API パネルの更新です"));
+    assert!(screen.text().contains("ﾊﾟﾈﾙをＡＰＩへ追加"));
+    assert!(
+        best.rect[1] < folded.rect[1],
+        "best opens before earlier folded turn"
+    );
+    assert!(
+        best.visible[3] > 0.0 && best.visible[3] + 0.5 >= best.rect[3],
+        "matched turn scrolled into view"
+    );
+}
+
+#[test]
 fn meetings_search_uses_the_ime_and_saves_only_after_the_dialog() {
     let mut screen = meetings_screen("library", true, true, SIZE);
     let id = seed_meeting(&screen, 5);
@@ -1669,7 +2140,8 @@ fn meetings_search_uses_the_ime_and_saves_only_after_the_dialog() {
     row.title = Some("Weekly".into());
     let mut turns = store.meeting_turns(&id).unwrap();
     turns[1].text = "次の開発の予定".to_owned();
-    store.complete_meeting(&row, &turns).unwrap();
+    store.delete_meeting(&row.id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
     seed_meeting(&screen, 3);
     screen.press("nav-meetings");
     screen.press("meetings-search");
@@ -1733,7 +2205,8 @@ fn meetings_subtitle_buttons_export_the_full_transcript_only_after_confirmation(
         let row = store.meeting(&id).unwrap().unwrap();
         let mut turns = store.meeting_turns(&id).unwrap();
         turns[1].text = "次の開発の予定".into();
-        store.complete_meeting(&row, &turns).unwrap();
+        store.delete_meeting(&row.id).unwrap();
+        store.insert_meeting(&row, &turns).unwrap();
         screen.press("nav-meetings");
         screen.press("meetings-search");
         screen.key(Key::Text("local".into()));
@@ -1910,7 +2383,8 @@ fn meeting_notes_with_models_classify_and_reopen_from_the_japanese_detail() {
     turns[0].text =
         "リリース日は金曜日に決定しました。田中さんが木曜日までに資料を作ります。".to_owned();
     turns[1].text = "予算はどうしますか？".to_owned();
-    store.complete_meeting(&row, &turns).unwrap();
+    store.delete_meeting(&row.id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
     screen.services.meetings().unwrap().reload();
     screen.update(|main| main.meetings_select(Some(id.clone())));
     screen.press("nav-meetings");
@@ -1938,6 +2412,102 @@ fn meeting_notes_with_models_classify_and_reopen_from_the_japanese_detail() {
     );
     assert!(!screen.services.settings().refine_enabled);
     screen.services.refiner().shutdown();
+}
+
+#[test]
+fn edge_decisions_open_only_the_current_meeting_and_require_confirmation() {
+    use murmur_core::meetings::Generation;
+    let stamp = ControlStamp {
+        generation: Generation(53),
+        pause_epoch: 2,
+        mic_segment: 3,
+    };
+    for ja in [true, false] {
+        let mut screen = meetings_screen("edge-consent", true, ja, (720., 480.));
+        let old = seed_meeting(&screen, 2);
+        screen.press("nav-meetings");
+        screen.update(|main| main.meetings().unwrap().select(Some(old)));
+        for (sheet, key, action) in [
+            (
+                EdgeSheet::Mic,
+                "confirm-edge-mic-resume",
+                ConfirmAction::ResumeEdgeMic(stamp),
+            ),
+            (
+                EdgeSheet::Both,
+                "confirm-resume-meeting",
+                ConfirmAction::ResumeEdgeMeeting(stamp),
+            ),
+            (
+                EdgeSheet::Stop,
+                "confirm-stop-meeting",
+                ConfirmAction::StopMeeting(stamp.generation),
+            ),
+        ] {
+            screen.update_tx(|main, tx| main.open_edge_sheet(stamp, sheet, tx));
+            assert!(screen.has(key));
+            assert!(screen.rt.state.meeting_records_hidden);
+            assert!(!screen.text().contains("the local side"));
+            assert_eq!(screen.rt.state.confirm().unwrap().action, action);
+            screen.key(Key::Escape);
+            assert!(!screen.has(key));
+            assert!(
+                screen
+                    .services
+                    .meetings()
+                    .unwrap()
+                    .recording_controls()
+                    .is_none()
+            );
+            // Accepting a stale sheet cannot start or stop a new capture.
+            screen.update_tx(|main, tx| main.open_edge_sheet(stamp, sheet, tx));
+            for _ in 0..4 {
+                if screen
+                    .rt
+                    .elements()
+                    .iter()
+                    .any(|e| e.focused && e.key.as_deref() == Some("sheet-confirm"))
+                {
+                    break;
+                }
+                screen.key(Key::Tab);
+            }
+            assert!(
+                screen
+                    .rt
+                    .elements()
+                    .iter()
+                    .any(|e| e.focused && e.key.as_deref() == Some("sheet-confirm"))
+            );
+            screen.key(Key::Text(" ".into()));
+            screen.rt.key_up(Key::Text(" ".into()).into());
+            screen.settle();
+            assert!(
+                screen.rt.state.confirm().is_none(),
+                "Space released on confirm dismisses the sheet"
+            );
+            if matches!(sheet, EdgeSheet::Mic | EdgeSheet::Both) {
+                let message = screen.rt.state.t().meeting_edge_resume_refused();
+                assert_eq!(
+                    ui::toast_text(screen.rt.state.toasts()),
+                    Some(message.as_str())
+                );
+                assert!(
+                    screen.text().contains(&message),
+                    "the refusal must be visible"
+                );
+            }
+            assert!(!screen.has(key));
+            assert!(
+                screen
+                    .services
+                    .meetings()
+                    .unwrap()
+                    .recording_controls()
+                    .is_none()
+            );
+        }
+    }
 }
 
 // UI-only input: a real Rune view over a fake recording snapshot and an idle coordinator.
@@ -1986,12 +2556,25 @@ fn recording_canvas_keeps_stop_and_sources_visible_in_both_layouts() {
             });
             screen.settle();
             assert!(screen.text().contains("1:14"));
-            assert!(screen.has("meetings-memo-editor"));
+            assert!(screen.has("meetings-recording-transcript"));
             assert!(screen.has("meetings-warning-0"));
+            assert!(
+                screen
+                    .text()
+                    .contains(screen.rt.state.t().meetings.source_loss_scope)
+            );
+            assert!(
+                !screen
+                    .text()
+                    .contains(screen.rt.state.t().meetings.both_scope)
+            );
             assert!(!screen.has("meetings-notice"));
             assert!(!screen.has("meetings-export"));
             assert!(!screen.text().contains("the local side"));
-            assert!(!screen.has("meetings-toggle-captions"));
+            assert!(screen.has("meetings-toggle-captions"));
+            assert!(screen.has("meetings-captions-off"));
+            assert!(!screen.has("meetings-summary-panel"));
+            assert!(screen.has("meetings-bookmark-help"));
             let transcript = format!("tab-{}", screen.rt.state.t().meetings.active_transcript);
             screen.press(&transcript);
             assert!(
@@ -2077,7 +2660,18 @@ fn meeting_mic_controls_show_acknowledged_state_and_caption_notice_in_both_langu
                 MicMode::Resuming => labels.mic_resuming,
             };
             assert!(screen.text().contains(status));
-            assert!(screen.text().contains(labels.mic_scope));
+            let expected_scope = match mode {
+                MicMode::Recording => labels.both_scope,
+                MicMode::Muting => labels.closing_mic_scope,
+                MicMode::Resuming => labels.reopening_mic_scope,
+                MicMode::Muted if dictation => labels.borrowed_mic_scope,
+                MicMode::Muted => labels.mic_scope,
+            };
+            assert!(screen.text().contains(expected_scope));
+            if matches!(mode, MicMode::Muting | MicMode::Resuming) {
+                assert!(!screen.text().contains(labels.mic_scope));
+                assert!(!screen.text().contains(labels.borrowed_mic_scope));
+            }
             if mode == MicMode::Muted {
                 assert!(screen.text().contains(labels.resume_mic));
                 assert!(screen.text().contains(labels.pause_requires_mic));
@@ -2184,6 +2778,7 @@ fn meeting_memo_survives_switching_panes_but_only_appears_in_its_own_record() {
     let other = seed_meeting(&screen, 4);
     screen.press("nav-meetings");
     fake_recording(&mut screen, &same, 74_000);
+    screen.press("tab-メモ");
     screen.press("meetings-memo-editor");
     screen
         .rt
@@ -2191,16 +2786,15 @@ fn meeting_memo_survives_switching_panes_but_only_appears_in_its_own_record() {
     screen.rt.ime(Ime::Commit("来週レビュー".into()));
     screen.key(Key::Enter);
     screen.rt.ime(Ime::Commit("議題を共有する".into()));
-    screen.press("tab-要約");
+    screen.press("tab-ライブ文字起こし");
     assert!(!screen.has("meetings-memo-editor"));
-    screen.press("tab-文字起こし");
     screen.press("meetings-layout");
     assert!(screen.has("meetings-memo-editor"));
     assert!(screen.text().contains("来週レビュー\n議題を共有する"));
     screen.press("meetings-hide");
     // Headless has no window handle. Reopening the private view exercises the same
     // state-preserving path as the edge after its separate live-generation guard.
-    screen.update(Main::open_private_meetings);
+    screen.update_tx(Main::open_private_meetings);
     fake_recording(&mut screen, &same, 80_000);
     assert!(screen.has("meetings-live-split"));
     assert!(screen.text().contains("来週レビュー"));
@@ -2228,6 +2822,7 @@ fn render_meeting_02b_preview() {
     let mut screen = meetings_screen("meetings-02b-render", true, true, (w as f32, h as f32));
     screen.press("nav-meetings");
     fake_recording(&mut screen, "render-fixture", 74_000);
+    screen.press("tab-メモ");
     screen.press("meetings-memo-editor");
     screen.rt.ime(Ime::Commit("来週のデモに向けて".into()));
     screen.key(Key::Enter);
@@ -2271,6 +2866,7 @@ fn summary_citation_reveals_its_final_transcript_turn() {
         detail.turns = (0..19)
             .map(|i| {
                 let mut turn = template.clone();
+                turn.ordinal = murmur_core::meetings::TurnId(i as u32);
                 turn.start_frame = i * 32000;
                 turn.end_frame = turn.start_frame + 16000;
                 turn
@@ -2280,7 +2876,7 @@ fn summary_citation_reveals_its_final_transcript_turn() {
         detail.turns[18].text = decision.to_owned();
         detail.notes = Status::Ready(vec![Citation {
             kind: Kind::Decision,
-            turn: 18,
+            turn: murmur_core::meetings::TurnId(18),
             bytes: 0..decision.len(),
         }]);
     });
@@ -2309,6 +2905,7 @@ fn a_marker_reveals_the_correct_transcript_turn_even_with_search_filtering() {
     let row = store.meeting(&id).unwrap().unwrap();
     let turns: Vec<_> = (0..24)
         .map(|i| TurnRow {
+            ordinal: murmur_core::meetings::TurnId(i as u32),
             source: Source::MacAudio,
             start_frame: frame_at(i * 2200),
             end_frame: frame_at(i * 2200 + 1500),
@@ -2319,7 +2916,8 @@ fn a_marker_reveals_the_correct_transcript_turn_even_with_search_filtering() {
             },
         })
         .collect();
-    store.complete_meeting(&row, &turns).unwrap();
+    store.delete_meeting(&row.id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
     screen.press("nav-meetings");
     screen.press("meetings-search");
     screen.rt.ime(Ime::Commit("開発".into()));
@@ -2337,7 +2935,15 @@ fn a_marker_reveals_the_correct_transcript_turn_even_with_search_filtering() {
             .detail
             .as_mut()
             .unwrap();
-        detail.markers = vec![42_000, 59_900];
+        detail.markers = [42_000, 59_900]
+            .into_iter()
+            .enumerate()
+            .map(|(i, at_ms)| murmur_runtime::adapters::store::MarkerRow {
+                ordinal: murmur_core::meetings::MarkerId(i as u32),
+                at_ms,
+                label: None,
+            })
+            .collect();
     });
     screen.settle();
     assert!(!screen.has("meetings-turn-19"));
@@ -2356,6 +2962,214 @@ fn a_marker_reveals_the_correct_transcript_turn_even_with_search_filtering() {
     screen.update(|main| main.meeting_records_hidden = true);
     screen.settle();
     assert!(!screen.has("meetings-marker-0"));
+}
+
+#[test]
+fn a_named_marker_is_edited_through_rune_without_exporting_its_label() {
+    let mut screen = meetings_screen("named-moment", true, true, (980.0, 960.0));
+    let id = seed_meeting_with_markers(&screen, 5, &[500, 25_008]);
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    screen.press("meetings-marker-name-1");
+    screen.press("meetings-marker-input");
+    screen.rt.ime(Ime::Commit("📝 次回までの確認".into()));
+    screen.settle();
+    assert!(screen.has("meetings-marker-save"));
+    screen.press("meetings-marker-save");
+    let meetings = screen.services.meetings().unwrap();
+    let detail = meetings.detail(&id).unwrap().unwrap();
+    assert_eq!(
+        detail.markers[1].label.as_deref(),
+        Some("📝 次回までの確認")
+    );
+    assert_eq!(detail.markers[1].at_ms, 25_008);
+    assert!(screen.text().contains("📝 次回までの確認"));
+    assert!(screen.text().contains("00:25.008") || screen.text().contains("0:25.008"));
+    assert!(
+        !meetings
+            .markdown(&id, true)
+            .unwrap()
+            .contains("次回までの確認")
+    );
+    assert!(meetings.search("次回までの確認").unwrap().is_empty());
+    screen.press("meetings-marker-name-1");
+    screen.press("meetings-marker-input");
+    screen.rt.ime(Ime::Commit("下書き".into()));
+    screen.press("meetings-marker-cancel");
+    assert_eq!(
+        screen
+            .services
+            .meetings()
+            .unwrap()
+            .detail(&id)
+            .unwrap()
+            .unwrap()
+            .markers[1]
+            .label
+            .as_deref(),
+        Some("📝 次回までの確認")
+    );
+}
+
+#[test]
+#[ignore = "requires a GPU; set MURMUR_PREVIEW_DIR to an existing output directory"]
+fn render_named_moments_preview() {
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+    let out = std::path::PathBuf::from(
+        std::env::var_os("MURMUR_PREVIEW_DIR").expect("preview directory"),
+    );
+    let (w, h) = (980, 900);
+    let mut screen = meetings_screen("named-moment-preview", true, true, (w as f32, h as f32));
+    let id = seed_meeting_with_markers(&screen, 5, &[500, 4_500, 25_008]);
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    let meetings = screen.services.meetings().unwrap();
+    let detail = meetings.detail(&id).unwrap().unwrap();
+    assert!(
+        meetings
+            .name_marker(&id, &detail.markers[0], "開始時の確認")
+            .unwrap()
+    );
+    assert!(
+        meetings
+            .name_marker(&id, &detail.markers[2], "来週までの対応")
+            .unwrap()
+    );
+    screen.update(Main::meetings_changed);
+    let gpu = Gpu::headless();
+    let target = Offscreen::new(&gpu.device, w, h);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    for name in ["Murmur-Moments.png", "Murmur-Moments-Edit.png"] {
+        screen.settle();
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut screen.rt);
+        write_png(&out.join(name), w, h, &target.read(&gpu.device)).unwrap();
+        if !screen.has("meetings-marker-input") {
+            screen.press("meetings-marker-name-1");
+        }
+    }
+}
+
+#[test]
+fn selected_utterance_removal_asks_first_and_rejects_old_rune_snapshots() {
+    use murmur_core::meetings::TurnId;
+    for japanese in [true, false] {
+        let mut screen = meetings_screen("remove-selected", true, japanese, (980.0, 1050.0));
+        let id = seed_meeting_with_markers(&screen, 5, &[3_500]);
+        let store = screen.services.store().clone();
+        let row = store.meeting(&id).unwrap().unwrap();
+        let mut turns = store.meeting_turns(&id).unwrap();
+        turns[1].text = "SECRET removal fixture".into();
+        turns.push(murmur_runtime::adapters::store::TurnRow {
+            ordinal: TurnId(11),
+            source: murmur_core::meetings::Source::Microphone,
+            start_frame: 80_000,
+            end_frame: 96_000,
+            text: "retained fixture".into(),
+        });
+        store.delete_meeting(&row.id).unwrap();
+        store.insert_meeting(&row, &turns).unwrap();
+        screen.services.meetings().unwrap().reload();
+        screen.press("nav-meetings");
+        screen.press("meetings-row-0");
+        let stale = screen.rt.state.snapshot().unwrap().meetings.clone();
+        screen.press("meetings-select-turns");
+        screen.press("meetings-select-turn-1");
+        screen.press("meetings-remove-turns");
+        assert!(screen.has("confirm-remove-meeting-turns"));
+        assert!(screen.text().contains(if japanese {
+            "元に戻せません"
+        } else {
+            "cannot be undone"
+        }));
+        screen.press("sheet-cancel");
+        assert_eq!(store.meeting_turns(&id).unwrap().len(), 3);
+        screen.press("meetings-remove-turns");
+        screen.press("sheet-confirm");
+        assert_eq!(store.meeting(&id).unwrap().unwrap().content_revision, 1);
+        let retained = store.meeting_turns(&id).unwrap();
+        assert_eq!(
+            retained.iter().map(|t| t.ordinal).collect::<Vec<_>>(),
+            [TurnId(0), TurnId(11)]
+        );
+        assert!(!screen.text().contains("SECRET removal fixture"));
+        assert!(screen.has("meetings-turn-11"));
+        screen.update(|main| main.apply_meetings(stale));
+        assert!(!screen.text().contains("SECRET removal fixture"));
+        assert!(screen.has("meetings-turn-11"));
+        // Selection of all surviving turns is not silently limited to one row.
+        screen.press("meetings-select-turns");
+        screen.press("meetings-select-turn-0");
+        screen.press("meetings-select-turn-11");
+        screen.press("meetings-remove-turns");
+        screen.press("sheet-confirm");
+        assert!(store.meeting_turns(&id).unwrap().is_empty());
+        assert_eq!(store.meeting(&id).unwrap().unwrap().content_revision, 2);
+        assert!(screen.text().contains(if japanese {
+            "保存済みの発言はすべて削除"
+        } else {
+            "All saved utterances were deleted"
+        }));
+        assert!(!screen.has("meetings-select-turns"));
+    }
+}
+
+#[test]
+fn a_save_dialog_open_before_removal_cannot_export_the_old_revision() {
+    use murmur_core::meetings::TurnId;
+    let mut screen = meetings_screen("stale-save-removal", true, false, (980.0, 900.0));
+    let id = seed_meeting(&screen, 5);
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    screen.press("meetings-export");
+    let dir = std::env::temp_dir().join(format!("murmur-stale-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("stale.md");
+    screen.update(|main| main.meetings_remove_turns(id.clone(), 0, vec![TurnId(1)]));
+    screen.rt.resolve_file_dialog(Some(path.clone())).unwrap();
+    screen.settle();
+    assert!(!path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires GPU; set MURMUR_PREVIEW_DIR to an existing directory"]
+fn render_utterance_removal_preview() {
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+    let out = std::path::PathBuf::from(
+        std::env::var_os("MURMUR_PREVIEW_DIR").expect("preview directory"),
+    );
+    let (w, h) = (980, 900);
+    let mut screen = meetings_screen("removal-preview", true, true, (w as f32, h as f32));
+    let id = seed_meeting_with_markers(&screen, 5, &[750]);
+    let store = screen.services.store().clone();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let mut turns = store.meeting_turns(&id).unwrap();
+    turns[0].text = "次回のデザインを確認します。".into();
+    turns[1].text = "この発言は共有前に削除する例です。".into();
+    store.delete_meeting(&row.id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    screen.press("meetings-select-turns");
+    screen.press("meetings-select-turn-1");
+    let gpu = Gpu::headless();
+    let target = Offscreen::new(&gpu.device, w, h);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    for name in [
+        "Murmur-Removal-Selected.png",
+        "Murmur-Removal-Confirm.png",
+        "Murmur-Removal-Done.png",
+    ] {
+        screen.settle();
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut screen.rt);
+        write_png(&out.join(name), w, h, &target.read(&gpu.device)).unwrap();
+        if name.contains("Selected") {
+            screen.press("meetings-remove-turns");
+        }
+        if name.contains("Confirm") {
+            screen.press("sheet-confirm");
+        }
+    }
 }
 
 #[test]
@@ -2381,25 +3195,25 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
         (720.0, 480.0),
     );
     screen.services.store().insert(&inputs[3]).unwrap();
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(!screen.has("quick-history-picker"));
     let enabled = Settings {
         quick_history_enabled: true,
         ..settings.clone()
     };
     screen.services.replace_settings(enabled.clone());
-    screen.update(|main| main.settings_changed(&enabled));
+    screen.update(|main| main.apply_published_settings(&enabled));
     let mut pill = screen.services.pill_state();
     let idle = pill.clone();
     pill.view = murmur_core::session::PillView::Delivering;
     screen.services.set_pill_state(pill);
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(
         !screen.has("quick-history-picker"),
         "do not divert an in-flight paste"
     );
     screen.services.set_pill_state(idle);
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.has("nav-history"), "do not expose the prior screen");
     assert!(screen.text().contains("processed fixture"));
@@ -2414,10 +3228,62 @@ fn quick_history_picker_is_opt_in_and_switches_original_and_processed() {
     screen.key(Key::Escape);
     screen.settle();
     assert!(!screen.has("quick-history-picker"));
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
-    screen.update(|main| main.settings_changed(&settings));
+    screen.update(|main| main.apply_published_settings(&settings));
     assert!(!screen.has("quick-history-picker"));
+}
+
+#[test]
+fn quick_history_searches_older_originals_and_respects_date_deletion_and_keyboard_choice() {
+    let settings = Settings {
+        onboarding_completed: true,
+        quick_history_enabled: true,
+        history_retention: murmur_core::settings::HistoryRetention::Days { days: 30 },
+        ..Settings::default()
+    };
+    let mut inputs: Vec<_> = (0..9)
+        .map(|i| row(&format!("r{i}"), i, &format!("Recent {i}")))
+        .collect();
+    inputs.push(TranscriptRow {
+        raw_text: Some("試験%_old".into()),
+        ..row("older", 2900, "older processed")
+    });
+    inputs.push(TranscriptRow {
+        raw_text: Some("試験%_new".into()),
+        ..row("newer", 1800, "newer processed")
+    });
+    let mut screen = Screen::sized("searchable-picker", settings, &inputs, (720.0, 480.0));
+    screen.update_tx(Main::load_quick_history);
+    assert!(!screen.text().contains("older processed"));
+    screen.press("quick-history-next");
+    assert!(screen.text().contains("older processed"));
+    screen.press("quick-history-prev");
+    assert!(!screen.text().contains("older processed"));
+    screen.press("quick-history-search");
+    screen.rt.ime(Ime::Commit("試験%_".into()));
+    screen.settle();
+    assert!(screen.text().contains("older processed"));
+    assert!(!screen.text().contains("Recent 0"));
+    screen.key(Key::Down);
+    screen.press("quick-history-original");
+    assert!(screen.text().contains("試験%_old"));
+    screen.press("quick-history-day");
+    assert!(!screen.has("quick-history-copy"));
+    screen.press("quick-history-week");
+    assert!(screen.text().contains("older processed"));
+    screen.services.store().delete("older").unwrap();
+    screen.update(|_| ());
+    assert!(
+        !screen.text().contains("older processed"),
+        "do not render stale rows"
+    );
+    screen.update(Main::reconcile_quick_history);
+    assert!(screen.text().contains("newer processed"));
+    assert!(!screen.text().contains("older processed"));
+    screen.services.store().delete_all().unwrap();
+    screen.update(Main::reconcile_quick_history);
+    assert!(!screen.has("quick-history-copy"));
 }
 
 #[test]
@@ -2448,12 +3314,14 @@ fn quick_history_copy_resolves_current_row_and_checks_secure_input_again() {
         evals.set(eval + 1);
         eval == 1
     };
-    let f = |id, version| copy_saved_quick_history(&screen.services, id, version, || false, copy);
+    let f =
+        |id, version| copy_saved_quick_history(&screen.services, id, version, None, || false, copy);
     assert!(
         copy_saved_quick_history(
             &screen.services,
             "recent",
             Version::Original,
+            None,
             deny_second,
             copy
         )
@@ -2471,18 +3339,112 @@ fn quick_history_copy_resolves_current_row_and_checks_secure_input_again() {
 }
 
 #[test]
+fn admitted_quick_copy_cannot_be_overtaken_by_erase_or_another_publication() {
+    use crate::views::quick_history::Version;
+    use murmur_runtime::adapters::store::StoreError;
+    use std::sync::mpsc::sync_channel;
+    let settings = Settings {
+        onboarding_completed: true,
+        quick_history_enabled: true,
+        history_retention: murmur_core::settings::HistoryRetention::Forever,
+        ..Default::default()
+    };
+    let screen = Screen::new(
+        "ordered-picker-copy",
+        settings,
+        &[row("old", 2000, "fixture")],
+    );
+    let app = screen.services.clone();
+    let store = app.store();
+    assert!(
+        copy_saved_quick_history(
+            &app,
+            "old",
+            Version::Processed,
+            Some(1),
+            || false,
+            |_| Ok(())
+        )
+        .is_err()
+    );
+    let (inside, wait_inside) = sync_channel(1);
+    let (resume, wait_resume) = sync_channel(1);
+    let publisher = app.clone();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            copy_saved_quick_history(
+                &publisher,
+                "old",
+                Version::Processed,
+                None,
+                || false,
+                |_| {
+                    inside.send(()).unwrap();
+                    wait_resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                },
+            )
+        });
+        wait_inside.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            store.delete("old"),
+            Err(StoreError::DictationBusy)
+        ));
+        assert!(matches!(store.delete_all(), Err(StoreError::DictationBusy)));
+        let (queued, wait_queued) = sync_channel(1);
+        let retention_app = app.clone();
+        let purge = scope.spawn(move || {
+            queued.send(()).unwrap();
+            murmur_runtime::history::apply_retention(
+                retention_app.store(),
+                murmur_core::settings::HistoryRetention::Days { days: 1 },
+            );
+        });
+        wait_queued.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(store.get("old").unwrap().is_some());
+        assert!(
+            copy_saved_quick_history(
+                &app,
+                "old",
+                Version::Processed,
+                None,
+                || false,
+                |_| panic!("no second publish while first is in flight")
+            )
+            .is_err()
+        );
+        resume.send(()).unwrap();
+        assert!(first.join().unwrap().is_ok());
+        purge.join().unwrap();
+    });
+    assert!(store.get("old").unwrap().is_none());
+    assert!(store.list("", 8, 0).unwrap().is_empty());
+    assert!(
+        copy_saved_quick_history(
+            &app,
+            "old",
+            Version::Processed,
+            None,
+            || false,
+            |_| panic!("no publish after erase")
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn private_meeting_return_supersedes_the_quick_history_picker() {
     let mut screen = meetings_screen("integrated-meeting-return", true, false, SIZE);
     let mut settings = screen.services.settings().as_ref().clone();
     settings.quick_history_enabled = true;
     screen.services.replace_settings(settings.clone());
-    screen.update(|main| main.settings_changed(&settings));
+    screen.update(|main| main.apply_published_settings(&settings));
     screen.press("nav-meetings");
     assert!(screen.rt.state.showing_meetings());
-    screen.update(Main::load_quick_history);
+    screen.update_tx(Main::load_quick_history);
     assert!(screen.has("quick-history-picker"));
     assert!(!screen.rt.state.showing_meetings());
-    screen.update(Main::open_private_meetings);
+    screen.update_tx(Main::open_private_meetings);
     assert!(screen.rt.state.showing_meetings());
     assert!(!screen.has("quick-history-picker"));
     assert!(screen.rt.state.meeting_records_hidden);
@@ -2736,4 +3698,896 @@ fn recording_settings_model_label_follows_actual_dictation_route_and_readiness()
         assert!(screen.text().contains("Haas-ja-v1.0"));
         assert!(!screen.text().contains("Haas-ja-v1.5 (Core ML)"));
     }
+}
+
+#[cfg(target_os = "macos")]
+fn import_fixture() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/ja.wav")
+        .canonicalize()
+        .unwrap()
+}
+
+#[cfg(target_os = "macos")]
+fn wait_import_admission(screen: &Screen, path: &std::path::Path) {
+    use murmur_runtime::meetings::ImportError;
+    let m = screen.services.meetings().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match m.inspect_import(m.import_epoch(), path.to_path_buf()) {
+            Ok(selection) => {
+                drop(selection);
+                break;
+            }
+            Err(ImportError::Busy) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("synthetic admission failed {error:?}"),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn imported_audio_chooser_consent_rejects_stale_navigation_and_missing_models() {
+    let path = import_fixture();
+    for ja in [true, false] {
+        let mut screen = meetings_screen("import-consent", true, ja, (720.0, 480.0));
+        wait_import_admission(&screen, &path);
+        screen.press("nav-meetings");
+        screen.press("meetings-audio-files");
+        assert!(screen.has("screen-imports"));
+        assert!(!screen.has("meetings-start"));
+        screen.press("import-choose");
+        // Deliver a metadata-only pin after cancel. It must not open a consent
+        // card even though it had already pinned a real synthetic file.
+        let mut delayed = None;
+        screen.update(|main| delayed = main.prepare_delayed_synthetic_pin(path.clone()));
+        let (ticket, epoch, result) = delayed.unwrap();
+        assert!(screen.has("import-cancel-pin"));
+        screen.press("import-cancel-pin");
+        screen.update(|main| main.finish_delayed_synthetic_pin(ticket, epoch, result));
+        screen.settle();
+        assert!(!screen.has("import-consent"));
+        screen.press("import-choose");
+        screen.update(|main| main.complete_synthetic_import_picker(None));
+        assert!(!screen.has("import-consent"));
+        screen.press("import-choose");
+        screen.update(|main| main.complete_synthetic_import_picker(Some(path.clone())));
+        assert!(screen.has("import-consent"));
+        assert!(screen.text().contains(if ja {
+            "許可がある"
+        } else {
+            "permission to transcribe"
+        }));
+        assert!(!screen.services.meetings().unwrap().import_state().1.busy());
+        screen.press("import-discard");
+        assert!(!screen.has("import-consent"));
+        screen.press("import-choose");
+        let (ticket, epoch) = screen.rt.state.synthetic_import_picker_ticket().unwrap();
+        screen.press("import-back");
+        screen.press("meetings-audio-files");
+        screen.update(|main| main.import_picker_result(ticket, epoch, Some(path.clone())));
+        assert!(
+            !screen.has("import-consent"),
+            "a stale picker cannot reveal a file or consent"
+        );
+        screen.press("import-choose");
+        screen.update(|main| main.complete_synthetic_import_picker(Some(path.clone())));
+        assert!(screen.has("import-consent"));
+        screen.press("import-confirm");
+        assert!(screen.text().contains(if ja {
+            "認識モデルとVAD"
+        } else {
+            "recognition model and VAD"
+        }));
+        assert!(
+            screen
+                .services
+                .meetings()
+                .unwrap()
+                .import_view(None)
+                .unwrap()
+                .unwrap()
+                .records
+                .is_empty()
+        );
+        assert!(!screen.services.meetings().unwrap().live());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_public_import_fixture_models(screen: &Screen) {
+    let models = std::path::PathBuf::from(
+        std::env::var_os("MURMUR_TEST_MODELS").expect("existing public fixture models"),
+    );
+    use murmur_core::catalog;
+    for id in [catalog::DEFAULT_JA_MODEL, catalog::VAD_MODEL] {
+        let entry = catalog::find(id).unwrap();
+        let source = models.join(entry.file);
+        let dest = screen.services.paths().models.join(entry.file);
+        // APFS clone into the isolated test data dir. Only public model weights,
+        // never the user's settings, audio or history. Verify cloned bytes.
+        let status = std::process::Command::new("/bin/cp")
+            .arg("-c")
+            .arg(&source)
+            .arg(&dest)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture clone");
+        let out = std::process::Command::new("/usr/bin/shasum")
+            .args(["-a", "256"])
+            .arg(&dest)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let digest = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(digest.split_whitespace().next(), Some(entry.sha256));
+        let meta = std::fs::metadata(&dest).unwrap();
+        assert_eq!(meta.len(), entry.bytes);
+        let mtime_ms = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        std::fs::write(
+            screen
+                .services
+                .paths()
+                .models
+                .join(format!("{}.verified", entry.file)),
+            serde_json::to_vec(
+                &serde_json::json!({"size":entry.bytes,"sha256":entry.sha256,"mtime_ms":mtime_ms}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(screen.services.models().spec(id).is_some());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_import_done(screen: &mut Screen) -> murmur_runtime::meetings::ImportStatus {
+    let m = screen.services.meetings().unwrap().clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let status = m.import_state().1;
+        screen.update(Main::meetings_changed);
+        screen.settle();
+        if !status.busy() {
+            return status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "synthetic import worker did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "real local ASR, existing public models and GPU; no native app or microphone"]
+fn real_import_rune_wav_m4a_consent_error_cancellation_and_delete() {
+    use murmur_runtime::meetings::{ImportError, ImportStatus};
+    use std::io::Write;
+    let source = import_fixture();
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+    let mut preview = std::env::var_os("MURMUR_PREVIEW_DIR").map(|dir| {
+        let dir = std::path::PathBuf::from(dir);
+        let gpu = Gpu::headless();
+        let target = Offscreen::new(&gpu.device, 720, 480);
+        let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        (dir, gpu, target, renderer)
+    });
+    let mut capture = |screen: &mut Screen, label: &str, ja: bool| {
+        if let Some((dir, gpu, target, renderer)) = &mut preview {
+            screen.settle();
+            renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, target, &mut screen.rt);
+            let name = format!(
+                "Murmur-Import-{}-{}.png",
+                if ja { "JA" } else { "EN" },
+                label
+            );
+            write_png(&dir.join(name), 720, 480, &target.read(&gpu.device)).unwrap();
+        }
+    };
+    for ja in [true, false] {
+        let mut screen = meetings_screen("import-real-rune", true, ja, (720.0, 480.0));
+        install_public_import_fixture_models(&screen);
+        wait_import_admission(&screen, &source);
+        screen.press("nav-meetings");
+        screen.press("meetings-audio-files");
+        let m = screen.services.meetings().unwrap().clone();
+        capture(&mut screen, "01-Library", ja);
+        let m4a = screen.services.paths().data.join("synthetic.m4a");
+        assert!(
+            std::process::Command::new("/usr/bin/afconvert")
+                .args(["-f", "m4af", "-d", "aac"])
+                .arg(&source)
+                .arg(&m4a)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut baseline = None;
+        for (i, path) in [&source, &m4a].into_iter().enumerate() {
+            let bytes = std::fs::read(path).unwrap();
+            let before = std::fs::metadata(path).unwrap().modified().unwrap();
+            wait_import_admission(&screen, path);
+            screen.press("import-choose");
+            screen.update(|main| main.complete_synthetic_import_picker(Some(path.clone())));
+            assert!(screen.has("import-consent"));
+            if i == 0 {
+                screen.press("import-title-field");
+                screen.rt.ime(Ime::Commit("合成インポート".into()));
+                screen.settle();
+            }
+            if i == 0 {
+                capture(&mut screen, "02-Consent", ja);
+            }
+            screen.press("import-confirm");
+            let ImportStatus::Completed(id) = wait_import_done(&mut screen) else {
+                panic!("fixture import not completed");
+            };
+            let detail = m.import_view(Some(&id)).unwrap().unwrap().detail.unwrap();
+            let text = detail
+                .turns
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(text.contains("公園"));
+            if i == 0 {
+                assert_eq!(detail.summary.title.as_deref(), Some("合成インポート"));
+                baseline = Some(text);
+            } else {
+                assert_eq!(detail.summary.title, None);
+                assert_eq!(baseline.as_ref(), Some(&text));
+            }
+            assert!(screen.has("import-origin"));
+            assert!(screen.text().contains(if ja {
+                "話者の区別なし"
+            } else {
+                "speakers not identified"
+            }));
+            assert!(screen.has("import-turn-0"));
+            assert!(screen.has("import-copy"));
+            if i == 1 {
+                capture(&mut screen, "03-Transcript", ja);
+            }
+            assert!(!screen.has("meeting-handoff"));
+            assert!(m.snapshot().records.is_empty());
+            assert_eq!(bytes, std::fs::read(path).unwrap());
+            assert_eq!(before, std::fs::metadata(path).unwrap().modified().unwrap());
+        }
+        // Both privacy-sensitive entry points hide past import titles and words.
+        // A pending native picker callback from the old import view cannot
+        // repopulate it, and opening the library programmatically is refused.
+        for from_suggestion in [false, true] {
+            screen.press("import-choose");
+            let (ticket, epoch) = screen.rt.state.synthetic_import_picker_ticket().unwrap();
+            screen.update_tx(|main, tx| {
+                if from_suggestion {
+                    let mut settings = main.settings.clone();
+                    settings.meeting_app_suggestions = true;
+                    main.apply_published_settings(&settings);
+                    main.open_meeting_suggestion(tx);
+                } else {
+                    main.open_private_meetings(tx);
+                }
+            });
+            screen.settle();
+            assert!(screen.has("meeting-show-recordings"));
+            assert!(!screen.has("meetings-audio-files"));
+            assert!(!screen.has("screen-imports"));
+            assert!(!screen.text().contains("合成インポート"));
+            assert!(!screen.text().contains("公園"));
+            screen.update(|main| {
+                main.open_imports();
+                main.import_picker_result(ticket, epoch, Some(source.clone()));
+                main.meetings_changed();
+            });
+            assert!(!screen.has("import-consent"));
+            assert!(!screen.has("import-origin"));
+            assert!(!screen.text().contains("公園"));
+            screen.press("meeting-show-recordings");
+            screen.press("meetings-audio-files");
+            assert!(screen.has("import-row-0"));
+        }
+        // Quick history overlays replace the visible import surface even
+        // without changing tabs. Old picker callbacks cannot reopen it.
+        screen.press("import-choose");
+        let (picker_ticket, picker_epoch) =
+            screen.rt.state.synthetic_import_picker_ticket().unwrap();
+        let mut settings = (*screen.services.settings()).clone();
+        settings.quick_history_enabled = true;
+        screen.services.replace_settings(settings.clone());
+        screen.update_tx(|main, tx| {
+            main.apply_published_settings(&settings);
+            main.load_quick_history(tx);
+        });
+        screen.settle();
+        assert!(screen.has("quick-history-picker"));
+        screen.update(|main| {
+            main.import_picker_result(picker_ticket, picker_epoch, Some(source.clone()))
+        });
+        assert!(!screen.has("import-consent"));
+        screen.update(Main::close_quick_history);
+        screen.settle();
+        assert!(!screen.has("screen-imports"));
+        screen.press("meetings-audio-files");
+        // Format validation happens after separate confirmation, not in picker.
+        let bad = screen.services.paths().data.join("bad.wav");
+        std::fs::write(&bad, b"not an audio file").unwrap();
+        wait_import_admission(&screen, &bad);
+        screen.press("import-choose");
+        screen.update(|main| main.complete_synthetic_import_picker(Some(bad.clone())));
+        screen.press("import-confirm");
+        assert_eq!(
+            wait_import_done(&mut screen),
+            ImportStatus::Failed(ImportError::InvalidFile)
+        );
+        capture(&mut screen, "04-Error", ja);
+        // The exact synthetic source is pinned at picker completion; replace
+        // its pathname before consent. The new inode must never be decoded.
+        let swapped = screen.services.paths().data.join("replace-me.wav");
+        std::fs::copy(&source, &swapped).unwrap();
+        wait_import_admission(&screen, &swapped);
+        screen.press("import-choose");
+        let mut delayed = None;
+        screen.update(|main| delayed = main.prepare_delayed_synthetic_pin(swapped.clone()));
+        let old = swapped.with_extension("old");
+        std::fs::rename(&swapped, &old).unwrap();
+        std::fs::copy(&source, &swapped).unwrap();
+        let (ticket, epoch, result) = delayed.unwrap();
+        screen.update(|main| main.finish_delayed_synthetic_pin(ticket, epoch, result));
+        screen.settle();
+        assert!(screen.has("import-consent"));
+        screen.press("import-confirm");
+        assert_eq!(
+            wait_import_done(&mut screen),
+            ImportStatus::Failed(ImportError::Changed)
+        );
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 2);
+        let long_name = screen
+            .services
+            .paths()
+            .data
+            .join(format!("{}.wav", "とても長い会議資料".repeat(8)));
+        std::fs::copy(&source, &long_name).unwrap();
+        wait_import_admission(&screen, &long_name);
+        screen.press("import-choose");
+        screen.update(|main| main.complete_synthetic_import_picker(Some(long_name.clone())));
+        assert!(screen.has("import-consent"));
+        assert!(
+            !screen.has("import-status"),
+            "old error does not fill the consent view"
+        );
+        capture(&mut screen, "02b-LongConsent", ja);
+        screen.press("import-discard");
+        assert!(!screen.has("import-consent"));
+        // 1h of synthetic sparse PCM silence makes cancellation visibly available,
+        // while the actual worker never requests mic/system-audio permission.
+        let long = screen.services.paths().data.join("silent.wav");
+        let mut file = std::fs::File::create(&long).unwrap();
+        let bytes = 115_200_000u32;
+        let mut header = Vec::new();
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&(36 + bytes).to_le_bytes());
+        header.extend_from_slice(b"WAVEfmt ");
+        header.extend_from_slice(&16u32.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&16_000u32.to_le_bytes());
+        header.extend_from_slice(&32_000u32.to_le_bytes());
+        header.extend_from_slice(&2u16.to_le_bytes());
+        header.extend_from_slice(&16u16.to_le_bytes());
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&bytes.to_le_bytes());
+        file.write_all(&header).unwrap();
+        file.set_len(44 + u64::from(bytes)).unwrap();
+        drop(file);
+        wait_import_admission(&screen, &long);
+        screen.press("import-choose");
+        screen.update(|main| main.complete_synthetic_import_picker(Some(long.clone())));
+        screen.press("import-confirm");
+        screen.update(Main::meetings_changed);
+        assert!(
+            screen.has("import-cancel-worker"),
+            "cancel available while real decoder owns its job"
+        );
+        // Capture the active real worker state before requesting cancellation.
+        capture(&mut screen, "05-Active", ja);
+        screen.press("import-cancel-worker");
+        assert_eq!(
+            wait_import_done(&mut screen),
+            ImportStatus::Failed(ImportError::Cancelled)
+        );
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 2);
+        assert!(!m.live());
+        assert!(
+            std::fs::read_dir(screen.services.paths().meetings.clone())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        screen.press("import-row-0");
+        screen.press("import-delete");
+        assert!(screen.has("confirm-import-delete"));
+        capture(&mut screen, "06-Delete", ja);
+        let stale_action = screen.rt.state.confirm().unwrap().action.clone();
+        screen.press("sheet-cancel");
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 2);
+        // Old confirm after cancel (same selection) must not delete.
+        screen.update(|main| confirm_action(main, stale_action.clone()));
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 2);
+        screen.press("import-delete");
+        // Even a second confirmation on the same record has a new nonce.
+        screen.update(|main| confirm_action(main, stale_action.clone()));
+        screen.settle();
+        assert!(screen.has("confirm-import-delete"));
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 2);
+        screen.press("sheet-cancel");
+        // Deliver a prior confirm event after selecting another imported ID.
+        screen.press("import-row-1");
+        screen.update(|main| confirm_action(main, stale_action));
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 2);
+        screen.press("import-delete");
+        screen.press("sheet-confirm");
+        assert_eq!(m.import_view(None).unwrap().unwrap().records.len(), 1);
+        screen.press("import-back");
+        assert!(screen.has("screen-meetings"));
+        assert!(!screen.has("import-transcript"));
+        screen
+            .services
+            .inference()
+            .shutdown(std::time::Duration::from_secs(30));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn import_library_pages_allow_older_record_read_and_delete() {
+    use std::fmt::Write as _;
+    let mut screen = meetings_screen("import-paging-rune", true, false, (720.0, 480.0));
+    wait_import_admission(&screen, &import_fixture());
+    // Only the test app's scratch database, no user data or model reads.
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut sql = String::from("PRAGMA foreign_keys=ON; BEGIN; ");
+    for i in 0..51 {
+        let id = format!("00000000-0000-4000-8000-{i:012}");
+        writeln!(&mut sql, "INSERT INTO imported_meetings VALUES('{id}',{},16000,'Fixture import {i}','en'); INSERT INTO imported_turns VALUES('{id}',0,0,16000,'Fixture transcript {i}');",now-i*1_000).unwrap();
+    }
+    let expired = "00000000-0000-4000-8000-000000000099";
+    writeln!(&mut sql,"INSERT INTO imported_meetings VALUES('{expired}',{},16000,'Expired private fixture','en'); INSERT INTO imported_turns VALUES('{expired}',0,0,16000,'Expired fixture'); COMMIT;",
+        now-murmur_core::meetings::TRANSCRIPT_RETENTION_MS as i64-1).unwrap();
+    let status = std::process::Command::new("/usr/bin/sqlite3")
+        .arg(&screen.services.paths().db)
+        .arg(sql)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    screen.press("nav-meetings");
+    screen.press("meetings-audio-files");
+    assert!(screen.has("import-next"));
+    assert!(!screen.text().contains("Expired private fixture"));
+    screen.press("import-next");
+    assert!(screen.has("import-prev"));
+    assert!(screen.text().contains("Fixture import 50"));
+    // Natural retention can expire the only older row while a page is on
+    // screen. Simulate that clock boundary without a timing-dependent sleep.
+    screen.update(Main::simulate_visible_import_page_expiry);
+    screen.settle();
+    assert!(!screen.has("import-row-0"));
+    assert!(
+        screen.has("import-prev"),
+        "expired second page cannot strand navigation"
+    );
+    screen.press("import-prev");
+    screen.press("import-next");
+    screen.press("import-row-0");
+    assert!(screen.text().contains("Fixture transcript 50"));
+    screen.press("import-prev");
+    assert!(!screen.text().contains("Fixture transcript 50"));
+    screen.press("import-next");
+    screen.press("import-row-0");
+    screen.press("import-delete");
+    screen.press("sheet-confirm");
+    assert!(!screen.text().contains("Fixture import 50"));
+    assert!(
+        !screen.has("import-next"),
+        "empty last page returns to the first"
+    );
+    assert_eq!(
+        screen
+            .services
+            .meetings()
+            .unwrap()
+            .import_view(None)
+            .unwrap()
+            .unwrap()
+            .records
+            .len(),
+        50
+    );
+}
+
+#[test]
+fn quick_history_replaces_a_meeting_or_a_closed_prompt_on_the_first_frame() {
+    for from_meeting in [true, false] {
+        let mut screen = meetings_screen("private-editor-switch", true, false, SIZE);
+        let settings = Settings {
+            quick_history_enabled: true,
+            ..(*screen.services.settings()).clone()
+        };
+        screen.services.replace_settings(settings.clone());
+        screen.update(|main| main.apply_published_settings(&settings));
+        if from_meeting {
+            seed_meeting(&screen, 2);
+            screen.press("nav-meetings");
+            screen.press("meetings-row-0");
+            assert!(screen.text().contains("the local side"));
+        } else {
+            screen.update_tx(|main, tx| {
+                assert!(main.load_development_prompt(
+                    "private original fixture".into(),
+                    Language::En,
+                    tx,
+                    false
+                ));
+            });
+            screen.press("development-prompt-field-0");
+            screen.rt.ime(Ime::Commit("private edited fixture".into()));
+            screen.settle();
+            assert!(screen.text().contains("private original fixture"));
+            assert_eq!(
+                screen.rt.state.development_prompt_field(0).text,
+                "private edited fixture"
+            );
+        }
+        if !from_meeting {
+            screen.update(Main::close_development_prompt);
+            let dismissed = screen.text();
+            assert!(!dismissed.contains("private original fixture"));
+            assert!(!dismissed.contains("private edited fixture"));
+        }
+        screen.update_tx(Main::load_quick_history);
+        assert!(screen.has("quick-history-picker"));
+        let first = screen.text();
+        assert!(
+            !first.contains("the local side"),
+            "meeting transcript must not exit into picker"
+        );
+        assert!(
+            !first.contains("private original fixture"),
+            "original must not exit into picker"
+        );
+        assert!(
+            !first.contains("private edited fixture"),
+            "edit must not exit into picker"
+        );
+    }
+}
+
+#[test]
+fn settings_find_does_not_steal_a_development_draft_or_discard_a_retention_preview() {
+    let mut screen = meetings_screen("settings-behind-draft", true, false, (1100., 2000.));
+    let id = seed_meeting(&screen, 2 * 24 * 60);
+    screen.press("nav-settings");
+    screen.press(&format!("tab-{}", i18n::EN.settings.recording));
+    screen.press("segment-1 day");
+    assert!(screen.has("meeting-retention-preview"));
+    screen.update_tx(|main, tx| {
+        assert!(main.load_development_prompt("fixture".into(), Language::En, tx, false));
+    });
+    screen.press("development-prompt-field-0");
+    screen.rt.key(KeyEvent {
+        key: Key::Command('k'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    screen.settle();
+    screen.rt.ime(Ime::Commit("focused".into()));
+    screen.rt.frame(0.);
+    assert_eq!(screen.rt.state.development_prompt_field(0).text, "focused");
+    screen.key(Key::Escape);
+    screen.settle();
+    assert!(!screen.has("development-prompt-picker"));
+    assert!(!screen.has("settings-search-input"));
+    assert!(screen.has("meeting-retention-confirm"));
+    assert!(screen.services.store().meeting(&id).unwrap().is_some());
+}
+
+#[test]
+fn development_prompt_ui_preserves_original_and_requires_explicit_copy() {
+    use murmur_core::{Language, settings::UiLanguage};
+    for (ui_language, language, original, purpose, expected) in [
+        (
+            UiLanguage::Ja,
+            Language::Ja,
+            "foo::bar を確認する。\n--dry-run",
+            "正確性",
+            "## 目的\n正確性\n\n## 発話原文（変更なし）\nfoo::bar を確認する。\n--dry-run",
+        ),
+        (
+            UiLanguage::En,
+            Language::En,
+            "Check foo::bar.\n--dry-run",
+            "Correctness",
+            "## Purpose\nCorrectness\n\n## Original dictation (unchanged)\nCheck foo::bar.\n--dry-run",
+        ),
+    ] {
+        let mut screen = Screen::sized(
+            "development-prompt",
+            Settings {
+                onboarding_completed: true,
+                ui_language,
+                ..Settings::default()
+            },
+            &[],
+            (720.0, 560.0),
+        );
+        screen.update_tx(|main, tx| {
+            assert!(!main.load_development_prompt(original.to_owned(), language, tx, true))
+        });
+        assert!(!screen.has("development-prompt-picker"));
+        screen.update_tx(|main, tx| {
+            assert!(main.load_development_prompt(original.to_owned(), language, tx, false))
+        });
+        assert!(screen.has("development-prompt-picker"));
+        assert!(screen.has("development-prompt-copy"));
+        assert!(!screen.has("nav-history"));
+        assert!(screen.text().contains("foo::bar"));
+        screen.press("development-prompt-field-0");
+        if language == Language::Ja {
+            screen.rt.ime(Ime::Commit(purpose.to_owned()));
+            screen.rt.frame(0.0);
+        } else {
+            for ch in purpose.chars() {
+                screen.key(Key::Text(ch.to_string()));
+            }
+        }
+        assert_eq!(screen.rt.state.development_prompt_field(0).text, purpose);
+        screen.update_tx(|main, tx| {
+            assert!(!main.load_development_prompt("another recording".into(), language, tx, false))
+        });
+        screen.update(|main| {
+            main.copy_development_prompt_with(|| true, |_| panic!("secure input must block copy"))
+        });
+        assert!(screen.has("development-prompt-picker"));
+        screen.update(|main| {
+            main.copy_development_prompt_with(
+                || false,
+                |body| {
+                    assert_eq!(body, expected);
+                    Ok(())
+                },
+            )
+        });
+        assert!(!screen.has("development-prompt-picker"));
+        screen.update_tx(|main, tx| {
+            assert!(main.load_development_prompt(original.to_owned(), language, tx, false))
+        });
+        screen.press("development-prompt-close");
+        screen.settle();
+        assert!(!screen.has("development-prompt-picker"));
+        screen.update_tx(|main, tx| {
+            assert!(main.load_development_prompt(original.to_owned(), language, tx, false))
+        });
+        screen.update_tx(|main, tx| main.quick_history_focus(false, tx));
+        assert!(!screen.has("development-prompt-picker"));
+        screen.update(|main| {
+            main.copy_development_prompt_with(|| false, |_| panic!("closed preview must not copy"))
+        });
+    }
+}
+
+#[test]
+fn outline_and_pending_result_follow_current_retention_and_private_editor_fence() {
+    use murmur_core::{
+        meeting_chapters::Chapter,
+        meetings::{CompletedRetention, TurnId},
+    };
+    let mut screen = meetings_screen("chapter-retention-render", true, false, SIZE);
+    let meetings = screen.services.meetings().unwrap().clone();
+    let extend = meetings
+        .preview_completed_retention(CompletedRetention::Thirty)
+        .unwrap();
+    assert!(meetings.apply_completed_retention(&extend).unwrap());
+    let id = seed_meeting(&screen, 9 * 24 * 60);
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    let epoch = meetings.content_epoch();
+    let rows = vec![Chapter {
+        turn: TurnId(0),
+        title: 0.."the local side".len(),
+        start_ms: 0,
+        end_ms: 60_000,
+    }];
+    screen.update(|m| {
+        m.library
+            .fixture_outline(id.clone(), 0, epoch, rows.clone())
+    });
+    assert!(screen.has("chapters-at-0"));
+    let mut callback = None;
+    screen.update(|m| callback = Some(m.library.fixture_pending_outline(id.clone(), 0, epoch)));
+    screen.update_tx(|m, tx| {
+        assert!(m.load_development_prompt("fixture".into(), Language::En, tx, false));
+    });
+    let late = callback.take().unwrap();
+    screen.update(|m| late(m, rows.clone()));
+    assert!(!screen.has("chapters-at-0"));
+    screen.update(Main::close_development_prompt);
+    assert!(!screen.has("chapters-at-0"));
+    screen.update(|m| m.library.fixture_outline(id.clone(), 0, epoch, rows));
+    assert!(screen.has("chapters-at-0"));
+    let shorten = meetings
+        .preview_completed_retention(CompletedRetention::One)
+        .unwrap();
+    assert!(meetings.apply_completed_retention(&shorten).unwrap());
+    screen.update(Main::meetings_changed);
+    assert!(!screen.has("chapters-at-0"));
+    assert!(!screen.text().contains("the local side"));
+}
+
+#[test]
+fn topic_outline_jumps_to_a_filtered_source_turn_and_disappears_on_private_reopen() {
+    use murmur_core::meeting_chapters::Chapter;
+    use murmur_core::meetings::{TurnId, frame_at};
+    let mut screen = meetings_screen("chapters-jump", true, true, (980., 740.));
+    let id = seed_meeting(&screen, 5);
+    let store = screen.services.store();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let seed = store.meeting_turns(&id).unwrap().remove(0);
+    let turns: Vec<_> = (0..24)
+        .map(|i| murmur_runtime::adapters::store::TurnRow {
+            ordinal: TurnId(i),
+            start_frame: frame_at(u64::from(i) * 2000),
+            end_frame: frame_at(u64::from(i) * 2000 + 900),
+            text: match i {
+                0 => "設計の議題。".into(),
+                20 => "予算を確認。".into(),
+                _ => format!("発言 {i}"),
+            },
+            ..seed.clone()
+        })
+        .collect();
+    store.delete_meeting(&id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
+    screen.press("nav-meetings");
+    screen.press("meetings-search");
+    screen.rt.ime(Ime::Commit("設計".into()));
+    screen.key(Key::Enter);
+    screen.settle();
+    screen.press("meetings-row-0");
+    assert!(screen.has("chapters-models"));
+    assert!(!screen.has("chapters-at-20"));
+    screen.update(move |m| {
+        let epoch = m.meetings().unwrap().content_epoch();
+        m.library.fixture_outline(
+            id.clone(),
+            0,
+            epoch,
+            vec![
+                Chapter {
+                    turn: TurnId(0),
+                    title: 0..turns[0].text.len(),
+                    start_ms: 0,
+                    end_ms: 40_000,
+                },
+                Chapter {
+                    turn: TurnId(20),
+                    title: 0..turns[20].text.len(),
+                    start_ms: 40_000,
+                    end_ms: 60_000,
+                },
+            ],
+        );
+    });
+    screen.settle();
+    assert!(!screen.has("meetings-turn-20"));
+    screen.press("chapters-at-20");
+    let visible = screen
+        .rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("meetings-turn-20"))
+        .unwrap()
+        .visible;
+    assert!(visible[3] > 0., "{visible:?}");
+    let mut settings = screen.services.settings().as_ref().clone();
+    settings.quick_history_enabled = true;
+    screen.services.replace_settings(settings.clone());
+    screen.update(|m| m.apply_published_settings(&settings));
+    screen.update_tx(Main::load_quick_history);
+    assert!(screen.has("quick-history-picker"));
+    assert!(!screen.has("chapters-at-20"));
+    assert!(!screen.text().contains("予算を確認"));
+    screen.update(Main::close_quick_history);
+    assert!(!screen.has("chapters-at-20"));
+    screen.update_tx(Main::open_private_meetings);
+    assert!(!screen.has("chapters-at-20"));
+    assert!(!screen.text().contains("予算を確認"));
+    screen.press("meeting-show-recordings");
+    assert!(!screen.has("chapters-at-20"));
+}
+
+#[test]
+fn quick_history_interrupts_a_pending_outline_and_never_restores_its_private_result() {
+    use murmur_core::{meeting_chapters::Chapter, meetings::TurnId};
+    let mut screen = meetings_screen("chapters-quick-interrupt", true, false, (980., 900.));
+    let mut settings = screen.services.settings().as_ref().clone();
+    settings.quick_history_enabled = true;
+    screen.services.replace_settings(settings.clone());
+    screen.update(|m| m.apply_published_settings(&settings));
+    let id = seed_meeting(&screen, 1);
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    let epoch = screen.rt.state.meetings().unwrap().content_epoch();
+    let mut delayed = None;
+    screen.update(|m| delayed = Some(m.library.fixture_pending_outline(id, 0, epoch)));
+    let late = delayed.unwrap();
+    assert!(screen.has("chapters-cancel"));
+    screen.update_tx(Main::load_quick_history);
+    assert!(screen.has("quick-history-picker"));
+    assert!(!screen.has("chapters-cancel"));
+    screen.update(Main::close_quick_history);
+    screen.update(|m| {
+        late(
+            m,
+            vec![Chapter {
+                turn: TurnId(0),
+                start_ms: 0,
+                end_ms: 1000,
+                title: 0..1,
+            }],
+        )
+    });
+    assert!(!screen.has("chapters-at-0"));
+    assert!(!screen.has("chapters-cancel"));
+    assert!(screen.has("chapters-models"));
+}
+
+/// Optional local-model acceptance on synthetic text only, with the existing sidecar
+/// and a read-only test fixture. A model change that stops obeying the protocol is a failure.
+#[test]
+#[ignore = "requires MURMUR_TEST_VERIFIED_MODELS and the bundled murmur-llm"]
+fn topic_chapters_with_models_generate_from_the_completed_meeting_screen() {
+    let mut screen = meetings_screen("chapters-real-model", true, true, (980., 1000.));
+    let source = std::path::PathBuf::from(std::env::var_os("MURMUR_TEST_VERIFIED_MODELS").unwrap());
+    let model = murmur_core::catalog::refine_model(RefineKind::Clean);
+    for file in [model.file.to_owned(), format!("{}.verified", model.file)] {
+        std::os::unix::fs::symlink(
+            source.join(&file),
+            screen.services.paths().models.join(&file),
+        )
+        .unwrap();
+    }
+    let id = seed_meeting(&screen, 3);
+    let store = screen.services.store();
+    let row = store.meeting(&id).unwrap().unwrap();
+    let mut turns = store.meeting_turns(&id).unwrap();
+    turns[0].text = "交通費の予算について確認します。".into();
+    turns[1].text = "次に製品の発売日を考えましょう。".into();
+    store.delete_meeting(&id).unwrap();
+    store.insert_meeting(&row, &turns).unwrap();
+    screen.services.meetings().unwrap().reload();
+    screen.press("nav-meetings");
+    screen.press("meetings-row-0");
+    screen.press("chapters-create");
+    assert!(screen.has("chapters-at-0"));
+    assert!(
+        screen.has("chapters-at-1"),
+        "expected the explicit change from budget to release date"
+    );
+    screen.press("chapters-at-1");
+    assert!(screen.rt.state.library.full);
+    screen.press("chapters-close");
+    assert!(!screen.has("chapters-at-0"));
+    assert_eq!(screen.services.store().meeting_turns(&id).unwrap(), turns);
+    assert!(screen.has("notes-create")); // never creates or replaces the saved notes
 }

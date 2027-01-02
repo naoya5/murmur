@@ -13,10 +13,13 @@
 
 pub mod annotations;
 pub mod catalog;
+pub mod dictionary_pack;
+pub mod meeting_chapters;
 pub mod meeting_notes;
 pub mod meeting_prompt;
 pub mod meetings;
 pub mod metrics;
+pub mod output_rules;
 pub mod pipeline;
 pub mod ports;
 pub mod refine;

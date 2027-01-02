@@ -16,19 +16,21 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use murmur_core::ports::CancelToken;
+use murmur_core::settings::BackupMicrophone;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 use serde::Serialize;
 
+use crate::app::MicSelectionGeneration;
 use crate::mic_lease::MicLease;
 
 /// Output sample rate of every recording (what the speech engine expects).
@@ -55,6 +57,13 @@ const LEVEL_CEIL_DB: f32 = -5.0;
 pub type PcmTap = Box<dyn Fn(&[f32]) + Send + Sync>;
 /// A borrowed tap, as the converter thread holds it.
 type TapRef<'a> = Option<&'a (dyn Fn(&[f32]) + Send + Sync)>;
+
+/// A recording-start snapshot plus a read-only check of current settings. The owner
+/// rechecks immediately before play and while running; it never substitutes a new pair.
+pub(crate) struct PinnedMics {
+    pub pair: BackupMicrophone,
+    pub generation: MicSelectionGeneration,
+}
 
 pub struct AudioConfig {
     pub device: Option<String>,
@@ -93,10 +102,15 @@ impl std::fmt::Debug for CapturedAudio {
 pub struct InputDevice {
     pub name: String,
     pub is_default: bool,
+    /// None when two devices share this display name or the OS cannot identify it.
+    #[serde(skip)]
+    pub route_id: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
+    #[error("microphone permission is required")]
+    PermissionDenied,
     #[error("no audio input device")]
     NoDevice,
     #[error("opening the audio device timed out")]
@@ -120,9 +134,13 @@ struct Shared {
     paused: AtomicBool,
     stop_owner: AtomicBool,
     capture_cancel: CancelToken,
+    strict_input: AtomicBool,
     stop_converter: AtomicBool,
     /// Set by the stream error callback (or never, for the WAV device).
     failed: AtomicBool,
+    pinned: OnceLock<MicSelectionGeneration>,
+    pin_checked_ms: AtomicU64,
+    using_backup: AtomicBool,
     /// The PCM buffer was taken (`stop`, or a converter timeout): every later append is refused.
     /// Set under the `pcm` lock, so the converter reads it without locking.
     fenced: AtomicBool,
@@ -142,8 +160,12 @@ impl Shared {
             paused: AtomicBool::new(false),
             stop_owner: AtomicBool::new(false),
             capture_cancel: CancelToken::new(),
+            strict_input: AtomicBool::new(false),
             stop_converter: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            pinned: OnceLock::new(),
+            pin_checked_ms: AtomicU64::new(0),
+            using_backup: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
             first_callback_us: AtomicU64::new(u64::MAX),
             converter_wake: Mutex::new(()),
@@ -181,7 +203,7 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Opens the device (or the system default; falls back to default if the named one is gone) and starts.
+    /// Opens the selected device, or follows the system default only when selected.
     /// Returns within 3 s (`AudioError::OpenTimeout`). Does NOT check permissions (the controller does, G8).
     #[cfg(test)]
     fn start(
@@ -194,7 +216,7 @@ impl Recorder {
             None,
             CancelToken::new(),
             OPEN_TIMEOUT,
-            owner_main,
+            |name, shared, started, open| owner_main(name, None, None, shared, started, open),
         )
     }
 
@@ -205,8 +227,28 @@ impl Recorder {
         on_event: Box<dyn Fn(AudioEvent) + Send + Sync>,
         lease: Arc<MicLease>,
         cancel: CancelToken,
+        backup: Option<PinnedMics>,
+        required_id: Option<String>,
     ) -> Result<Recorder, AudioError> {
-        Self::start_inner(cfg, on_event, Some(lease), cancel, OPEN_TIMEOUT, owner_main)
+        Self::start_inner(
+            cfg,
+            on_event,
+            Some(lease),
+            cancel,
+            OPEN_TIMEOUT,
+            move |name, shared, started, open| {
+                // Defend the physical-open boundary even if a caller supplied both.
+                let backup = backup.filter(|_| required_id.is_none());
+                owner_main(
+                    name,
+                    backup.as_ref(),
+                    required_id.as_deref(),
+                    shared,
+                    started,
+                    open,
+                );
+            },
+        )
     }
 
     fn start_inner(
@@ -310,6 +352,10 @@ impl Recorder {
         })
     }
 
+    pub(crate) fn using_backup(&self) -> bool {
+        self.shared.using_backup.load(Ordering::Acquire)
+    }
+
     /// Paused audio is dropped (not in the PCM, not in the spool). The stream stays open.
     pub fn set_paused(&self, paused: bool) {
         self.shared.paused.store(paused, Ordering::Release);
@@ -325,29 +371,36 @@ impl Recorder {
 
     /// Closes the stream and flushes the spool. Returns what was captured, also after a disconnect.
     pub fn stop(self) -> Result<CapturedAudio, AudioError> {
+        self.stop_inner(CLOSE_TIMEOUT).map(|(audio, _)| audio)
+    }
+
+    /// Captured samples may survive a disconnected device or a timed-out owner. Neither
+    /// is sufficient evidence for automatically giving a microphone back to a meeting.
+    pub(crate) fn stop_with_owner_ack(self) -> Result<(CapturedAudio, bool), AudioError> {
         self.stop_inner(CLOSE_TIMEOUT)
     }
 
-    fn stop_inner(mut self, owner_timeout: Duration) -> Result<CapturedAudio, AudioError> {
+    fn stop_inner(mut self, owner_timeout: Duration) -> Result<(CapturedAudio, bool), AudioError> {
         self.shared.stop_owner.store(true, Ordering::Release);
-        if let Some(owner) = self.owner.take() {
+        let closed = self.owner.take().is_some_and(|owner| {
             owner.thread().unpark();
-            // Join only when the owner confirmed; a stuck OS call must not hang the caller (G5).
-            if self.owner_done.recv_timeout(owner_timeout).is_ok() {
-                let _ = owner.join();
-            }
-        }
+            self.owner_done.recv_timeout(owner_timeout).is_ok() && owner.join().is_ok()
+        });
         // Everything the stream produced is in the ring now; the converter drains it and finishes.
         // Wake it at once: its poll interval would otherwise add up to `CONVERTER_POLL` to the
         // stop-to-paste latency.
         self.stop_converter();
-        let pcm = finish_converter(&self.shared, &self.converter_done, CLOSE_TIMEOUT)?;
+        let (pcm, drained) = finish_converter(&self.shared, &self.converter_done, CLOSE_TIMEOUT)?;
         let duration_ms = pcm.len() as u64 * 1000 / u64::from(TARGET_RATE);
-        Ok(CapturedAudio {
-            pcm,
-            spool_path: self.spool_path.clone(),
-            duration_ms,
-        })
+        let healthy = closed && drained && !self.shared.failed.load(Ordering::Acquire);
+        Ok((
+            CapturedAudio {
+                pcm,
+                spool_path: self.spool_path.clone(),
+                duration_ms,
+            },
+            healthy,
+        ))
     }
 
     /// Sets the converter's stop flag under its wake lock and notifies it. The lock closes the
@@ -371,16 +424,20 @@ fn finish_converter(
     shared: &Shared,
     done: &mpsc::Receiver<Result<(), AudioError>>,
     timeout: Duration,
-) -> Result<Vec<f32>, AudioError> {
-    match done.recv_timeout(timeout) {
-        Ok(result) => result?,
+) -> Result<(Vec<f32>, bool), AudioError> {
+    let drained = match done.recv_timeout(timeout) {
+        Ok(result) => {
+            result?;
+            true
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             tracing::warn!("audio converter did not stop in time; using captured audio");
+            false
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             return Err(AudioError::Device("audio converter thread ended".into()));
         }
-    }
+    };
     let mut captured = shared
         .pcm
         .lock()
@@ -390,7 +447,7 @@ fn finish_converter(
     // after its own lock, and every later append finds the buffer gone.
     shared.fenced.store(true, Ordering::Release);
     drop(captured);
-    Ok(stopped)
+    Ok((stopped, drained))
 }
 
 impl Drop for Recorder {
@@ -419,11 +476,16 @@ pub fn input_devices() -> Vec<InputDevice> {
             continue;
         };
         let name = desc.name().to_owned();
-        if out.iter().any(|d| d.name == name) {
+        if let Some(other) = out.iter_mut().find(|d| d.name == name) {
+            other.route_id = None;
             continue;
         }
         let is_default = default_name.as_deref() == Some(name.as_str());
-        out.push(InputDevice { name, is_default });
+        out.push(InputDevice {
+            name,
+            is_default,
+            route_id: device.id().ok().map(|id| id.to_string()),
+        });
     }
     out
 }
@@ -452,20 +514,28 @@ fn cancelled_open() -> AudioError {
 
 fn owner_main(
     device: Option<String>,
+    backup: Option<&PinnedMics>,
+    required_id: Option<&str>,
     shared: &Arc<Shared>,
     started: Instant,
     open_tx: &mpsc::Sender<Result<Opened, AudioError>>,
 ) {
+    shared
+        .strict_input
+        .store(required_id.is_some(), Ordering::Release);
     if shared.owner_stopped() {
         let _ = open_tx.send(Err(cancelled_open()));
         return;
     }
     #[cfg(debug_assertions)]
-    if let Some(path) = device.as_deref().and_then(|d| d.strip_prefix("wav:")) {
+    if backup.is_none()
+        && required_id.is_none()
+        && let Some(path) = device.as_deref().and_then(|d| d.strip_prefix("wav:"))
+    {
         wav_source_main(Path::new(path), shared, started, open_tx);
         return;
     }
-    match open_device(device.as_deref(), shared, started) {
+    match open_device(device.as_deref(), backup, required_id, shared, started) {
         Ok((stream, opened)) => {
             if shared.owner_stopped() {
                 let _ = open_tx.send(Err(cancelled_open()));
@@ -474,7 +544,34 @@ fn owner_main(
             if open_tx.send(Ok(opened)).is_err() {
                 return; // `start` gave up (timeout); drop the stream.
             }
-            park_until_stopped(shared);
+            if let Some(pin) = backup {
+                // Only an opted-in live capture polls permission. A long interruption (sleep
+                // or suspension) closes this stream; it never opens another one on wake.
+                while !shared.owner_stopped() && !shared.failed.load(Ordering::Acquire) {
+                    thread::park_timeout(Duration::from_millis(250));
+                    let now = wall_ms();
+                    if !pin_is_fresh(shared.pin_checked_ms.load(Ordering::Acquire), now)
+                        || !pin.generation.current()
+                        || crate::platform::macos::microphone_permission()
+                            != crate::platform::macos::Permission::Granted
+                    {
+                        shared.failed.store(true, Ordering::Release);
+                        break;
+                    }
+                    shared.pin_checked_ms.store(now, Ordering::Release);
+                }
+            } else if required_id.is_some() {
+                while !shared.owner_stopped() && !shared.failed.load(Ordering::Acquire) {
+                    thread::park_timeout(Duration::from_millis(250));
+                    if crate::platform::macos::microphone_permission()
+                        != crate::platform::macos::Permission::Granted
+                    {
+                        shared.failed.store(true, Ordering::Release);
+                    }
+                }
+            } else {
+                park_until_stopped(shared);
+            }
             drop(stream);
         }
         Err(e) => {
@@ -489,30 +586,113 @@ fn park_until_stopped(shared: &Shared) {
     }
 }
 
-fn select_device(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device, AudioError> {
-    if let Some(name) = name
-        && let Ok(devices) = host.input_devices()
-    {
-        for device in devices {
-            if device.description().is_ok_and(|d| d.name() == name) {
-                return Ok(device);
-            }
+// Wall time advances during system sleep. Fence the callback as well as the owner:
+// a callback can run first after wake. Reading time takes no allocation or lock.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn pin_is_fresh(last_checked: u64, now: u64) -> bool {
+    last_checked != 0 && now.checked_sub(last_checked).is_some_and(|d| d < 5_000)
+}
+
+/// Resolve only the two identities from the same enumeration. An ambiguous ID,
+/// incomplete enumeration or failed primary open is not proof the primary is absent.
+fn pinned_input<T>(
+    devices: impl Iterator<Item = Result<(String, T), AudioError>>,
+    pair: &BackupMicrophone,
+) -> Result<(T, bool), AudioError> {
+    let (mut primary, mut backup) = (None, None);
+    for entry in devices {
+        let (id, device) = entry?;
+        let slot = if id == pair.primary_id {
+            &mut primary
+        } else if id == pair.backup_id {
+            &mut backup
+        } else {
+            continue;
+        };
+        if slot.replace(device).is_some() {
+            return Err(AudioError::NoDevice);
         }
-        // The named device is gone: fall back to the default.
     }
-    host.default_input_device().ok_or(AudioError::NoDevice)
+    primary
+        .map(|device| (device, false))
+        .or_else(|| backup.map(|device| (device, true)))
+        .ok_or(AudioError::NoDevice)
+}
+
+fn stream_error_invalidates_route(kind: cpal::ErrorKind, pinned: bool, strict: bool) -> bool {
+    kind != cpal::ErrorKind::DeviceChanged || pinned || strict
+}
+
+/// An automatic loan must check the exact released input, not consult a fallback pair.
+fn capture_input<T>(
+    required_id: Option<&str>,
+    pair: Option<&BackupMicrophone>,
+    named: impl FnOnce() -> Result<T, AudioError>,
+    uid: impl FnOnce(&T) -> Option<String>,
+    pinned: impl FnOnce(&BackupMicrophone) -> Result<(T, bool), AudioError>,
+) -> Result<(T, bool), AudioError> {
+    if let Some(id) = required_id {
+        let device = named()?;
+        require_same_input(id, uid(&device).as_deref())?;
+        Ok((device, false))
+    } else if let Some(pair) = pair {
+        pinned(pair)
+    } else {
+        Ok((named()?, false))
+    }
 }
 
 fn open_device(
     name: Option<&str>,
+    pin: Option<&PinnedMics>,
+    required_id: Option<&str>,
     shared: &Arc<Shared>,
     started: Instant,
 ) -> Result<(Stream, Opened), AudioError> {
     if shared.owner_stopped() {
         return Err(cancelled_open());
     }
+    if pin.is_some_and(|p| !p.generation.current()) {
+        return Err(cancelled_open());
+    }
+    let pair = pin.map(|p| &p.pair);
     let host = cpal::default_host();
-    let device = select_device(&host, name)?;
+    let (device, using_backup) = capture_input(
+        required_id,
+        pair,
+        || select_named_input(&host, name),
+        |selected| selected.id().ok().map(|id| id.to_string()),
+        |pair| {
+            if !pair.valid_for(name) {
+                return Err(AudioError::NoDevice);
+            }
+            // A present but busy primary is not an unplug. Select the identity before
+            // probing its configuration and open exactly that device once.
+            let devices = host.devices().map_err(|e| device_err(&e))?;
+            pinned_input(
+                devices.map(|d| {
+                    d.id()
+                        .map(|id| (id.to_string(), d))
+                        .map_err(|e| device_err(&e))
+                }),
+                pair,
+            )
+        },
+    )?;
+    if let Some(pin) = pin {
+        shared
+            .pinned
+            .set(pin.generation.clone())
+            .map_err(|_| cancelled_open())?;
+    }
+    shared.using_backup.store(using_backup, Ordering::Release);
     let supported = device.default_input_config().map_err(|e| device_err(&e))?;
     let format = supported.sample_format();
     let rate = supported.sample_rate();
@@ -555,6 +735,18 @@ fn open_device(
     if shared.owner_stopped() {
         return Err(cancelled_open());
     }
+    if (pair.is_some() || required_id.is_some())
+        && crate::platform::macos::microphone_permission()
+            != crate::platform::macos::Permission::Granted
+    {
+        return Err(AudioError::PermissionDenied);
+    }
+    if pin.is_some_and(|p| !p.generation.current()) || shared.owner_stopped() {
+        return Err(cancelled_open());
+    }
+    if pair.is_some() {
+        shared.pin_checked_ms.store(wall_ms(), Ordering::Release);
+    }
     stream.play().map_err(|e| device_err(&e))?;
     Ok((
         stream,
@@ -584,7 +776,14 @@ where
         config,
         // Real-time callback: no locks, no allocation, no logging.
         move |data: &[T], _| {
-            if shared.capture_cancel.is_cancelled() {
+            if shared.capture_cancel.is_cancelled() || shared.failed.load(Ordering::Acquire) {
+                return;
+            }
+            if shared.pinned.get().is_some_and(|g| {
+                !g.current()
+                    || !pin_is_fresh(shared.pin_checked_ms.load(Ordering::Acquire), wall_ms())
+            }) {
+                shared.failed.store(true, Ordering::Release);
                 return;
             }
             shared.mark_first_callback(started);
@@ -594,7 +793,11 @@ where
             on_data(data);
         },
         move |e: cpal::Error| {
-            if e.kind() != cpal::ErrorKind::DeviceChanged {
+            if stream_error_invalidates_route(
+                e.kind(),
+                err_shared.pinned.get().is_some(),
+                err_shared.strict_input.load(Ordering::Acquire),
+            ) {
                 err_shared.failed.store(true, Ordering::Release);
             }
         },
@@ -671,6 +874,23 @@ fn wav_source_main(
     started: Instant,
     open_tx: &mpsc::Sender<Result<Opened, AudioError>>,
 ) {
+    wav_source_with_ticks(path, shared, started, open_tx, |clock, rate, _delivered| {
+        thread::park_timeout(Duration::from_millis(10));
+        Some((clock.elapsed().as_secs_f64() * f64::from(rate)) as usize)
+    });
+}
+
+/// The debug source's real sample-delivery loop. A tick gives the cumulative frame count
+/// due at this point (or None to finish). Tests can provide acknowledged frame boundaries
+/// instead of wall-clock sleeps; the normal debug source still uses the real-time clock.
+#[cfg(debug_assertions)]
+fn wav_source_with_ticks(
+    path: &Path,
+    shared: &Arc<Shared>,
+    started: Instant,
+    open_tx: &mpsc::Sender<Result<Opened, AudioError>>,
+    mut tick: impl FnMut(Instant, u32, usize) -> Option<usize>,
+) {
     let (samples, rate, channels) = match read_wav(path) {
         Ok(wav) => wav,
         Err(e) => {
@@ -698,9 +918,10 @@ fn wav_source_main(
     let clock = Instant::now();
     let mut delivered: usize = 0; // frames handed out so far (file, then silence)
     while !shared.owner_stopped() {
-        thread::park_timeout(Duration::from_millis(10));
+        let Some(due) = tick(clock, rate, delivered) else {
+            return;
+        };
         shared.mark_first_callback(started);
-        let due = (clock.elapsed().as_secs_f64() * f64::from(rate)) as usize;
         while delivered < due {
             if shared.owner_stopped() {
                 return;
@@ -1164,6 +1385,7 @@ const MEETING_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Where a meeting's microphone track goes, and which device feeds it.
 pub struct MeetingMicConfig {
+    pub(crate) required_device_id: Option<String>,
     /// The configured microphone, or the system default.
     pub device: Option<String>,
     /// The raw s16le file the track writes (created by the caller's scratch folder).
@@ -1179,10 +1401,18 @@ pub(crate) struct MeetingMicStop {
 
 /// One open meeting microphone. The cpal stream lives on the owner thread; `stop` seals the
 /// track and reports whether the hardware owner acknowledged closure.
+struct OpenedMeetingMic {
+    track: crate::adapters::track::Track,
+    rate: u32,
+    channels: usize,
+    device_id: Option<String>,
+}
+
 pub struct MeetingMic {
     stop_owner: Arc<AtomicBool>,
     armed: Arc<AtomicBool>,
     configured_device: Option<String>,
+    pub(crate) device_id: Option<String>,
     lost: Arc<AtomicBool>,
     owner: Option<JoinHandle<()>>,
     owner_done: mpsc::Receiver<()>,
@@ -1305,31 +1535,45 @@ fn open_meeting_microphone_impl(
     on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
     initially_armed: bool,
 ) -> Result<MeetingMic, AudioError> {
-    use crate::adapters::track::Track;
     if stop_owner.load(Ordering::Acquire) {
         return Err(AudioError::OpenTimeout);
     }
     let lost = Arc::new(AtomicBool::new(false));
     let armed = Arc::new(AtomicBool::new(initially_armed));
-    let (open_tx, open_rx) = mpsc::channel::<Result<(Track, u32, usize), AudioError>>();
+    let (open_tx, open_rx) = mpsc::channel::<Result<OpenedMeetingMic, AudioError>>();
     let (done_tx, done) = mpsc::channel::<()>();
     let owner = {
         let stop_owner = Arc::clone(&stop_owner);
         let lost = Arc::clone(&lost);
         let armed = Arc::clone(&armed);
         let device = cfg.device.clone();
+        let required_id = cfg.required_device_id;
         let path = cfg.path.clone();
         thread::Builder::new()
             .name("murmur-meeting-mic".into())
             .spawn(move || {
                 meeting_owner_with_lease(lease, done_tx, || {
-                    meeting_mic_owner(device, path, &stop_owner, &armed, &lost, &open_tx, on_event);
+                    meeting_mic_owner(
+                        (device, required_id),
+                        path,
+                        &stop_owner,
+                        &armed,
+                        &lost,
+                        &open_tx,
+                        on_event,
+                    );
                 });
             })
             .map_err(|e| AudioError::Device(e.to_string()))?
     };
     match open_rx.recv_timeout(MEETING_OPEN_TIMEOUT) {
-        Ok(Ok((track, rate, channels))) => Ok(MeetingMic {
+        Ok(Ok(OpenedMeetingMic {
+            track,
+            rate,
+            channels,
+            device_id,
+        })) => Ok(MeetingMic {
+            device_id,
             stop_owner,
             armed,
             configured_device: cfg.device,
@@ -1381,13 +1625,8 @@ fn wait_for_meeting_owner(
     }
 }
 
-/// A meeting with an explicit configured microphone may not silently switch to
-/// the default on resume (or at initial open). None intentionally follows the
-/// system default; ordinary dictation keeps its existing selection policy.
-fn select_meeting_device(
-    host: &cpal::Host,
-    name: Option<&str>,
-) -> Result<cpal::Device, AudioError> {
+/// A named input must be present and unique. Only None follows the system default.
+fn select_named_input(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device, AudioError> {
     let Some(name) = name else {
         return host.default_input_device().ok_or(AudioError::NoDevice);
     };
@@ -1397,11 +1636,19 @@ fn select_meeting_device(
     )
 }
 
+fn require_same_input(expected: &str, actual: Option<&str>) -> Result<(), AudioError> {
+    if !expected.is_empty() && actual == Some(expected) {
+        Ok(())
+    } else {
+        Err(AudioError::NoDevice)
+    }
+}
+
 fn unique_meeting_input<T>(mut matching: impl Iterator<Item = T>) -> Result<T, AudioError> {
     let selected = matching.next().ok_or(AudioError::NoDevice)?;
     if matching.next().is_some() {
         return Err(AudioError::Device(
-            "the configured meeting microphone is ambiguous".into(),
+            "the configured microphone is ambiguous".into(),
         ));
     }
     Ok(selected)
@@ -1409,12 +1656,12 @@ fn unique_meeting_input<T>(mut matching: impl Iterator<Item = T>) -> Result<T, A
 
 /// The owner thread: open the device, create the track, run the stream, then drop it.
 fn meeting_mic_owner(
-    device: Option<String>,
+    (device, required_id): (Option<String>, Option<String>),
     path: PathBuf,
     stop_owner: &Arc<AtomicBool>,
     armed: &Arc<AtomicBool>,
     lost: &Arc<AtomicBool>,
-    open_tx: &mpsc::Sender<Result<(crate::adapters::track::Track, u32, usize), AudioError>>,
+    open_tx: &mpsc::Sender<Result<OpenedMeetingMic, AudioError>>,
     on_event: Box<dyn Fn(crate::adapters::track::TrackEvent) + Send + Sync>,
 ) {
     use crate::adapters::track::Track;
@@ -1422,7 +1669,7 @@ fn meeting_mic_owner(
         return;
     }
     let host = cpal::default_host();
-    let selected = match select_meeting_device(&host, device.as_deref()) {
+    let selected = match select_named_input(&host, device.as_deref()) {
         Ok(device) => device,
         Err(error) => {
             let _ = open_tx.send(Err(error));
@@ -1430,6 +1677,11 @@ fn meeting_mic_owner(
         }
     };
     if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
+    let device_id = selected.id().ok().map(|id| id.to_string());
+    if required_id.is_some() && required_id != device_id {
+        let _ = open_tx.send(Err(AudioError::NoDevice));
         return;
     }
     let supported = match selected.default_input_config() {
@@ -1483,6 +1735,16 @@ fn meeting_mic_owner(
     if stop_owner.load(Ordering::Acquire) {
         return;
     }
+    if required_id.is_some()
+        && crate::platform::macos::microphone_permission()
+            != crate::platform::macos::Permission::Granted
+    {
+        let _ = open_tx.send(Err(cancelled_open()));
+        return;
+    }
+    if stop_owner.load(Ordering::Acquire) {
+        return;
+    }
     if let Err(error) = stream.play() {
         let _ = open_tx.send(Err(device_err(&error)));
         return;
@@ -1490,7 +1752,15 @@ fn meeting_mic_owner(
     if stop_owner.load(Ordering::Acquire) {
         return;
     }
-    if open_tx.send(Ok((track, rate, channels))).is_err() {
+    if open_tx
+        .send(Ok(OpenedMeetingMic {
+            track,
+            rate,
+            channels,
+            device_id,
+        }))
+        .is_err()
+    {
         return; // the caller gave up
     }
     // Keep the stream (and the track) alive until the coordinator stops the session.
@@ -1531,7 +1801,9 @@ fn build_meeting_stream(
 ) -> Result<Stream, cpal::Error> {
     let (stop_owner, armed) = gates;
     use crate::adapters::track::host_now_ns;
+    let error_fence = Arc::clone(&stop_owner);
     let error_callback = move |_e: cpal::Error| {
+        error_fence.store(true, Ordering::Release);
         lost.store(true, Ordering::Release);
     };
     // Real-time callback: one host clock read, one lock-free push.
@@ -1585,6 +1857,7 @@ fn build_meeting_stream(
 /// acknowledgment as a live capture, without opening any OS audio device.
 #[cfg(test)]
 pub(crate) struct SyntheticMeetingInput {
+    pub(crate) lost: Arc<AtomicBool>,
     producer: crate::adapters::track::Producer,
     stop_owner: Arc<AtomicBool>,
     armed: Arc<AtomicBool>,
@@ -1623,11 +1896,13 @@ pub(crate) fn synthetic_meeting_mic(
             }
         })
     });
+    let lost = Arc::new(AtomicBool::new(false));
     let mic = MeetingMic {
         stop_owner: Arc::clone(&stop_owner),
         armed: Arc::clone(&armed),
         configured_device: None,
-        lost: Arc::default(),
+        device_id: Some("synthetic-input".into()),
+        lost: Arc::clone(&lost),
         owner: Some(owner),
         owner_done,
         track: Some(track),
@@ -1637,6 +1912,7 @@ pub(crate) fn synthetic_meeting_mic(
     (
         mic,
         SyntheticMeetingInput {
+            lost,
             producer,
             stop_owner,
             armed,
@@ -1647,8 +1923,111 @@ pub(crate) fn synthetic_meeting_mic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn loaned_input_identity_is_not_a_name_or_default_substitute() {
+        assert!(require_same_input("uid-A", Some("uid-A")).is_ok());
+        for changed in [Some("uid-B"), Some(""), None] {
+            assert!(matches!(
+                require_same_input("uid-A", changed),
+                Err(AudioError::NoDevice)
+            ));
+        }
+        assert!(require_same_input("", Some("")).is_err());
+    }
     #[cfg(debug_assertions)]
     use std::sync::Mutex;
+
+    #[test]
+    fn pinned_routes_ignore_system_default_and_do_not_reuse_a_name_after_unplug() {
+        let pair = BackupMicrophone {
+            primary_name: "USB mic".into(),
+            primary_id: "usb-1".into(),
+            backup_name: "Built-in".into(),
+            backup_id: "built-in".into(),
+        };
+        let select = |ids: &[&str]| {
+            pinned_input(
+                ids.iter()
+                    .map(|id| Ok(((*id).to_owned(), (*id).to_owned()))),
+                &pair,
+            )
+        };
+        assert_eq!(
+            select(&["built-in", "other", "usb-1"]).unwrap(),
+            ("usb-1".into(), false)
+        );
+        assert_eq!(
+            select(&["replacement-with-same-label", "built-in"]).unwrap(),
+            ("built-in".into(), true)
+        );
+        assert!(select(&["other"]).is_err());
+        assert!(select(&["usb-1", "usb-1", "built-in"]).is_err());
+        assert!(select(&["built-in", "built-in"]).is_err());
+        assert!(
+            pinned_input(
+                [Ok(("built-in".into(), ())), Err(AudioError::NoDevice)].into_iter(),
+                &pair
+            )
+            .is_err()
+        );
+        // Reconnection changes the result of a *new* resolution, not an existing stream.
+        assert_eq!(
+            select(&["usb-1", "built-in"]).unwrap(),
+            ("usb-1".into(), false)
+        );
+    }
+
+    #[test]
+    fn device_change_invalidates_pinned_capture_and_meeting_loan() {
+        let changed = cpal::ErrorKind::DeviceChanged;
+        assert!(!stream_error_invalidates_route(changed, false, false));
+        assert!(stream_error_invalidates_route(changed, true, false));
+        assert!(stream_error_invalidates_route(changed, false, true));
+        assert!(stream_error_invalidates_route(changed, true, true));
+    }
+
+    #[test]
+    fn meeting_loan_never_consults_an_enabled_backup_pair() {
+        let pair = BackupMicrophone {
+            primary_id: "original".into(),
+            backup_id: "other".into(),
+            primary_name: "Primary".into(),
+            backup_name: "Backup".into(),
+        };
+        for actual in [Some("original"), Some("other"), None] {
+            let opened = capture_input(
+                Some("original"),
+                Some(&pair),
+                || actual.ok_or(AudioError::NoDevice),
+                |uid| Some(uid.to_string()),
+                |_| panic!("a meeting loan must not open a backup"),
+            );
+            if actual == Some("original") {
+                assert!(matches!(opened, Ok(("original", false))));
+            } else {
+                assert!(matches!(opened, Err(AudioError::NoDevice)));
+            }
+        }
+        // The same configured pair is still usable by an independent ordinary dictation.
+        assert!(matches!(
+            capture_input(
+                None,
+                Some(&pair),
+                || panic!("pinned capture must not consult the default"),
+                |_| None,
+                |_| Ok(("other", true))
+            ),
+            Ok(("other", true))
+        ));
+    }
+
+    #[test]
+    fn suspended_or_rewound_clock_expires_the_callback_fence() {
+        assert!(pin_is_fresh(15, 5_014));
+        assert!(!pin_is_fresh(15, 5_015));
+        assert!(!pin_is_fresh(15, 14));
+        assert!(!pin_is_fresh(0, 0));
+    }
 
     // No physical input is opened. The owner closure is deliberately delayed behind a channel
     // so the tests can expire the caller's wait independently of physical closure.
@@ -1876,7 +2255,8 @@ mod tests {
         });
         entered.recv_timeout(Duration::from_secs(3)).unwrap();
         let started = Instant::now();
-        let pcm = finish_converter(&shared, &done, Duration::from_millis(20)).unwrap();
+        let (pcm, drained) = finish_converter(&shared, &done, Duration::from_millis(20)).unwrap();
+        assert!(!drained);
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(pcm, vec![0.25; 1600]);
         assert!(shared.pcm.lock().unwrap().is_none());
@@ -2085,6 +2465,51 @@ mod tests {
         (audio, events)
     }
 
+    /// Runs the debug WAV producer at explicit cumulative frame positions. An ack confirms
+    /// that a complete tick was offered to the real recorder ring. The wall timeout merely
+    /// bounds a broken test; it does not decide how many samples are produced.
+    #[cfg(debug_assertions)]
+    struct WavTicks {
+        ticks: mpsc::Sender<usize>,
+        acks: mpsc::Receiver<usize>,
+    }
+
+    #[cfg(debug_assertions)]
+    impl WavTicks {
+        const WATCHDOG: Duration = Duration::from_secs(10);
+
+        fn start(
+            wav: &Path,
+            cfg: AudioConfig,
+            on_event: Box<dyn Fn(AudioEvent) + Send + Sync>,
+        ) -> (Recorder, Self) {
+            let wav = wav.to_owned();
+            let (ticks, tick_rx) = mpsc::channel::<usize>();
+            let (ack_tx, acks) = mpsc::channel::<usize>();
+            let rec = Recorder::start_inner(
+                cfg,
+                on_event,
+                None,
+                CancelToken::new(),
+                OPEN_TIMEOUT,
+                move |_device, shared, started, open_tx| {
+                    wav_source_with_ticks(&wav, shared, started, open_tx, |_, _, delivered| {
+                        ack_tx.send(delivered).ok()?;
+                        tick_rx.recv_timeout(Self::WATCHDOG).ok()
+                    });
+                },
+            )
+            .unwrap();
+            assert_eq!(acks.recv_timeout(Self::WATCHDOG).unwrap(), 0);
+            (rec, Self { ticks, acks })
+        }
+
+        fn advance(&self, due: usize) {
+            self.ticks.send(due).unwrap();
+            assert_eq!(self.acks.recv_timeout(Self::WATCHDOG).unwrap(), due);
+        }
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     fn wav_device_end_to_end_stereo_48k() {
@@ -2095,13 +2520,26 @@ mod tests {
         write_wav(&wav, 48_000, 2, &stereo);
 
         let spool = dir.join("spool").join("rec.pcm");
-        let (audio, events) = record_wav(&wav, &spool, Duration::from_millis(1500));
-
-        assert!(
-            (1400..=1650).contains(&audio.duration_ms),
-            "duration {} ms",
-            audio.duration_ms
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let (rec, ticks) = WavTicks::start(
+            &wav,
+            AudioConfig {
+                device: None,
+                spool_path: spool.clone(),
+                tap: None,
+            },
+            Box::new(move |event| sink.lock().unwrap().push(event)),
         );
+        // One second from the WAV followed by exactly 500 ms of the source's silence.
+        // Both ticks together fit in the 4-second ring even if the converter is descheduled.
+        ticks.advance(48_000);
+        ticks.advance(72_000);
+        drop(ticks);
+        let audio = rec.stop().unwrap();
+        let events = events.lock().unwrap();
+        assert_eq!(audio.duration_ms, 1_500);
+        assert_eq!(audio.pcm.len(), 24_000);
         assert_eq!(audio.spool_path, spool);
         // The first second holds the tone, the rest is silence.
         let tone_part = &audio.pcm[1600..14_400];
@@ -2133,7 +2571,7 @@ mod tests {
                 }
             })
             .collect();
-        assert!((38..=52).contains(&levels.len()), "{} levels", levels.len());
+        assert_eq!(levels.len(), 45);
         assert!(levels.iter().all(|l| (0.0..=1.0).contains(l)));
         assert!(levels.iter().copied().fold(0.0, f32::max) > 0.5);
         assert!(!events.contains(&AudioEvent::Disconnected));
@@ -2168,26 +2606,45 @@ mod tests {
     fn paused_audio_is_dropped() {
         let dir = temp_dir("pause");
         let wav = dir.join("in.wav");
-        write_wav(&wav, 16_000, 1, &sine(16_000, 440.0, 2.0, 0.6));
-        let rec = Recorder::start(
+        // Exactly representable, distinct markers before, during and after pause. The three
+        // phases are 300 / 600 / 300 ms of samples, regardless of thread scheduling.
+        let before = vec![0.125; 4_800];
+        let excluded = vec![0.5; 9_600];
+        let resumed = vec![-0.25; 4_800];
+        let samples = [before.as_slice(), excluded.as_slice(), resumed.as_slice()].concat();
+        write_wav(&wav, TARGET_RATE, 1, &samples);
+
+        let tapped = Arc::new(Mutex::new(Vec::new()));
+        let tap = Arc::clone(&tapped);
+        let (rec, ticks) = WavTicks::start(
+            &wav,
             AudioConfig {
-                device: Some(format!("wav:{}", wav.display())),
+                device: None,
                 spool_path: dir.join("rec.pcm"),
-                tap: None,
+                tap: Some(Box::new(move |pcm| {
+                    tap.lock().unwrap().extend_from_slice(pcm)
+                })),
             },
             Box::new(|_| {}),
-        )
-        .unwrap();
-        thread::sleep(Duration::from_millis(300));
+        );
+
+        ticks.advance(before.len());
         rec.set_paused(true);
-        thread::sleep(Duration::from_millis(600));
+        ticks.advance(before.len() + excluded.len());
         rec.set_paused(false);
-        thread::sleep(Duration::from_millis(300));
+        ticks.advance(samples.len());
+        // Finish the synthetic source; stop joins the owner and drains the real converter.
+        drop(ticks);
         let audio = rec.stop().unwrap();
+        let expected = [before, resumed].concat();
+        assert_eq!(audio.duration_ms, 600);
+        assert_eq!(audio.pcm.len(), expected.len());
+        assert!(audio.pcm == expected, "paused samples must not enter PCM");
+        let spool = read_spool(&audio.spool_path).unwrap();
+        assert!(spool == expected, "paused samples must not enter spool");
         assert!(
-            (450..=800).contains(&audio.duration_ms),
-            "duration {} ms",
-            audio.duration_ms
+            *tapped.lock().unwrap() == expected,
+            "paused samples must not enter tap"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2311,6 +2768,7 @@ mod tests {
         let path = dir.join("mic.pcm");
         let result = open_meeting_microphone(
             MeetingMicConfig {
+                required_device_id: None,
                 device: None,
                 path: path.clone(),
             },
@@ -2375,6 +2833,7 @@ mod tests {
             stop_owner: Arc::default(),
             armed: Arc::new(AtomicBool::new(true)),
             configured_device: None,
+            device_id: Some("synthetic-input".into()),
             lost: Arc::default(),
             owner: Some(owner),
             owner_done,

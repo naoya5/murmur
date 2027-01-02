@@ -127,6 +127,14 @@ pub struct PlatformRelease {
     pub signature: String,
 }
 
+/// Coarse, monotone milestones. Percentages are emitted at most once per five percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Progress {
+    Downloading(Option<u8>),
+    Verifying,
+    Installing,
+}
+
 /// What the About row and the update banner show, as `UpdateState` in `src/app/updates.tsx`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
@@ -134,12 +142,14 @@ pub enum Status {
     Idle,
     Checking,
     UpToDate,
-    Available(UpdateInfo),
-    Installing(UpdateInfo),
+    Available(Release),
+    Installing(Release, Progress),
+    /// The authenticated update is staged; the running bundle still contains the old version.
+    Ready(Release),
     /// The last attempt failed; the release it failed on, if it got that far.
     Failed {
         error: UpdateError,
-        info: Option<UpdateInfo>,
+        release: Option<Release>,
     },
 }
 
@@ -148,6 +158,7 @@ pub enum Status {
 pub struct State {
     pub status: Status,
     pub dismissed: bool,
+    revision: u64,
 }
 
 impl Default for State {
@@ -155,6 +166,7 @@ impl Default for State {
         State {
             status: Status::Idle,
             dismissed: false,
+            revision: 0,
         }
     }
 }
@@ -162,15 +174,46 @@ impl Default for State {
 impl State {
     /// A check or an install runs: both buttons are disabled and the row spins.
     pub fn busy(&self) -> bool {
-        matches!(self.status, Status::Checking | Status::Installing(_))
+        matches!(
+            self.status,
+            Status::Checking | Status::Installing(..) | Status::Ready(_)
+        )
     }
 
-    /// The release on offer, while there is one.
-    pub fn info(&self) -> Option<&UpdateInfo> {
+    fn release(&self) -> Option<&Release> {
         match &self.status {
-            Status::Available(info) | Status::Installing(info) => Some(info),
-            Status::Failed { info, .. } => info.as_ref(),
+            Status::Available(release)
+            | Status::Ready(release)
+            | Status::Installing(release, _) => Some(release),
+            Status::Failed { release, .. } => release.as_ref(),
             Status::Idle | Status::Checking | Status::UpToDate => None,
+        }
+    }
+
+    pub fn info(&self) -> Option<&UpdateInfo> {
+        self.release().map(|release| &release.info)
+    }
+
+    /// A button is valid only for the precise offer/attempt the user saw.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn dismiss(&mut self, rendered: u64) {
+        if rendered == self.revision && !self.busy() {
+            self.dismissed = true;
+            self.changed();
+        }
+    }
+
+    pub fn progress(&self) -> Option<Progress> {
+        match self.status {
+            Status::Installing(_, progress) => Some(progress),
+            _ => None,
         }
     }
 
@@ -183,22 +226,30 @@ impl State {
         self.info()
     }
 
-    /// A background check found a release: the state moves unless an install is already running.
-    pub fn offer(&mut self, info: UpdateInfo) {
-        if matches!(self.status, Status::Installing(_)) {
+    /// Background results must never change the signed artifact under an in-flight operation,
+    /// resurrect a dismissed offer, replace a newer version, or hide a retryable failure.
+    pub fn offer(&mut self, release: Release) {
+        if self.busy()
+            || self.info().is_some_and(|old| {
+                !matches!(is_newer(&old.version, &release.info.version), Ok(true))
+            })
+        {
             return;
         }
-        self.status = Status::Available(info);
+        self.changed();
+        self.status = Status::Available(release);
         self.dismissed = false;
     }
 
     /// A check was asked for: the previous answer is dropped.
     pub fn begin_check(&mut self) {
+        self.changed();
         self.status = Status::Checking;
     }
 
     /// A check finished: the release found, or that there is none.
-    pub fn checked(&mut self, found: Option<UpdateInfo>) {
+    pub fn checked(&mut self, found: Option<Release>) {
+        self.changed();
         self.status = match found {
             Some(info) => {
                 self.dismissed = false;
@@ -210,20 +261,64 @@ impl State {
 
     /// A check failed. Nothing was found, so the banner has nothing to show.
     pub fn check_failed(&mut self, error: UpdateError) {
-        self.status = Status::Failed { error, info: None };
+        self.changed();
+        self.status = Status::Failed {
+            error,
+            release: None,
+        };
     }
 
-    /// An install was asked for.
-    pub fn begin_install(&mut self) {
-        if let Some(info) = self.info().cloned() {
-            self.status = Status::Installing(info);
+    /// An actionable offer has one complete signed release, shared by the banner and About.
+    /// No second install/retry can start while this token is live.
+    pub fn begin_install(&mut self, rendered: u64) -> Option<(u64, Release)> {
+        if self.busy() || rendered != self.revision {
+            return None;
+        }
+        let release = self.release()?.clone();
+        self.changed();
+        self.status = Status::Installing(release.clone(), Progress::Downloading(None));
+        Some((self.revision, release))
+    }
+
+    pub fn advance(&mut self, attempt: u64, next: Progress) {
+        if self.revision == attempt
+            && let Status::Installing(_, ref mut current) = self.status
+        {
+            *current = (*current).max(next);
         }
     }
 
-    /// An install failed, on the release it was installing.
-    pub fn install_failed(&mut self, error: UpdateError) {
-        let info = self.info().cloned();
-        self.status = Status::Failed { error, info };
+    pub fn prepared(&mut self, attempt: u64) {
+        if self.revision == attempt
+            && let Status::Installing(release, _) = &self.status
+        {
+            self.status = Status::Ready(release.clone());
+            self.changed();
+        }
+    }
+
+    /// A ready artifact may be explicitly discarded until the user commits to Quit.
+    pub fn cancel_preparation(&mut self, rendered: u64, discard: impl FnOnce(&str) -> bool) {
+        if self.revision == rendered
+            && let Status::Ready(release) = &self.status
+            && discard(&release.info.version)
+        {
+            self.status = Status::Available(release.clone());
+            self.changed();
+        }
+    }
+
+    /// Retain exactly what failed, including its signature, for an explicit retry.
+    pub fn install_failed(&mut self, attempt: u64, error: UpdateError) {
+        if self.revision == attempt
+            && let Status::Installing(release, _) = &self.status
+        {
+            self.status = Status::Failed {
+                error,
+                release: Some(release.clone()),
+            };
+            self.changed();
+        }
     }
 }
 
@@ -310,6 +405,11 @@ fn client() -> Result<reqwest::Client, UpdateError> {
         .map_err(|error| UpdateError::Check(format!("no HTTP client: {error}")))
 }
 
+#[cfg(test)]
+fn local_fixture_client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
 /// Checks the endpoint once. `None` means this build is current.
 pub async fn check(endpoint: &str, current: &str) -> Result<Option<Release>, UpdateError> {
     let client = client()?;
@@ -357,12 +457,13 @@ pub fn check_now() -> Result<Option<Release>, UpdateError> {
     }
 }
 
-/// Downloads, verifies and installs `release`, then starts the new build. Returns the bundle that
-/// was replaced. Runs from a blocking thread.
-pub fn install_now(release: &Release) -> Result<PathBuf, UpdateError> {
+/// Downloads, verifies and installs `release`, then queues a restart after the old instance
+/// has finished shutting down. Runs from a blocking thread.
+pub fn install_now(release: &Release, progress: impl Fn(Progress)) -> Result<PathBuf, UpdateError> {
     let runtime = blocking_runtime().map_err(UpdateError::Install)?;
-    match runtime.block_on(async { tokio::time::timeout(DOWNLOAD_TIMEOUT, install(release)).await })
-    {
+    match runtime.block_on(async {
+        tokio::time::timeout(DOWNLOAD_TIMEOUT, install(release, &progress)).await
+    }) {
         Ok(result) => result,
         Err(_) => Err(UpdateError::Install(
             "the download did not finish in time".to_owned(),
@@ -378,48 +479,143 @@ fn blocking_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|error| format!("no async runtime: {error}"))
 }
 
-/// Downloads the artifact, verifies it, unpacks it and puts it where the running bundle is.
-pub async fn install(release: &Release) -> Result<PathBuf, UpdateError> {
+/// Downloads and authenticates the artifact, queues it for application at orderly shutdown.
+async fn install(release: &Release, progress: &impl Fn(Progress)) -> Result<PathBuf, UpdateError> {
     let bundle = current_bundle().ok_or_else(|| UpdateError::Install(NOT_BUNDLED.to_owned()))?;
-    let work = work_dir()?;
+    let original = bundle_identity(&bundle)?;
     let client = client().map_err(|error| match error {
         UpdateError::Check(message) => UpdateError::Install(message),
         other => other,
     })?;
     let artifact =
-        match tokio::time::timeout(DOWNLOAD_TIMEOUT, download(&client, &release.url)).await {
+        match tokio::time::timeout(DOWNLOAD_TIMEOUT, download(&client, &release.url, progress))
+            .await
+        {
             Ok(result) => result?,
             Err(_) => {
-                let _ = std::fs::remove_dir_all(&work);
                 return Err(UpdateError::Install(
                     "the download did not finish in time".to_owned(),
                 ));
             }
         };
     // Nothing is written anywhere until the signature over exactly these bytes is good.
+    progress(Progress::Verifying);
     verify_signature(PUBLIC_KEY, &release.signature, &artifact)?;
-    let archive = work.join("Murmur.app.tar.gz");
-    std::fs::write(&archive, &artifact).map_err(|error| {
-        UpdateError::Install(format!("the download could not be saved: {error}"))
-    })?;
+    progress(Progress::Installing);
+    let staged = PendingUpdate::stage(release, &artifact, bundle.clone(), original)?;
     drop(artifact);
-    let outcome = place(&archive, &work, &bundle);
-    let _ = std::fs::remove_dir_all(&work);
-    outcome?;
-    relaunch(&bundle)?;
+    let mut pending = PENDING_RESTART
+        .lock()
+        .map_err(|_| UpdateError::Install("the update restart is unavailable".to_owned()))?;
+    pending.stage(staged)?;
     Ok(bundle)
 }
 
-/// Unpacks the archive and swaps the bundle in one step, so the cleanup is the caller's.
-fn place(archive: &Path, work: &Path, bundle: &Path) -> Result<(), UpdateError> {
+/// Unpack and copy the authenticated archive before entering the short restart commit gate.
+#[cfg(test)]
+fn prepare(
+    archive: &Path,
+    work: &Path,
+    bundle: &Path,
+    original: BundleIdentity,
+    version: &str,
+) -> Result<PreparedSwap, UpdateError> {
     extract(archive, work)?;
+    prepare_extracted(work, bundle, original, version)
+}
+
+fn prepare_extracted(
+    work: &Path,
+    bundle: &Path,
+    original: BundleIdentity,
+    version: &str,
+) -> Result<PreparedSwap, UpdateError> {
     let staged = find_app(work)?;
-    swap(&staged, bundle)
+    let prepared = prepare_swap(&staged, bundle, original)?;
+    // Validate the exact copied app that will be exchanged, not merely the archive's
+    // signature: a legitimate signature alone does not bind metadata in latest.json.
+    verify_candidate(&prepared.backup.path().join("Murmur.app"), version)?;
+    Ok(prepared)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_candidate(bundle: &Path, version: &str) -> Result<(), UpdateError> {
+    use std::os::unix::fs::PermissionsExt;
+    let contents = bundle.join("Contents");
+    let macos = contents.join("MacOS");
+    for dir in [bundle, contents.as_path(), macos.as_path()] {
+        if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+            return Err(UpdateError::Install(
+                "the signed bundle has an invalid directory".to_owned(),
+            ));
+        }
+    }
+    let plist = contents.join("Info.plist");
+    let executable = macos.join("murmur-app");
+    if !std::fs::symlink_metadata(&plist).is_ok_and(|meta| meta.is_file())
+        || !std::fs::symlink_metadata(&executable)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    {
+        return Err(UpdateError::Install(
+            "the signed bundle is missing its expected executable or Info.plist".to_owned(),
+        ));
+    }
+    let work = PrivateDir::create(&std::env::temp_dir(), "murmur-info.XXXXXX")?;
+    for (key, expected) in [
+        ("CFBundleIdentifier", murmur_runtime::app::BUNDLE_ID),
+        ("CFBundleShortVersionString", version),
+        ("CFBundleExecutable", "murmur-app"),
+        ("CFBundlePackageType", "APPL"),
+    ] {
+        let output = work.path().join(key);
+        let file = std::fs::File::create(&output).map_err(|error| {
+            UpdateError::Install(format!("cannot read bundle metadata: {error}"))
+        })?;
+        let mut command = std::process::Command::new("/usr/bin/plutil");
+        command
+            .args(["-extract", key, "raw", "-expect", "string", "-n", "-o", "-"])
+            .arg(&plist)
+            .stdout(file)
+            .stderr(std::process::Stdio::null());
+        run_with_timeout(&mut command, Duration::from_secs(10)).map_err(|error| {
+            UpdateError::Install(format!("the signed bundle lacks valid {key}: {error}"))
+        })?;
+        if std::fs::read(&output)
+            .map_err(|error| UpdateError::Install(format!("cannot read {key}: {error}")))?
+            != expected.as_bytes()
+        {
+            return Err(UpdateError::Install(format!(
+                "the signed bundle's {key} does not match the release"
+            )));
+        }
+    }
+    let mut command = std::process::Command::new("/usr/bin/codesign");
+    command
+        .args(["--verify", "--deep", "--strict"])
+        .arg(bundle)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    run_with_timeout(&mut command, STEP_TIMEOUT).map_err(|error| {
+        UpdateError::Install(format!(
+            "the copied bundle failed macOS code signature verification: {error}"
+        ))
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_candidate(_bundle: &Path, _version: &str) -> Result<(), UpdateError> {
+    Err(UpdateError::Install(
+        "self-update is available on macOS only".to_owned(),
+    ))
 }
 
 /// Fetches the artifact bytes, refusing anything larger than [`MAX_ARTIFACT_BYTES`].
-async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, UpdateError> {
-    let response = client
+async fn download(
+    client: &reqwest::Client,
+    url: &str,
+    progress: &impl Fn(Progress),
+) -> Result<Vec<u8>, UpdateError> {
+    let mut response = client
         .get(url)
         .send()
         .await
@@ -438,42 +634,90 @@ async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, Update
             "the artifact is larger than an update should be".to_owned(),
         ));
     }
-    let bytes = response
-        .bytes()
+    let length = response.content_length().filter(|&length| length > 0);
+    let mut bytes = Vec::new();
+    let mut last_bucket = 0;
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| UpdateError::Install(error.to_string()))?;
-    if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
-        return Err(UpdateError::Install(
-            "the artifact is larger than an update should be".to_owned(),
-        ));
+        .map_err(|error| UpdateError::Install(error.to_string()))?
+    {
+        let received = (bytes.len() as u64).saturating_add(chunk.len() as u64);
+        if received > MAX_ARTIFACT_BYTES {
+            return Err(UpdateError::Install(
+                "the artifact is larger than an update should be".to_owned(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+        if let Some(total) = length {
+            let bucket = ((received * 20 / total).min(20)) as u8;
+            if bucket > last_bucket {
+                progress(Progress::Downloading(Some(bucket * 5)));
+                last_bucket = bucket;
+            }
+        }
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
-/// A scratch folder for this run's archive and the unpacked bundle.
-fn work_dir() -> Result<PathBuf, UpdateError> {
-    let dir = std::env::temp_dir().join(format!("murmur-update-{}", std::process::id()));
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|error| {
-            UpdateError::Install(format!("the scratch folder is busy: {error}"))
+/// Atomically create private update folders and remove only the folders this process made.
+struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    #[cfg(unix)]
+    fn create(parent: &Path, name: &str) -> Result<Self, UpdateError> {
+        use std::ffi::{CStr, CString, OsStr};
+        use std::os::unix::ffi::OsStrExt;
+        let template = CString::new(parent.join(name).as_os_str().as_bytes()).map_err(|error| {
+            UpdateError::Install(format!("cannot name the update folder: {error}"))
         })?;
+        let mut bytes = template.into_bytes_with_nul();
+        // SAFETY: mkdtemp accepts a writable NUL-terminated template ending in six Xs
+        // and creates its mode-0700 directory atomically.
+        let path = unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) };
+        if path.is_null() {
+            return Err(UpdateError::Install(format!(
+                "no private update folder: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: mkdtemp returned the initialized template in the live bytes buffer.
+        let name = unsafe { CStr::from_ptr(path) }.to_bytes();
+        Ok(Self(PathBuf::from(OsStr::from_bytes(name))))
     }
-    std::fs::create_dir_all(&dir)
-        .map_err(|error| UpdateError::Install(format!("no scratch folder: {error}")))?;
-    Ok(dir)
+
+    #[cfg(not(unix))]
+    fn create(_parent: &Path, _name: &str) -> Result<Self, UpdateError> {
+        Err(UpdateError::Install(
+            "self-update is available on macOS only".to_owned(),
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            tracing::warn!(%error, "could not clean an update staging folder");
+        }
+    }
 }
 
 /// Unpacks the artifact into `work`: a `.app` bundle tarred by `scripts/bundle-macos.sh
 /// --updater-tarball`.
+#[cfg(test)]
 fn extract(archive: &Path, work: &Path) -> Result<(), UpdateError> {
-    let mut command = std::process::Command::new("tar");
+    let mut command = std::process::Command::new("/usr/bin/tar");
     command
         .arg("-xzf")
         .arg(archive)
         .arg("-C")
         .arg(work)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::null());
     run_with_timeout(&mut command, STEP_TIMEOUT)
         .map_err(|error| UpdateError::Install(format!("the archive did not unpack: {error}")))
 }
@@ -483,57 +727,147 @@ fn find_app(dir: &Path) -> Result<PathBuf, UpdateError> {
     let entries = std::fs::read_dir(dir).map_err(|error| {
         UpdateError::Install(format!("the unpacked folder is unreadable: {error}"))
     })?;
-    for entry in entries.flatten() {
+    let mut found = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            UpdateError::Install(format!("cannot read the staged bundle: {error}"))
+        })?;
         let path = entry.path();
-        let is_app = path.extension().and_then(|extension| extension.to_str()) == Some("app");
-        if is_app && path.is_dir() {
-            return Ok(path);
+        if path.extension().and_then(|extension| extension.to_str()) == Some("app") {
+            let file_type = entry.file_type().map_err(|error| {
+                UpdateError::Install(format!("cannot inspect the staged bundle: {error}"))
+            })?;
+            if !file_type.is_dir() || found.is_some() {
+                return Err(UpdateError::Install(
+                    "the archive must contain one real .app bundle".to_owned(),
+                ));
+            }
+            found = Some(path);
         }
     }
+    found.ok_or_else(|| UpdateError::Install("the archive holds no .app bundle".to_owned()))
+}
+
+/// Identity of the installed bundle when the download started.
+type BundleIdentity = (u64, u64);
+
+#[cfg(unix)]
+fn bundle_identity(path: &Path) -> Result<BundleIdentity, UpdateError> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        UpdateError::Install(format!("the installed bundle is unavailable: {error}"))
+    })?;
+    if !metadata.is_dir() {
+        return Err(UpdateError::Install(
+            "the installed bundle is not a regular directory".to_owned(),
+        ));
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn bundle_identity(_path: &Path) -> Result<BundleIdentity, UpdateError> {
     Err(UpdateError::Install(
-        "the archive holds no .app bundle".to_owned(),
+        "self-update is available on macOS only".to_owned(),
     ))
 }
 
-/// Replaces `target` with `staged`. The new bundle is copied next to the old one first, so the
-/// rename that swaps them stays on one volume; the running process keeps its mapped executable.
-fn swap(staged: &Path, target: &Path) -> Result<(), UpdateError> {
+/// A copied bundle ready for the brief, atomic exchange. Before commit this owns only the new
+/// copy; after a successful exchange the returned guard owns the old copy.
+struct PreparedSwap {
+    backup: PrivateDir,
+    target: PathBuf,
+    original: BundleIdentity,
+}
+
+impl PreparedSwap {
+    fn commit(self) -> Result<PrivateDir, UpdateError> {
+        self.commit_with(exchange)
+    }
+
+    fn commit_with(
+        self,
+        exchange: impl FnOnce(&Path, &Path) -> Result<(), UpdateError>,
+    ) -> Result<PrivateDir, UpdateError> {
+        if bundle_identity(&self.target)? != self.original {
+            return Err(UpdateError::Install(
+                "the installed bundle changed during the update; restart and try again".to_owned(),
+            ));
+        }
+        let next = self.backup.path().join("Murmur.app");
+        let prepared_identity = bundle_identity(&next)?;
+        exchange(&next, &self.target)?;
+        // An independent installer could replace the destination between our identity check
+        // and rename. Never delete the exchanged directory until its identity is confirmed.
+        if bundle_identity(&next).ok() != Some(self.original)
+            || bundle_identity(&self.target).ok() != Some(prepared_identity)
+        {
+            let recovery = self.backup.path().display().to_string();
+            std::mem::forget(self.backup);
+            return Err(UpdateError::Install(format!(
+                "the installed bundle changed during the exchange; both directories were left in place. Check the installed app and retained folder {recovery} manually"
+            )));
+        }
+        Ok(self.backup)
+    }
+}
+
+/// Copy next to the target before revalidating and atomically exchanging the directories. No
+/// deletion, partial move, or destructive copy fallback on failure.
+fn prepare_swap(
+    staged: &Path,
+    target: &Path,
+    original: BundleIdentity,
+) -> Result<PreparedSwap, UpdateError> {
     let parent = target.parent().ok_or_else(|| {
         UpdateError::Install("the running bundle has no folder to sit in".to_owned())
     })?;
-    let next = parent.join(format!(".Murmur.update.{}", std::process::id()));
-    if next.exists() {
-        std::fs::remove_dir_all(&next)
-            .map_err(|error| UpdateError::Install(format!("the staged bundle is busy: {error}")))?;
+    let backup = PrivateDir::create(parent, ".Murmur.update.XXXXXX")?;
+    copy_tree(staged, &backup.path().join("Murmur.app"))?;
+    Ok(PreparedSwap {
+        backup,
+        target: target.to_path_buf(),
+        original,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn exchange(from: &Path, to: &Path) -> Result<(), UpdateError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let path = |value: &Path| {
+        CString::new(value.as_os_str().as_bytes())
+            .map_err(|error| UpdateError::Install(format!("invalid bundle path: {error}")))
+    };
+    let from = path(from)?;
+    let to = path(to)?;
+    // SAFETY: both arguments are live, immutable NUL-terminated paths. RENAME_SWAP
+    // exchanges both existing directories atomically on supported volumes.
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
+    if result != 0 {
+        return Err(UpdateError::Install(format!(
+            "the bundles could not be exchanged safely: {}; install manually",
+            std::io::Error::last_os_error()
+        )));
     }
-    copy_tree(staged, &next)?;
-    if target.exists() {
-        std::fs::remove_dir_all(target).map_err(|error| {
-            UpdateError::Install(format!("the old bundle could not be removed: {error}"))
-        })?;
-    }
-    match std::fs::rename(&next, target) {
-        Ok(()) => Ok(()),
-        // A rename across volumes is the one failure worth a second way in: copy the staged
-        // bundle to the path instead, so a user whose app folder is another volume still updates.
-        Err(error) => {
-            copy_tree(&next, target).map_err(|_| {
-                UpdateError::Install(format!("the new bundle could not be moved in: {error}"))
-            })?;
-            let _ = std::fs::remove_dir_all(&next);
-            Ok(())
-        }
-    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exchange(_from: &Path, _to: &Path) -> Result<(), UpdateError> {
+    Err(UpdateError::Install(
+        "self-update is available on macOS only".to_owned(),
+    ))
 }
 
 /// Copies a folder, keeping its permissions and extended attributes (`ditto` on macOS).
 fn copy_tree(from: &Path, to: &Path) -> Result<(), UpdateError> {
-    let mut command = std::process::Command::new("ditto");
+    let mut command = std::process::Command::new("/usr/bin/ditto");
     command
         .arg(from)
         .arg(to)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::null());
     run_with_timeout(&mut command, STEP_TIMEOUT).map_err(|error| {
         UpdateError::Install(format!("the new bundle could not be copied: {error}"))
     })
@@ -559,19 +893,256 @@ pub fn current_bundle() -> Option<PathBuf> {
     bundle_of(&std::env::current_exe().ok()?)
 }
 
-/// Starts the bundle that was just installed, as a separate process, then leaves it to the caller
-/// to quit this one. `open -n` asks LaunchServices for a fresh instance.
+/// Ready owns only the authenticated archive as an unlinked file. A prepared .app must never
+/// replace the old app or sit beside it while recording and inference helpers may still run.
+struct PendingUpdate {
+    archive: std::fs::File,
+    signature: String,
+    version: String,
+    bundle: PathBuf,
+    original: BundleIdentity,
+}
+
+impl PendingUpdate {
+    fn stage(
+        release: &Release,
+        bytes: &[u8],
+        bundle: PathBuf,
+        original: BundleIdentity,
+    ) -> Result<Self, UpdateError> {
+        use std::io::Write;
+        let work = PrivateDir::create(&std::env::temp_dir(), "murmur-stage.XXXXXX")?;
+        let name = work.path().join("archive");
+        let mut archive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&name)
+            .map_err(|error| UpdateError::Install(format!("cannot stage update: {error}")))?;
+        // Remove its name BEFORE writing authenticated bytes. Process exit releases the last
+        // descriptor, including forced quit. No long-lived on-disk candidate is trusted.
+        std::fs::remove_file(&name).map_err(|error| {
+            UpdateError::Install(format!("cannot make update staging private: {error}"))
+        })?;
+        archive
+            .write_all(bytes)
+            .map_err(|error| UpdateError::Install(format!("cannot stage update: {error}")))?;
+        let pending = Self {
+            archive,
+            signature: release.signature.clone(),
+            version: release.info.version.clone(),
+            bundle,
+            original,
+        };
+        pending.extract_verified(work.path())?;
+        verify_candidate(&find_app(work.path())?, &pending.version)?;
+        Ok(pending)
+    }
+
+    fn extract_verified(&self, work: &Path) -> Result<(), UpdateError> {
+        use std::io::{Read, Seek, SeekFrom};
+        let error = |error| UpdateError::Install(format!("cannot read staged update: {error}"));
+        let mut archive = self.archive.try_clone().map_err(error)?;
+        archive.seek(SeekFrom::Start(0)).map_err(error)?;
+        let mut bytes = Vec::new();
+        (&mut archive)
+            .take(MAX_ARTIFACT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(error)?;
+        if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
+            return Err(UpdateError::Install(
+                "staged update is too large".to_owned(),
+            ));
+        }
+        verify_signature(PUBLIC_KEY, &self.signature, &bytes)?;
+        // Tar receives only the anonymous descriptor just verified, not a mutable file path.
+        drop(bytes);
+        archive.seek(SeekFrom::Start(0)).map_err(error)?;
+        let mut command = std::process::Command::new("/usr/bin/tar");
+        command
+            .args(["-xzf", "-", "-C"])
+            .arg(work)
+            .stdin(archive)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        run_with_timeout(&mut command, STEP_TIMEOUT)
+            .map_err(|error| UpdateError::Install(format!("the archive did not unpack: {error}")))
+    }
+
+    fn apply(self) -> Result<Restart, UpdateError> {
+        if bundle_identity(&self.bundle)? != self.original {
+            return Err(UpdateError::Install(
+                "the installed bundle changed while the update was ready".to_owned(),
+            ));
+        }
+        let work = PrivateDir::create(&std::env::temp_dir(), "murmur-apply.XXXXXX")?;
+        self.extract_verified(work.path())?;
+        let prepared = prepare_extracted(work.path(), &self.bundle, self.original, &self.version)?;
+        let backup = prepared.commit()?;
+        Ok(Restart {
+            bundle: self.bundle,
+            backup,
+        })
+    }
+}
+
+/// A completed swap whose new app may start only after the old single-instance lock is released.
+struct Restart {
+    bundle: PathBuf,
+    backup: PrivateDir,
+}
+
+struct RestartGate {
+    closed: bool,
+    explicit_consent: bool,
+    restart: Option<PendingUpdate>,
+}
+
+impl RestartGate {
+    fn stage(&mut self, staged: PendingUpdate) -> Result<(), UpdateError> {
+        if self.closed {
+            return Err(UpdateError::Install(
+                "Murmur is quitting; the update was not installed".to_owned(),
+            ));
+        }
+        if self.restart.is_some() {
+            return Err(UpdateError::Install(
+                "an update is already ready; restart Murmur".to_owned(),
+            ));
+        }
+        self.restart = Some(staged);
+        Ok(())
+    }
+
+    fn explicit_quit(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            self.explicit_consent = self.restart.is_some();
+        }
+    }
+
+    fn cancel(&mut self, version: &str) -> Option<PendingUpdate> {
+        if !self.closed
+            && self
+                .restart
+                .as_ref()
+                .is_some_and(|pending| pending.version == version)
+        {
+            self.restart.take()
+        } else {
+            None
+        }
+    }
+
+    fn finish(&mut self) -> (Option<PendingUpdate>, bool) {
+        self.closed = true;
+        (self.restart.take(), self.explicit_consent)
+    }
+}
+
+static PENDING_RESTART: std::sync::Mutex<RestartGate> = std::sync::Mutex::new(RestartGate {
+    closed: false,
+    explicit_consent: false,
+    restart: None,
+});
+
+/// Only an explicit tray Quit while the candidate is Ready consents to apply/relaunch.
+pub(crate) fn request_explicit_quit() {
+    if let Ok(mut gate) = PENDING_RESTART.lock() {
+        gate.explicit_quit();
+    }
+}
+
+/// Cancel exactly the Ready release while the UI is still running. Dropping the anonymous
+/// archive closes its descriptor outside the gate.
+pub(crate) fn cancel_prepared(version: &str) -> bool {
+    let cancelled = PENDING_RESTART
+        .lock()
+        .ok()
+        .and_then(|mut gate| gate.cancel(version));
+    cancelled.is_some()
+}
+
+/// Called after any Rune loop exit, including OS shutdown. Non-explicit exits discard Ready.
+pub(crate) fn close_restart_gate() {
+    if let Ok(mut gate) = PENDING_RESTART.lock() {
+        gate.closed = true;
+    }
+}
+
+pub(crate) fn finish_restart(instance: Option<crate::single_instance::Instance>) {
+    let restart = PENDING_RESTART.lock().ok().and_then(|mut pending| {
+        let (item, consent) = pending.finish();
+        if consent { item } else { None }
+    });
+    let applied = match restart {
+        Some(pending) if instance.is_some() => pending.apply().map(Some),
+        Some(_) => Err(UpdateError::Install(
+            "cannot apply an update without the instance lock".to_owned(),
+        )),
+        None => Ok(None),
+    };
+    match applied {
+        Ok(restart) => {
+            if !finish_restart_with(instance, restart, relaunch) {
+                show_restart_alert(true);
+            }
+        }
+        Err(error) => {
+            tracing::error!(%error, "Murmur update could not be applied; reopen manually");
+            drop(instance);
+            show_restart_alert(false);
+        }
+    }
+}
+
+fn show_restart_alert(applied: bool) {
+    // The UI loop has ended; use static scripts without untrusted interpolation.
+    let script = if applied {
+        "display alert \"Murmur update installed / 更新をインストールしました\" message \"Murmur could not reopen automatically. Please open Murmur manually.\n自動再起動できませんでした。Murmurを手動で開いてください。\" giving up after 30"
+    } else {
+        "display alert \"Murmur update not applied / 更新を適用できませんでした\" message \"Please reopen Murmur and retry the update, or install manually.\nMurmurを開き直して再試行するか、手動でインストールしてください。\" giving up after 30"
+    };
+    let mut alert = std::process::Command::new("/usr/bin/osascript");
+    alert
+        .args(["-e", script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = run_with_timeout(&mut alert, Duration::from_secs(35));
+}
+
+fn finish_restart_with(
+    instance: Option<crate::single_instance::Instance>,
+    restart: Option<Restart>,
+    open: impl FnOnce(&Path) -> Result<(), UpdateError>,
+) -> bool {
+    drop(instance);
+    if let Some(restart) = restart {
+        let result = open(&restart.bundle);
+        if let Err(error) = result {
+            // LaunchServices did not confirm the open request. Keep the known good prior bundle;
+            // do not swap again while a new process might already have started.
+            tracing::error!(%error, backup = %restart.backup.path().display(), "Murmur updated; reopen the app manually");
+            std::mem::forget(restart.backup);
+            return false;
+        }
+        // Success means LaunchServices accepted the open request, not that the new process
+        // completed initialization. The old process is already shut down and its lock is free.
+    }
+    true
+}
+
+/// Starts a fresh instance of the installed bundle and checks the open request's exit status.
 fn relaunch(bundle: &Path) -> Result<(), UpdateError> {
-    std::process::Command::new("open")
+    let mut command = std::process::Command::new("/usr/bin/open");
+    command
         .arg("-n")
         .arg(bundle)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_child| ())
-        .map_err(|error| {
-            UpdateError::Install(format!("the new build could not be started: {error}"))
-        })
+        .stderr(std::process::Stdio::null());
+    run_with_timeout(&mut command, Duration::from_secs(20)).map_err(|error| {
+        UpdateError::Install(format!("the new build could not be started: {error}"))
+    })
 }
 
 /// Runs `command` to completion, killing it after `timeout` (G5: no wait without a bound).
@@ -597,7 +1168,7 @@ fn run_with_timeout(command: &mut std::process::Command, timeout: Duration) -> R
 /// Checks at start and every six hours, but only while `enabled` says so. Never blocks the caller;
 /// a failure is logged and retried on the next round.
 pub fn schedule(
-    on_available: impl Fn(UpdateInfo) + Send + Sync + 'static,
+    on_available: impl Fn(Release) + Send + Sync + 'static,
     enabled: impl Fn() -> bool + Send + Sync + 'static,
 ) {
     murmur_runtime::task::spawn(async move {
@@ -605,7 +1176,7 @@ pub fn schedule(
         loop {
             if enabled() {
                 match check(ENDPOINT, current_version()).await {
-                    Ok(Some(release)) => on_available(release.info),
+                    Ok(Some(release)) => on_available(release),
                     Ok(None) => {}
                     Err(error) => tracing::info!(%error, "update check failed; retrying later"),
                 }

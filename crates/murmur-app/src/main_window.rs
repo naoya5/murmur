@@ -18,10 +18,11 @@
 //! The window is a plain `AppSpec` window in the pill's ember palette. Murmur pins it to the dark
 //! appearance, so there is one set of tokens and `Cx::system_dark` is not consulted.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use murmur_core::settings::Settings;
+use murmur_core::settings::{DictionaryEntry, Settings};
 use murmur_runtime::app::App;
 use murmur_runtime::host::{Host, RuntimeHost};
 use murmur_runtime::platform::macos::{self, PrivacyPane};
@@ -31,12 +32,16 @@ use rune::{AppHandle, Cx, El, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::i18n::Strings;
+use crate::meeting_edge::Command as EdgeCommand;
 use crate::theme::{Tokens, geometry, radius, space, text as type_};
 use crate::ui::{self, Confirm, Toast};
 use crate::updater;
+
+mod history_reformat;
 use crate::views::{
     self, Snapshot, dictionary, history, home, meetings, models, onboarding, settings,
 };
+use murmur_runtime::meetings::ControlStamp;
 
 /// The window's size in points: room for the sidebar and a content panel.
 pub const SIZE: (f32, f32) = (980.0, 660.0);
@@ -95,6 +100,15 @@ pub struct ConfirmRequest {
     pub action: ConfirmAction,
 }
 
+/// Commands requiring a foreground, keyboard-accessible decision, never a second
+/// click in the edge panel. No audio device is opened by presenting the sheet.
+#[derive(Clone, Copy)]
+enum EdgeSheet {
+    Mic,
+    Both,
+    Stop,
+}
+
 /// What a confirmed sheet does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmAction {
@@ -115,12 +129,22 @@ pub enum ConfirmAction {
     /// End only the recording for which the sheet was opened.
     StopMeeting(murmur_core::meetings::Generation),
     ResumeMeeting(String, u64),
+    ResumeEdgeMic(ControlStamp),
+    ResumeEdgeMeeting(ControlStamp),
     /// Delete one recording and the audio kept for it.
     DeleteMeeting(String),
+    DeleteImport(murmur_runtime::adapters::store::ImportId, u64, u64, u64),
+    RemoveMeetingTurns(String, u32, Vec<murmur_core::meetings::TurnId>),
     /// Turn the Meetings experiment off after the sheet named the outcome.
     DisableMeetings,
     EnrollHaasVoice,
     ForgetHaasVoice,
+}
+
+struct SaveJob {
+    run: Box<dyn FnOnce() -> Result<Settings, ApplyError> + Send>,
+    permit: settings_apply::PendingWrite,
+    meeting_privacy: bool,
 }
 
 /// The main window's state.
@@ -134,14 +158,22 @@ pub struct Main {
     tab: Tab,
     /// The settings last published by the runtime.
     settings: Settings,
+    queued_saves: VecDeque<SaveJob>,
+    save_active: bool,
+    pub(crate) meeting_privacy_saving: bool,
     /// The strings for `settings.ui_language`, resolved once per settings change.
     strings: &'static Strings,
     snapshot: Option<Snapshot>,
     /// The history screen's own state: its search field, its page and its expanded rows.
     pub history: history::State,
     pub(crate) quick_history: views::quick_history::Picker,
+    pub(crate) annotation_review: Option<views::annotation_review::Draft>,
+    development_prompt: Option<views::development_prompt::Draft>,
+    closed_prompt_edit: rune::TextEdit,
     main_window_focused: bool,
     pub library: meetings::Library,
+    pub(crate) imports: meetings::Imports,
+    pub(crate) pending_meeting_removal: bool,
     pub(crate) active_meeting: meetings::Active,
     /// The dictionary screen's draft entry.
     pub dictionary: dictionary::State,
@@ -155,8 +187,6 @@ pub struct Main {
     pub home_hover: Option<usize>,
     /// The updater's status and the release on offer (the banner and the About tab read it).
     pub updates: updater::State,
-    /// The release the last check found, with the artifact `install_update` needs.
-    release: Option<updater::Release>,
     /// The toast stack, newest last.
     toasts: Vec<Toast>,
     /// The sheet that is up, if any.
@@ -217,11 +247,19 @@ impl Main {
             tab: Tab::Home,
             strings: crate::i18n::for_ui_language(settings.ui_language),
             settings,
+            queued_saves: VecDeque::new(),
+            save_active: false,
+            meeting_privacy_saving: false,
             snapshot: None,
             history: history::State::default(),
             quick_history: Default::default(),
+            annotation_review: None,
+            development_prompt: None,
+            closed_prompt_edit: Default::default(),
             main_window_focused: false,
             library: meetings::Library::default(),
+            imports: meetings::Imports::default(),
+            pending_meeting_removal: false,
             active_meeting: Default::default(),
             dictionary: dictionary::State::default(),
             models: models::State::default(),
@@ -229,7 +267,6 @@ impl Main {
             onboarding: onboarding::State::default(),
             home_hover: None,
             updates: updater::State::default(),
-            release: None,
             toasts: Vec::new(),
             confirm: None,
             pending_haas_clip: None,
@@ -255,6 +292,15 @@ impl Main {
     /// The settings the runtime last published.
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// A setup preview is not a grant. Read the runtime publication, not an optimistic checkbox.
+    pub(crate) fn agent_reads_allowed(&self) -> bool {
+        !self.meeting_privacy_saving
+            && self.services.as_ref().is_some_and(|s| {
+                let current = s.settings();
+                current.meetings_enabled && current.meetings_agent_access
+            })
     }
 
     /// What the last read found.
@@ -292,6 +338,71 @@ impl Main {
         self.handle.clone()
     }
 
+    pub(crate) fn mode_shortcut_unavailable(&self, id: u64, key: &str) -> bool {
+        self.services
+            .as_ref()
+            .and_then(|s| s.hotkeys())
+            .is_none_or(|keys| keys.mode_unavailable(id, key))
+    }
+
+    /// The mode editor has its own compare-and-apply transaction. Update only its field
+    /// in this window, so a late response never overwrites another control's pending edit.
+    pub(crate) fn write_mode_change(
+        &mut self,
+        expected: murmur_core::settings::DictationModes,
+        change: settings_apply::ModeChange,
+        done: impl FnOnce(&mut Main, bool) + Send + 'static,
+    ) {
+        let Some(services) = self.services.clone() else {
+            done(self, false);
+            return;
+        };
+        self.run_settings(
+            move || {
+                let result = settings_apply::edit_dictation_modes(&services, &expected, change);
+                (services, result)
+            },
+            move |main, (services, result)| {
+                main.settings
+                    .dictation_modes
+                    .clone_from(&services.settings().dictation_modes);
+                if let Err(error) = &result {
+                    use settings_apply::ModeSaveError;
+                    let words = main.t().modes();
+                    let error = match error {
+                        ModeSaveError::Changed => words.changed,
+                        ModeSaveError::Shortcut => words.shortcut_error,
+                        ModeSaveError::Invalid => main.t().settings.apply_invalid,
+                        ModeSaveError::Apply(_) => main.t().settings.apply_save,
+                    };
+                    main.toast(error);
+                }
+                done(main, result.is_ok());
+            },
+        );
+    }
+
+    pub(crate) fn write_recipe(
+        &mut self,
+        target: murmur_core::output_rules::Target,
+        style: murmur_core::settings::DictationStyle,
+        expected: murmur_core::output_rules::Recipe,
+        recipe: murmur_core::output_rules::Recipe,
+    ) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        self.run_settings(
+            move || settings_apply::save_recipe(&services, &target, style, expected, recipe),
+            |main, result| {
+                main.settings_changed();
+                if let Err(error) = result {
+                    main.toast(apply_error_text(&error, main.strings));
+                }
+            },
+        );
+    }
+
     /// The kit `rune-kit`'s text fields paint with, in Murmur's colours.
     pub fn kit(&self) -> Kit {
         ui::kit(self.tokens())
@@ -323,11 +434,20 @@ impl Main {
         if self.tab == tab {
             return;
         }
+        self.history.reformat.close();
         if self.tab == Tab::Meetings {
             self.library.clear();
+            self.close_imports();
+        }
+        if self.tab == Tab::Dictionary {
+            self.dictionary.dismiss_pack();
         }
         if self.tab == Tab::Settings {
             self.settings_ui.search.close();
+            self.settings_ui.rules.close();
+            self.settings_ui.agent_setup.close();
+            self.settings_ui.invalidate_profile_pick();
+            self.settings_ui.clear_retention_preview();
         }
         self.meeting_records_hidden = false;
         self.tab = tab;
@@ -574,10 +694,38 @@ impl Main {
         });
     }
 
+    fn meeting_view_is_current(&self, view: &views::MeetingView) -> bool {
+        self.meetings().is_some_and(|m| {
+            m.is_current_view(
+                view.snapshot.content_epoch,
+                view.snapshot.selected.as_deref(),
+            )
+        })
+    }
+
     /// Takes a snapshot the runtime just produced.
-    pub fn apply(&mut self, snapshot: Snapshot) {
+    pub fn apply(&mut self, mut snapshot: Snapshot) {
+        let epoch = self.meetings().map(|m| m.content_epoch());
+        if self.pending_meeting_removal
+            || snapshot
+                .meetings
+                .as_ref()
+                .is_some_and(|view| !self.meeting_view_is_current(view))
+        {
+            // Full refreshes can precede deletion. Only an epoch-current previous view is
+            // eligible; the pending deletion path has already cleared its detail.
+            snapshot.meetings = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.meetings.as_ref())
+                .filter(|view| self.meeting_view_is_current(view))
+                .cloned();
+        }
         // A page the total no longer covers (rows deleted, a search that matches less) slides back
         // to the last page that exists, and the next read asks for it.
+        self.history
+            .reformat
+            .reconcile(snapshot.history.as_ref(), &self.settings);
         if let Some(page) = &snapshot.history {
             let clamped = views::clamp_offset(self.history.offset, page.total);
             if clamped != self.history.offset {
@@ -588,11 +736,34 @@ impl Main {
             }
         }
         self.snapshot = Some(snapshot);
+        if self.library.needs_refresh(epoch) {
+            self.search_meetings();
+        }
+        self.sync_imports();
     }
 
-    /// Takes new settings the runtime published (`RuntimeHost::settings_changed`).
-    pub fn settings_changed(&mut self, settings: &Settings) {
+    // Used for both the optimistic switch click and the eventual persistence acknowledgement.
+    fn display_settings(&mut self, settings: &Settings) {
+        self.settings_ui.rules.reconcile(&self.settings, settings);
+        if self.settings.dictation_profiles_enabled && !settings.dictation_profiles_enabled {
+            self.settings_ui.invalidate_profile_pick();
+        }
+        self.settings.clone_from(settings);
+        self.strings = crate::i18n::for_ui_language(settings.ui_language);
+    }
+
+    /// A queued notification or save completion may refer to a superseded commit.
+    /// Read the published state when handling it, before applying any visibility decisions.
+    pub fn settings_changed(&mut self) {
+        let Some(current) = self.services.as_ref().map(|s| s.settings()) else {
+            return;
+        };
+        self.apply_published_settings(&current);
+    }
+
+    fn apply_published_settings(&mut self, settings: &Settings) {
         if !settings.meetings_enabled {
+            self.settings_ui.clear_retention_preview();
             self.library.clear();
             self.active_meeting = Default::default();
         }
@@ -601,18 +772,22 @@ impl Main {
         {
             self.close_quick_history();
         }
-        self.settings = settings.clone();
-        self.strings = crate::i18n::for_ui_language(settings.ui_language);
+        self.display_settings(settings);
         self.sync_meeting_edge();
+        self.history.reformat.reconcile(
+            self.snapshot.as_ref().and_then(|s| s.history.as_ref()),
+            settings,
+        );
         // Turning the experiment off hides its row: a window showing it returns to a screen that
         // exists rather than an empty one.
         self.keep_tab_reachable();
+        self.sync_imports();
     }
 
     /// Saves a change through `settings_apply`, which validates it, applies its side effects and
     /// writes the file. The answer arrives through the window handle, so the UI thread never waits
     /// on the hotkey registration or the file write.
-    pub fn save(&mut self, change: impl FnOnce(&mut Settings) + Send + 'static) {
+    pub fn save(&mut self, change: impl FnOnce(&mut Settings) + Clone + Send + 'static) {
         let Some(services) = self.services.clone() else {
             return;
         };
@@ -620,31 +795,92 @@ impl Main {
             return;
         };
         let mut next = self.settings.clone();
-        change(&mut next);
-        // The switch moves with the click; a refusal puts the old value back and says why.
-        self.settings = next.clone();
-        self.strings = crate::i18n::for_ui_language(next.ui_language);
-        self.run(
-            move || settings_apply::update(&*host, &services, next),
-            |main: &mut Main, result: Result<Settings, ApplyError>| match result {
-                Ok(settings) => {
-                    main.settings_changed(&settings);
-                    // With a window handle, `RuneHost::settings_changed` already schedules
-                    // `refresh()`. Without one (headless tests with `SilentHost`), refresh inline
-                    // here.
-                    if main.handle().is_none() {
-                        main.refresh();
-                    }
-                }
-                Err(error) => {
-                    if let Some(services) = main.services.clone() {
-                        main.settings_changed(&services.settings());
-                    }
-                    let sentence = apply_error_text(&error, main.strings);
-                    main.toast(sentence);
-                }
-            },
-        );
+        // Edits only assign settings. Preview once, then apply the same intent to the
+        // current settings under the lock; never persist this optimistic snapshot.
+        change.clone()(&mut next);
+        let base_dictionary =
+            (next.dictionary != self.settings.dictionary).then(|| self.settings.dictionary.clone());
+        let meeting_privacy = next.meetings_enabled != self.settings.meetings_enabled
+            || next.meetings_agent_access != self.settings.meetings_agent_access
+            || next.meeting_app_suggestions != self.settings.meeting_app_suggestions
+            || next.meetings_export_folder != self.settings.meetings_export_folder;
+        if meeting_privacy && self.meeting_privacy_saving {
+            return;
+        }
+        let Some(permit) = services.settings_exit.begin() else {
+            return;
+        };
+        if meeting_privacy {
+            // Never show a grant or a revocation as durable while the disk write is queued.
+            self.meeting_privacy_saving = true;
+        } else {
+            self.display_settings(&next);
+        }
+        self.queued_saves.push_back(SaveJob {
+            run: Box::new(move || {
+                settings_apply::edit(&*host, &services, base_dictionary.as_deref(), change)
+            }),
+            permit,
+            meeting_privacy,
+        });
+        self.start_next_save();
+    }
+
+    // Pool scheduling isn't FIFO. An explicit grant followed by a revocation must commit
+    // in click order even when another settings write occupies the worker.
+    fn start_next_save(&mut self) {
+        if self.save_active {
+            return;
+        }
+        let Some(job) = self.queued_saves.pop_front() else {
+            return;
+        };
+        self.save_active = true;
+        self.run(job.run, move |main, result| {
+            let _permit = job.permit;
+            if job.meeting_privacy {
+                main.meeting_privacy_saving = false;
+            }
+            main.save_active = false;
+            main.settings_changed();
+            if let Err(error) = result {
+                main.toast(apply_error_text(&error, main.strings));
+            } else if main.handle().is_none() {
+                main.refresh();
+            }
+            main.start_next_save();
+        });
+    }
+
+    pub(crate) fn os_quit_request(&mut self) -> rune::QuitResponse {
+        if self
+            .services
+            .as_ref()
+            .is_none_or(|s| s.settings_exit.try_quit())
+        {
+            rune::QuitResponse::Quit
+        } else {
+            self.notify_quit_deferred();
+            rune::QuitResponse::Defer
+        }
+    }
+
+    pub(crate) fn notify_quit_deferred(&mut self) {
+        self.toast(self.t().settings.quit_after_save);
+    }
+
+    pub(crate) fn run_settings<R: Send + 'static>(
+        &mut self,
+        job: impl FnOnce() -> R + Send + 'static,
+        apply: impl FnOnce(&mut Main, R) + Send + 'static,
+    ) {
+        let Some(permit) = self.services.as_ref().and_then(|s| s.settings_exit.begin()) else {
+            return;
+        };
+        self.run(job, move |main, result| {
+            let _permit = permit;
+            apply(main, result);
+        });
     }
 
     /// Runs `job` off the UI thread and applies its result. Without a window handle (a headless
@@ -665,6 +901,275 @@ impl Main {
         apply(self, value);
     }
 
+    pub(crate) fn private_editor_open(&self) -> bool {
+        self.annotation_review.is_some()
+            || self.development_prompt.is_some()
+            || self.quick_history.open
+    }
+
+    pub(crate) fn open_annotation_review(
+        &mut self,
+        review: murmur_runtime::host::AnnotationReview,
+        settings: Arc<Settings>,
+        tx: &mut rune::Tx,
+        admission: &views::annotation_review::Admission,
+    ) -> bool {
+        self.load_annotation_review(
+            review,
+            settings,
+            tx,
+            admission,
+            Self::annotation_review_permitted,
+        )
+    }
+
+    fn annotation_review_permitted() -> bool {
+        !murmur_runtime::platform::macos::secure_input_enabled()
+            && murmur_runtime::platform::macos::screen_recording_granted()
+    }
+
+    fn load_annotation_review(
+        &mut self,
+        review: murmur_runtime::host::AnnotationReview,
+        settings: Arc<Settings>,
+        tx: &mut rune::Tx,
+        admission: &views::annotation_review::Admission,
+        permitted: impl Fn() -> bool,
+    ) -> bool {
+        if self.meeting_records_hidden
+            || self.confirm.is_some()
+            || self.imports.active
+            || self.private_editor_open()
+            || !settings.onboarding_completed
+        {
+            return false;
+        }
+        let session = review.session;
+        let Some(services) = self.services.clone() else {
+            return false;
+        };
+        if !services.with_annotation_review(&settings, session, || {}) || !permitted() {
+            return false;
+        }
+        let Some(draft) = views::annotation_review::Draft::new(
+            review,
+            settings.clone(),
+            !self.main_window_focused,
+        ) else {
+            return false;
+        };
+        let closed = draft.closed.clone();
+        // Allocation is done. Check *again* at the final commit, under the settings
+        // and recording epoch fences. Never open a private window for a timed-out caller.
+        let mut accepted = false;
+        services.with_annotation_review(&settings, session, || {
+            if permitted() {
+                accepted = admission.publish(|| self.annotation_review = Some(draft));
+            }
+        });
+        if !accepted {
+            return false;
+        }
+        self.settings_ui.agent_setup.close();
+        self.library.clear_chapters();
+        self.toasts.clear();
+        tx.settle();
+        self.sync_meeting_edge();
+        if let Some(handle) = self.handle() {
+            handle.open();
+            task::spawn(async move {
+                while !closed.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let closed = closed.clone();
+                    handle.update_if(move |main, tx| {
+                        if closed.load(std::sync::atomic::Ordering::Acquire) {
+                            return false;
+                        }
+                        main.reconcile_annotation_review(tx)
+                    });
+                }
+            });
+        }
+        true
+    }
+
+    fn annotation_review_current(&self) -> bool {
+        self.annotation_review.as_ref().is_some_and(|draft| {
+            self.services
+                .as_ref()
+                .is_some_and(|s| s.with_annotation_review(&draft.settings, draft.session, || {}))
+                && draft.opened.elapsed() < Duration::from_secs(180)
+        })
+    }
+
+    pub(crate) fn reconcile_annotation_review(&mut self, tx: &mut rune::Tx) -> bool {
+        self.reconcile_review_with(tx, Self::annotation_review_permitted)
+    }
+
+    fn reconcile_review_with(&mut self, tx: &mut rune::Tx, permitted: impl Fn() -> bool) -> bool {
+        if self.annotation_review.is_none() || (self.annotation_review_current() && permitted()) {
+            return false;
+        }
+        tx.settle();
+        self.close_annotation_review();
+        true
+    }
+
+    pub(crate) fn close_annotation_review(&mut self) {
+        if let Some(draft) = self.annotation_review.take() {
+            if draft.return_to_other_app
+                && let Some(handle) = self.handle()
+            {
+                handle.hide();
+            }
+            self.sync_meeting_edge();
+        }
+    }
+
+    pub(crate) fn select_annotation_card(&mut self, session: u64, index: usize, tx: &mut rune::Tx) {
+        self.select_review_with(session, index, tx, Self::annotation_review_permitted);
+    }
+
+    fn select_review_with(
+        &mut self,
+        session: u64,
+        index: usize,
+        tx: &mut rune::Tx,
+        permitted: impl Fn() -> bool,
+    ) {
+        if !self.reconcile_review_with(tx, permitted)
+            && let Some(draft) = self.annotation_review.as_mut()
+            && draft.session == session
+            && index < draft.cards.len()
+        {
+            tx.settle();
+            draft.selected = index;
+            draft.feedback = None;
+        }
+    }
+
+    pub(crate) fn copy_annotation(
+        &mut self,
+        session: u64,
+        index: usize,
+        picture: bool,
+        tx: &mut rune::Tx,
+    ) {
+        if self.reconcile_annotation_review(tx) {
+            return;
+        }
+        if let (Some(services), Some(draft)) = (&self.services, self.annotation_review.as_mut()) {
+            let expected = draft.settings.clone();
+            if !services.with_annotation_review(&expected, session, || {
+                if !Self::annotation_review_permitted() {
+                    return;
+                }
+                draft.copy_with(
+                    session,
+                    index,
+                    picture,
+                    |bytes| murmur_runtime::adapters::output::copy_png(bytes).is_ok(),
+                    |text| murmur_runtime::adapters::output::copy_text(text).is_ok(),
+                );
+            }) {
+                tx.settle();
+                self.close_annotation_review();
+            }
+        }
+    }
+
+    pub(crate) fn open_development_prompt(
+        &mut self,
+        original: String,
+        language: murmur_core::Language,
+        tx: &mut rune::Tx,
+    ) -> bool {
+        self.load_development_prompt(
+            original,
+            language,
+            tx,
+            murmur_runtime::platform::macos::secure_input_enabled(),
+        )
+    }
+
+    fn load_development_prompt(
+        &mut self,
+        original: String,
+        language: murmur_core::Language,
+        tx: &mut rune::Tx,
+        secure: bool,
+    ) -> bool {
+        // Do not replace a draft that the user has been editing.
+        if secure
+            || self.private_editor_open()
+            || !self.settings().onboarding_completed
+            || original.trim().is_empty()
+        {
+            return false;
+        }
+        self.library.clear_chapters();
+        self.close_imports();
+        self.settings_ui.agent_setup.close();
+        self.confirm = None;
+        self.toasts.clear();
+        tx.settle();
+        self.development_prompt = Some(views::development_prompt::Draft::new(
+            original,
+            language,
+            !self.main_window_focused,
+        ));
+        self.sync_meeting_edge();
+        if let Some(handle) = self.handle() {
+            handle.open();
+        }
+        true
+    }
+
+    pub(crate) fn development_prompt_field(&mut self, index: usize) -> &mut rune::TextEdit {
+        // A late toolkit event after dismiss cannot re-create the draft.
+        self.development_prompt
+            .as_mut()
+            .and_then(|draft| draft.fields.get_mut(index))
+            .unwrap_or(&mut self.closed_prompt_edit)
+    }
+
+    pub(crate) fn close_development_prompt(&mut self) {
+        if let Some(draft) = self.development_prompt.take() {
+            self.closed_prompt_edit = Default::default();
+            if draft.return_to_other_app
+                && let Some(handle) = self.handle()
+            {
+                self.meeting_edge.set_focused(false);
+                handle.hide();
+            }
+            self.sync_meeting_edge();
+        }
+    }
+
+    pub(crate) fn copy_development_prompt(&mut self) {
+        self.copy_development_prompt_with(
+            murmur_runtime::platform::macos::secure_input_enabled,
+            |body| murmur_runtime::adapters::output::copy_text(body).map_err(|_| ()),
+        );
+    }
+
+    fn copy_development_prompt_with(
+        &mut self,
+        secure: impl FnOnce() -> bool,
+        copy: impl FnOnce(&str) -> Result<(), ()>,
+    ) {
+        let Some(draft) = &mut self.development_prompt else {
+            return;
+        };
+        // This explicit click is the only clipboard writer for the editor. No paste API is used.
+        if secure() || copy(&draft.prompt()).is_err() {
+            draft.copy_failed = true;
+            return;
+        }
+        self.close_development_prompt();
+        self.toast(self.t().common.copied);
+    }
+
     pub(crate) fn close_quick_history(&mut self) {
         if !self.quick_history.open {
             return;
@@ -678,27 +1183,39 @@ impl Main {
         self.sync_meeting_edge();
     }
 
-    pub(crate) fn quick_history_focus(&mut self, focused: bool, _: &mut rune::Tx) {
+    pub(crate) fn quick_history_focus(&mut self, focused: bool, tx: &mut rune::Tx) {
         self.main_window_focused = focused;
         if !focused {
-            self.close_quick_history();
+            if self.annotation_review.is_some() {
+                tx.settle();
+                self.close_annotation_review();
+            }
+            if self.development_prompt.is_some() {
+                tx.settle();
+                self.close_development_prompt();
+            }
+            if self.quick_history.open {
+                tx.settle();
+                self.close_quick_history();
+            }
         }
     }
 
-    pub(crate) fn open_quick_history(&mut self) {
+    pub(crate) fn open_quick_history(&mut self, tx: &mut rune::Tx) {
         if self.quick_history.open || murmur_runtime::platform::macos::secure_input_enabled() {
             return;
         }
-        self.load_quick_history();
+        self.load_quick_history(tx);
     }
 
-    fn load_quick_history(&mut self) {
+    fn load_quick_history(&mut self, tx: &mut rune::Tx) {
         let Some(services) = self.services.clone() else {
             return;
         };
         let settings = services.settings();
         use murmur_core::session::PillView;
-        if !settings.quick_history_enabled
+        if self.private_editor_open()
+            || !settings.quick_history_enabled
             || !settings.onboarding_completed
             || !matches!(
                 services.pill_state().view,
@@ -707,22 +1224,123 @@ impl Main {
         {
             return;
         }
+        // Retire the entire previous surface (including exiting transcript text)
+        // in this transaction, before opening the unrelated history picker.
+        tx.settle();
+        self.library.clear_chapters();
+        self.close_imports();
+        self.settings_ui.agent_setup.close();
         self.confirm = None;
         self.toasts.clear();
-        let ticket = self.quick_history.begin();
+        self.quick_history.begin();
         self.quick_history.return_to_other_app = !self.main_window_focused;
         self.sync_meeting_edge();
         if let Some(handle) = self.handle() {
             handle.open();
+            handle.update(|_, tx| tx.focus("quick-history-search", true));
+            let closed = self.quick_history.closed.clone();
+            // Secure Input and age-based retention can change while the picker sits idle.
+            task::spawn(async move {
+                while !closed.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let closed = closed.clone();
+                    handle.update_if(move |main, tx| {
+                        !closed.load(std::sync::atomic::Ordering::Acquire)
+                            && main.reconcile_quick_history_tx(tx)
+                    });
+                }
+            });
         }
+        self.read_quick_history();
+    }
+
+    pub(crate) fn quick_history_allowed(&self) -> bool {
+        self.settings.quick_history_enabled
+            && self.settings.onboarding_completed
+            && self.services.as_ref().is_some_and(|s| {
+                let settings = s.settings();
+                settings.quick_history_enabled
+                    && settings.onboarding_completed
+                    && self.settings.history_retention == settings.history_retention
+                    && matches!(
+                        s.pill_state().view,
+                        murmur_core::session::PillView::Hidden
+                            | murmur_core::session::PillView::Notice { .. }
+                    )
+            })
+            && !macos::secure_input_enabled()
+    }
+
+    pub(crate) fn quick_history_rows_current(&self) -> bool {
+        self.services.as_ref().is_some_and(|services| {
+            self.quick_history.current_rows(
+                services.store().dictation_removal(),
+                self.quick_history
+                    .cutoff(services.settings().history_retention),
+            )
+        })
+    }
+
+    pub(crate) fn reconcile_quick_history_tx(&mut self, tx: &mut rune::Tx) -> bool {
+        if !self.quick_history.open
+            || (self.quick_history_allowed() && self.quick_history_rows_current())
+        {
+            return false;
+        }
+        tx.settle();
+        self.reconcile_quick_history();
+        true
+    }
+
+    fn reconcile_quick_history(&mut self) {
+        if !self.quick_history.open {
+            return;
+        }
+        if !self.quick_history_allowed() {
+            self.close_quick_history();
+        } else if !self.quick_history_rows_current() {
+            self.quick_history.invalidate();
+            self.read_quick_history();
+        }
+    }
+
+    pub(crate) fn read_quick_history(&mut self) {
+        if !self.quick_history.open || self.quick_history.reading.is_some() {
+            return;
+        }
+        if !self.quick_history_allowed() {
+            self.close_quick_history();
+            return;
+        }
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let ticket = self.quick_history.ticket;
+        self.quick_history.reading = Some(ticket);
+        let cutoff = self
+            .quick_history
+            .cutoff(services.settings().history_retention);
+        let cursor = self.quick_history.cursor();
+        let query = self.quick_history.query.text.trim().to_owned();
         self.run(
             move || {
                 services
                     .store()
-                    .recent_successes(views::quick_history::cutoff(settings.history_retention), 8)
+                    .quick_history_page(cutoff, &query, cursor.as_ref())
                     .map_err(|_| ())
             },
-            move |main, result| main.quick_history.complete(ticket, result),
+            move |main, result| {
+                main.quick_history.complete(ticket, result);
+                if !main.quick_history.open {
+                    return;
+                }
+                if main.quick_history.ticket != ticket {
+                    // Coalesce typing: at most one database read and one latest request.
+                    main.read_quick_history();
+                } else {
+                    main.reconcile_quick_history();
+                }
+            },
         );
     }
 
@@ -731,13 +1349,23 @@ impl Main {
         id: String,
         version: views::quick_history::Version,
     ) {
-        if !self.quick_history.open || self.quick_history.pending {
+        if !self.quick_history.open
+            || self.quick_history.pending
+            || self.quick_history.selected_id() != Some(id.as_str())
+            || self.quick_history.version != version
+            || !self.quick_history_allowed()
+            || !self.quick_history_rows_current()
+        {
+            self.reconcile_quick_history();
             return;
         }
         let Some(services) = self.services.clone() else {
             return;
         };
         let ticket = self.quick_history.ticket;
+        let superseded = self.quick_history.superseded.clone();
+        let epoch = services.store().dictation_removal();
+        let days = self.quick_history.days;
         self.quick_history.pending = true;
         self.run(
             move || {
@@ -745,7 +1373,12 @@ impl Main {
                     &services,
                     &id,
                     version,
-                    murmur_runtime::platform::macos::secure_input_enabled,
+                    days,
+                    || {
+                        superseded.load(std::sync::atomic::Ordering::Acquire)
+                            || services.store().dictation_removal() != epoch
+                            || macos::secure_input_enabled()
+                    },
                     |body| murmur_runtime::adapters::output::copy_text(body).map_err(|_| ()),
                 )
             },
@@ -805,12 +1438,38 @@ impl Main {
         };
         let _job = task::spawn_blocking(move || {
             let view = views::meeting_view(&services);
-            handle.update(move |main: &mut Main, _tx| main.apply_meetings(view));
+            handle.update(move |main: &mut Main, tx| {
+                main.apply_meetings(view);
+                main.scroll_to_search_match(tx);
+            });
         });
     }
 
     /// Takes a Meetings view the runtime just produced.
     pub fn apply_meetings(&mut self, view: Option<views::MeetingView>) {
+        if self.pending_meeting_removal {
+            return;
+        }
+        let epoch = self.meetings().map(|m| m.content_epoch());
+        if view
+            .as_ref()
+            .is_some_and(|view| !self.meeting_view_is_current(view))
+        {
+            if self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.meetings.as_ref())
+                .is_some_and(|old| !self.meeting_view_is_current(old))
+            {
+                if let Some(snapshot) = self.snapshot.as_mut() {
+                    snapshot.meetings = None;
+                }
+                if self.library.needs_refresh(epoch) {
+                    self.search_meetings();
+                }
+            }
+            return;
+        }
         let notice = view.as_ref().and_then(|view| view.snapshot.notice);
         // A live meter tick never reruns a transcript query. A changed library does.
         let refresh_search = self.library.active()
@@ -825,7 +1484,7 @@ impl Main {
             // No snapshot yet: read everything, which builds one.
             None => self.refresh(),
         }
-        if refresh_search {
+        if refresh_search || self.library.needs_refresh(epoch) {
             self.search_meetings();
         }
         // A new notice becomes a toast once; the runtime drops it so the next push is silent.
@@ -839,6 +1498,7 @@ impl Main {
         }
         // A sidebar row that disappeared under the selection returns to Home.
         self.keep_tab_reachable();
+        self.sync_imports();
     }
 
     /// Whether the Meetings row belongs in the sidebar: the experiment is on.
@@ -849,16 +1509,18 @@ impl Main {
     /// Returns to Home when the open screen is no longer in the sidebar.
     pub fn keep_tab_reachable(&mut self) {
         if self.tab() == Tab::Meetings && !self.shows_meetings_tab() {
+            self.library.clear_chapters();
             self.meeting_records_hidden = false;
+            self.close_imports();
             self.tab = Tab::Home;
         }
     }
 
     /// Open the existing notice, not Start. Apply the shield before requesting window
     /// activation; a later snapshot with a selected record must not reveal it.
-    pub(crate) fn open_meeting_suggestion(&mut self) {
+    pub(crate) fn open_meeting_suggestion(&mut self, tx: &mut rune::Tx) {
         if self.settings.meeting_app_suggestions {
-            self.open_private_meetings();
+            self.open_private_meetings(tx);
         }
     }
 
@@ -868,43 +1530,109 @@ impl Main {
     }
 
     fn showing_meetings(&self) -> bool {
-        self.tab() == Tab::Meetings && !self.quick_history.open
+        self.tab() == Tab::Meetings && !self.private_editor_open()
     }
 
     fn sync_meeting_edge(&mut self) {
-        let activity = self
+        let live = self
             .settings
             .meetings_enabled
-            .then(|| self.meetings().and_then(|m| m.activity()))
+            .then(|| self.meetings().and_then(|m| m.recording_controls()))
             .flatten();
         let handle = self.handle();
         let meetings_tab = self.showing_meetings();
         self.meeting_edge
-            .sync(handle, activity, meetings_tab, self.strings);
+            .sync(handle, live, meetings_tab, self.strings);
     }
 
-    pub(crate) fn open_live_meeting(&mut self, expected: murmur_core::meetings::Generation) {
+    pub(crate) fn edge_meeting_action(
+        &mut self,
+        stamp: ControlStamp,
+        cmd: EdgeCommand,
+        tx: &mut rune::Tx,
+    ) {
+        if !self.settings.meetings_enabled || !self.meeting_edge.showing(stamp) {
+            return;
+        }
+        let Some(meetings) = self.meetings().cloned() else {
+            return;
+        };
+        let Some(live) = meetings.recording_controls() else {
+            return;
+        };
+        if live.stamp != stamp || !cmd.available(live) {
+            return;
+        }
+        match cmd {
+            EdgeCommand::Open => self.open_live_meeting(stamp.generation, tx),
+            EdgeCommand::MuteMic => {
+                meetings.set_edge_mic_muted(stamp, true);
+            }
+            EdgeCommand::Pause => {
+                meetings.set_edge_paused(stamp, true);
+            }
+            EdgeCommand::Resume => self.open_edge_sheet(stamp, EdgeSheet::Both, tx),
+            EdgeCommand::ResumeMic => self.open_edge_sheet(stamp, EdgeSheet::Mic, tx),
+            EdgeCommand::Stop => self.open_edge_sheet(stamp, EdgeSheet::Stop, tx),
+        }
+    }
+
+    fn open_edge_sheet(&mut self, stamp: ControlStamp, sheet: EdgeSheet, tx: &mut rune::Tx) {
+        self.open_private_meetings(tx);
+        match sheet {
+            EdgeSheet::Both => self.ask_meeting_resume(ConfirmAction::ResumeEdgeMeeting(stamp)),
+            EdgeSheet::Mic => {
+                let s = self.t();
+                self.ask(
+                    Confirm {
+                        key: "confirm-edge-mic-resume",
+                        title: s.meetings.resume_mic.to_owned(),
+                        body: s.meeting_edge_resume_mic_check(),
+                        confirm_label: s.meetings.resume_mic.to_owned(),
+                        cancel_label: s.common.cancel.to_owned(),
+                        destructive: false,
+                    },
+                    ConfirmAction::ResumeEdgeMic(stamp),
+                );
+            }
+            EdgeSheet::Stop => self.ask_meeting_stop(stamp.generation),
+        }
+    }
+
+    pub(crate) fn open_live_meeting(
+        &mut self,
+        expected: murmur_core::meetings::Generation,
+        tx: &mut rune::Tx,
+    ) {
         use murmur_runtime::meetings::Activity;
         if matches!(self.meetings().and_then(|m| m.activity()),
             Some(Activity::Recording { generation, .. }) if expected == generation)
         {
-            self.open_private_meetings();
+            self.open_private_meetings(tx);
         }
     }
 
     /// A tray action can run during screen sharing, even with suggestions switched off.
-    pub(crate) fn open_private_meetings(&mut self) {
+    pub(crate) fn open_private_meetings(&mut self, tx: &mut rune::Tx) {
+        self.close_imports();
         if !self.settings.meetings_enabled {
             return;
         }
+        // The logical shield is not enough: Rune can retain a removed tag label, title
+        // or transcript as an exiting visual for 240 ms. Cut the entire existing
+        // transition, including already-exiting elements, before reopening the window.
+        tx.settle();
         // A deliberate live-meeting return takes precedence over this transient picker.
         // Unlike Escape, this replaces the contents without hiding the window.
         self.quick_history.close();
+        self.annotation_review = None;
+        self.development_prompt = None;
+        self.closed_prompt_edit = Default::default();
         self.dismiss();
         self.toasts.clear();
         self.set_tab(Tab::Meetings);
         self.meeting_records_hidden = true;
-        self.library.clear_handoff();
+        self.library.clear();
         self.meetings_changed();
         if let Some(handle) = self.handle() {
             handle.open();
@@ -913,7 +1641,10 @@ impl Main {
 
     /// Opening the screen or dismissing this sheet never opens a device.
     pub fn meetings_start(&mut self) {
-        self.library.clear_handoff();
+        if self.meetings().is_some_and(|m| m.import_state().1.busy()) {
+            return;
+        }
+        self.library.clear_private_forms();
         let strings = self.t();
         let overlay = Confirm {
             key: "confirm-start-meeting",
@@ -946,6 +1677,10 @@ impl Main {
         {
             return;
         }
+        self.ask_meeting_resume(ConfirmAction::ResumeMeeting(id.to_owned(), epoch));
+    }
+
+    fn ask_meeting_resume(&mut self, action: ConfirmAction) {
         let s = self.t();
         self.ask(
             Confirm {
@@ -956,7 +1691,7 @@ impl Main {
                 cancel_label: s.common.cancel.to_owned(),
                 destructive: false,
             },
-            ConfirmAction::ResumeMeeting(id.to_owned(), epoch),
+            action,
         );
     }
 
@@ -967,6 +1702,10 @@ impl Main {
         else {
             return;
         };
+        self.ask_meeting_stop(generation);
+    }
+
+    fn ask_meeting_stop(&mut self, generation: murmur_core::meetings::Generation) {
         let s = self.t();
         self.ask(
             Confirm {
@@ -997,7 +1736,7 @@ impl Main {
 
     /// Asks the runtime which record to show. Details are read on the next refresh.
     pub fn meetings_select(&mut self, id: Option<String>) {
-        self.library.clear_handoff();
+        self.library.clear_private_forms();
         if let Some(meetings) = self.meetings() {
             meetings.select(id);
             self.meetings_changed();
@@ -1014,10 +1753,10 @@ impl Main {
 
     /// Deletes a record and its audio, after the sheet asked.
     pub fn meetings_delete(&mut self, id: String) {
-        self.library.clear_handoff();
+        self.library.clear_private_forms();
         if let Some(meetings) = self.meetings() {
-            meetings.delete(&id);
-            if self.active_meeting.belongs_to(&id) {
+            let deleted = meetings.delete(&id);
+            if deleted && self.active_meeting.belongs_to(&id) {
                 self.active_meeting = Default::default();
             }
             // Results can include a recording older than the recent snapshot.
@@ -1028,18 +1767,90 @@ impl Main {
         }
     }
 
-    /// Copies the selected transcript as Markdown. The read and the clipboard write both run off
-    /// the UI thread; the words are drawn nowhere but the window and the clipboard.
-    pub fn meetings_copy(&mut self, id: String) {
+    /// Confirmed, irreversible text-only removal. Drop old details and private forms before
+    /// dispatch, then fence any older full or partial refresh by the runtime content epoch.
+    pub fn meetings_remove_turns(
+        &mut self,
+        id: String,
+        revision: u32,
+        ordinals: Vec<murmur_core::meetings::TurnId>,
+    ) {
+        if self.pending_meeting_removal
+            || self.tab() != Tab::Meetings
+            || self.meeting_records_hidden
+            || self
+                .snapshot()
+                .and_then(|s| s.meetings.as_ref())
+                .and_then(|v| v.detail.as_ref())
+                .is_none_or(|d| d.summary.id != id || d.summary.content_revision != revision)
+        {
+            return;
+        }
+        let Some(meetings) = self.meetings().cloned() else {
+            return;
+        };
+        self.pending_meeting_removal = true;
+        let was_search = self.library.active();
+        self.library.invalidate();
+        if let Some(view) = self.snapshot.as_mut().and_then(|s| s.meetings.as_mut()) {
+            view.detail = None;
+        }
+        self.run(
+            move || {
+                meetings
+                    .remove_turns(&id, revision, &ordinals)
+                    .unwrap_or(false)
+            },
+            move |main, removed| {
+                main.pending_meeting_removal = false;
+                main.meetings_changed();
+                if was_search && main.tab() == Tab::Meetings && !main.meeting_records_hidden {
+                    main.search_meetings();
+                }
+                let text = if removed {
+                    main.t().meetings.remove_turns_done
+                } else {
+                    main.t().meetings.remove_turns_error
+                };
+                main.toast(text);
+            },
+        );
+    }
+
+    /// Publish a reviewed meeting output only if its transcript revision is still current.
+    pub fn meetings_copy_body(&mut self, id: String, revision: u32, body: String) {
+        if self.pending_meeting_removal {
+            return;
+        }
+        let Some(meetings) = self.meetings().cloned() else {
+            return;
+        };
+        self.run(
+            move || meetings.copy_at_revision(&id, revision, &body),
+            |main, result| match result {
+                Ok(()) => main.toast(main.t().common.copied),
+                Err(_) => main.toast(main.t().meetings.export_missing),
+            },
+        );
+    }
+
+    /// Copies the exact displayed transcript revision as Markdown.
+    pub fn meetings_copy(&mut self, id: String, revision: u32) {
+        if self.pending_meeting_removal {
+            return;
+        }
         let Some(meetings) = self.meetings().cloned() else {
             return;
         };
         let japanese = self.strings.locale.tight();
         self.run(
-            move || meetings.markdown(&id, japanese),
-            |main: &mut Main, result: Result<String, String>| match result {
-                Ok(markdown) => main.copy(&markdown),
-                Err(error) => main.toast(error),
+            move || {
+                let body = meetings.markdown(&id, japanese)?;
+                meetings.copy_at_revision(&id, revision, &body)
+            },
+            |main, result| match result {
+                Ok(()) => main.toast(main.t().common.copied),
+                Err(_) => main.toast(main.t().meetings.export_missing),
             },
         );
     }
@@ -1375,6 +2186,64 @@ impl Main {
         format!("{} {message}", self.strings.models.error_generic)
     }
 
+    /// A pack is visible as saved (and undoable) only after the constrained write succeeds.
+    pub(crate) fn write_reviewed_dictionary(
+        &mut self,
+        expected: Vec<DictionaryEntry>,
+        next: Vec<DictionaryEntry>,
+        done: impl FnOnce(&mut Main, bool) + Send + 'static,
+    ) {
+        let (Some(services), Some(host)) = (self.services.clone(), self.host()) else {
+            done(self, false);
+            return;
+        };
+        self.run_settings(
+            move || {
+                let result = settings_apply::replace_dictionary(&*host, &services, &expected, next);
+                (services, result)
+            },
+            move |main, (services, result)| {
+                // Update only the dictionary; do not overwrite unrelated pending controls.
+                main.settings
+                    .dictionary
+                    .clone_from(&services.settings().dictionary);
+                if let Err(error) = &result {
+                    main.toast(apply_error_text(error, main.t()));
+                }
+                done(main, result.is_ok());
+            },
+        );
+    }
+
+    /// Export only the exact authorized, committed dictionary, not the cached UI settings.
+    pub(crate) fn export_reviewed_dictionary(
+        &mut self,
+        expected: Vec<DictionaryEntry>,
+        path: std::path::PathBuf,
+        done: impl FnOnce(&mut Main, Result<(), murmur_core::dictionary_pack::Error>) + Send + 'static,
+    ) {
+        let Some(services) = self.services.clone() else {
+            done(self, Err(murmur_core::dictionary_pack::Error::File));
+            return;
+        };
+        self.run(
+            move || {
+                let result =
+                    settings_apply::export_reviewed_dictionary(&services, &expected, &path);
+                (services, result)
+            },
+            move |main, (services, result)| {
+                if result == Err(murmur_core::dictionary_pack::Error::Changed) {
+                    // Refresh just the dictionary. Do not roll back unrelated pending UI settings.
+                    main.settings
+                        .dictionary
+                        .clone_from(&services.settings().dictionary);
+                }
+                done(main, result);
+            },
+        );
+    }
+
     /// Deletes one dictionary entry and saves the list.
     pub fn delete_dictionary(&mut self, id: String) {
         let remaining: Vec<_> = self
@@ -1400,15 +2269,8 @@ impl Main {
             updater::check_now,
             |main: &mut Main, result: Result<Option<updater::Release>, updater::UpdateError>| {
                 match result {
-                    Ok(found) => {
-                        main.release = found;
-                        let info = main.release.as_ref().map(|release| release.info.clone());
-                        main.updates.checked(info);
-                    }
-                    Err(error) => {
-                        main.release = None;
-                        main.updates.check_failed(error);
-                    }
+                    Ok(found) => main.updates.checked(found),
+                    Err(error) => main.updates.check_failed(error),
                 }
             },
         );
@@ -1416,38 +2278,65 @@ impl Main {
 
     /// A background check found a release: the banner offers it without a round trip.
     pub fn offer_update(&mut self, release: updater::Release) {
-        self.updates.offer(release.info.clone());
-        self.release = Some(release);
+        self.updates.offer(release);
     }
 
     /// Puts the banner away until the next check finds something.
-    pub fn dismiss_update(&mut self) {
-        self.updates.dismissed = true;
+    pub fn dismiss_update(&mut self, rendered: u64) {
+        if matches!(self.updates.status, updater::Status::Ready(_)) {
+            self.updates
+                .cancel_preparation(rendered, updater::cancel_prepared);
+        } else {
+            self.updates.dismiss(rendered);
+        }
     }
 
     /// Downloads, verifies and installs the release on offer, then quits into the new build. The
     /// workflow is `useUpdates().install` in `src/app/updates.tsx`.
-    pub fn install_update(&mut self) {
-        let Some(release) = self.release.clone() else {
-            return;
-        };
-        if self.updates.busy() {
+    pub fn install_update(&mut self, rendered: u64) {
+        // A download may take minutes. Refuse to start in the middle of audio work,
+        // and never exit from its completion callback even if that work started meanwhile.
+        if self.updates.revision() != rendered || self.updates.busy() {
             return;
         }
-        self.updates.begin_install();
+        if self.services.as_ref().is_none_or(|app| {
+            !matches!(
+                app.pill_state().view,
+                murmur_core::session::PillView::Hidden
+                    | murmur_core::session::PillView::Notice { .. }
+            ) || app.mic_lease().current().is_some()
+                || app
+                    .meetings()
+                    .is_some_and(|meetings| meetings.audio_work_active())
+        }) || self.haas_enrollment_busy
+        {
+            self.toast(self.t().settings.update_audio_busy);
+            return;
+        }
+        let Some((attempt, release)) = self.updates.begin_install(rendered) else {
+            return;
+        };
+        let handle = self.handle();
         self.run(
-            move || updater::install_now(&release),
-            |main: &mut Main, result: Result<std::path::PathBuf, updater::UpdateError>| match result
-            {
-                // The new build is starting; this one leaves so the swap is not half alive. The
-                // shell quits through the window's own handle, as Quit does.
-                Ok(bundle) => {
-                    tracing::info!(bundle = %bundle.display(), "the update was installed");
-                    if let Some(handle) = main.handle() {
-                        handle.quit();
+            move || {
+                updater::install_now(&release, move |stage| {
+                    if let Some(handle) = &handle {
+                        handle.update(move |main: &mut Main, _tx| {
+                            main.updates.advance(attempt, stage)
+                        });
                     }
+                })
+            },
+            move |main: &mut Main, result: Result<std::path::PathBuf, updater::UpdateError>| {
+                match result {
+                    // The app may now be recording. Only deliberate Quit can commit the
+                    // staged artifact after all old helpers have finished using this bundle.
+                    Ok(bundle) => {
+                        tracing::info!(bundle = %bundle.display(), "the update was prepared");
+                        main.updates.prepared(attempt);
+                    }
+                    Err(error) => main.updates.install_failed(attempt, error),
                 }
-                Err(error) => main.updates.install_failed(error),
             },
         );
     }
@@ -1469,6 +2358,8 @@ fn remove_audio(path: Option<String>) {
 fn apply_error_text(error: &ApplyError, t: &Strings) -> String {
     let head = match error {
         ApplyError::Invalid(_) => t.settings.apply_invalid,
+        ApplyError::RecipeChanged => return t.rules().changed.to_owned(),
+        ApplyError::DictionaryChanged => return t.dictionary.pack_changed.to_owned(),
         ApplyError::Hotkey(_) => t.settings.apply_hotkey,
         ApplyError::Autostart(_) => t.settings.apply_autostart,
         ApplyError::Save(_) => t.settings.apply_save,
@@ -1514,7 +2405,17 @@ pub fn view(main: &Main, _cx: &mut Cx<Main>) -> El {
                 .color(t.ink2),
         );
     }
-    if main.quick_history.open && main.settings().quick_history_enabled {
+    if let Some(draft) = &main.annotation_review {
+        return if main.annotation_review_current() {
+            root.child(views::annotation_review::view(main, t, draft))
+        } else {
+            root
+        };
+    }
+    if let Some(draft) = &main.development_prompt {
+        return root.child(views::development_prompt::view(main, t, draft));
+    }
+    if main.quick_history.open {
         return root.child(views::quick_history::view(main, t));
     }
     if !main.settings().onboarding_completed {
@@ -1543,30 +2444,50 @@ fn copy_saved_quick_history(
     services: &App,
     id: &str,
     version: views::quick_history::Version,
+    days: Option<u32>,
     secure_input: impl Fn() -> bool,
     copy: impl FnOnce(&str) -> Result<(), ()>,
 ) -> Result<(), ()> {
-    use views::quick_history::{cutoff, version_text};
-    if secure_input() {
-        return Err(());
-    }
-    let item = services.store().get(id).map_err(|_| ())?.ok_or(())?;
-    let settings = services.settings();
-    if !settings.quick_history_enabled
-        || item.created_at_ms < cutoff(settings.history_retention)
-        || item.status != murmur_runtime::adapters::store::TranscriptStatus::Ok
-    {
-        return Err(());
-    }
-    let body = version_text(&item, version).ok_or(())?;
-    if secure_input() {
-        return Err(());
-    }
-    copy(body)
+    use views::quick_history::{date_cutoff, version_text};
+    services
+        .store()
+        .try_quick_publish(|| {
+            if secure_input() {
+                return Err(());
+            }
+            let item = services.store().get(id).map_err(|_| ())?.ok_or(())?;
+            let body = version_text(&item, version).ok_or(())?;
+            let settings = services.settings();
+            if !settings.quick_history_enabled
+                || !settings.onboarding_completed
+                || !matches!(
+                    services.pill_state().view,
+                    murmur_core::session::PillView::Hidden
+                        | murmur_core::session::PillView::Notice { .. }
+                )
+                || item.created_at_ms < date_cutoff(settings.history_retention, days)
+                || item.status != murmur_runtime::adapters::store::TranscriptStatus::Ok
+                || secure_input()
+            {
+                return Err(());
+            }
+            copy(body)
+        })
+        .map_err(|_| ())?
 }
 
 /// Runs a confirmed action.
 fn confirm_action(main: &mut Main, action: ConfirmAction) {
+    // A late click from a cancelled/import-delete sheet must neither perform
+    // the destructive action nor dismiss a newer sheet for the same record.
+    if matches!(action, ConfirmAction::DeleteImport(..))
+        && !main
+            .confirm
+            .as_ref()
+            .is_some_and(|request| request.action == action)
+    {
+        return;
+    }
     let clip = matches!(action, ConfirmAction::EnrollHaasVoice)
         .then(|| main.pending_haas_clip.take())
         .flatten();
@@ -1590,12 +2511,31 @@ fn confirm_action(main: &mut Main, action: ConfirmAction) {
                 meetings.stop_recording(generation);
             }
         }
+        ConfirmAction::ResumeEdgeMic(stamp) | ConfirmAction::ResumeEdgeMeeting(stamp) => {
+            let accepted = main.meetings().is_some_and(|m| {
+                if matches!(action, ConfirmAction::ResumeEdgeMic(_)) {
+                    m.set_edge_mic_muted(stamp, false)
+                } else {
+                    m.set_edge_paused(stamp, false)
+                }
+            });
+            if !accepted {
+                // A different capture, an intervening transition or a dictation
+                // lease may invalidate consent while the sheet is on screen.
+                main.meetings_changed();
+                main.toast(main.t().meeting_edge_resume_refused());
+            }
+        }
         ConfirmAction::ResumeMeeting(id, epoch) => {
             if let Some(m) = main.meetings() {
                 m.set_paused(&id, epoch, false);
             }
         }
         ConfirmAction::DeleteMeeting(id) => main.meetings_delete(id),
+        ConfirmAction::DeleteImport(id, epoch, ticket, _nonce) => {
+            main.delete_import_record(id, epoch, ticket)
+        }
+        ConfirmAction::RemoveMeetingTurns(id, rev, ids) => main.meetings_remove_turns(id, rev, ids),
         ConfirmAction::DisableMeetings => main.save(|settings| settings.meetings_enabled = false),
         ConfirmAction::EnrollHaasVoice => {
             if let Some(clip) = clip {
@@ -1759,17 +2699,18 @@ fn content(main: &Main, t: Tokens) -> El {
         .clip_rounded(radius::SM)
         .border(1.0, t.glass_edge);
     if let Some(banner) = banner_of(main) {
+        let rendered = main.updates.revision();
         panel = panel.child(ui::update_banner(
             t,
             main.t(),
             &banner,
             |main: &mut Main| {
                 // "What changed" opens the About tab, where the notes are.
-                main.settings_ui.tab = settings::SettingsTab::About;
+                main.settings_ui.select_tab(settings::SettingsTab::About);
                 main.set_tab(Tab::Settings);
             },
-            |main: &mut Main| main.install_update(),
-            |main: &mut Main| main.dismiss_update(),
+            move |main: &mut Main| main.install_update(rendered),
+            move |main: &mut Main| main.dismiss_update(rendered),
         ));
     }
     col()
@@ -1792,9 +2733,17 @@ fn banner_of(main: &Main) -> Option<ui::Banner> {
         _ => None,
     };
     Some(ui::Banner {
-        title: main.t().update_available(&info.version),
+        title: if matches!(main.updates.status, updater::Status::Ready(_)) {
+            main.t().settings.update_quit_hint.to_owned()
+        } else {
+            main.updates
+                .progress()
+                .map(|stage| main.t().update_progress(stage))
+                .unwrap_or_else(|| main.t().update_available(&info.version))
+        },
         error,
-        installing: matches!(main.updates.status, updater::Status::Installing(_)),
+        installing: main.updates.progress().is_some(),
+        ready: matches!(main.updates.status, updater::Status::Ready(_)),
     })
 }
 

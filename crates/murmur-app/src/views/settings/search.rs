@@ -111,6 +111,12 @@ const ENTRIES: &[Entry] = &[
     ),
     entry!(
         Recording,
+        "settings-backup-microphone",
+        backup_microphone,
+        "input backup microphone 予備マイク"
+    ),
+    entry!(
+        Recording,
         "settings-language",
         language,
         "speech language 音声認識"
@@ -145,6 +151,12 @@ const ENTRIES: &[Entry] = &[
         suggestion,
         "meeting prompt notification 会議 通知"
     ),
+    Entry {
+        tab: Recording,
+        key: "settings-agent-setup",
+        label: |s| s.agent_setup().title,
+        aliases: "agents setup mcp codex claude code opencode cli エージェント 連携 接続",
+    },
     entry!(
         Recording,
         "settings-meetings-agent-access",
@@ -238,9 +250,21 @@ const ENTRIES: &[Entry] = &[
     ),
     Entry {
         tab: Output,
+        key: "settings-output-rules",
+        label: |s| s.rules().title,
+        aliases: "recipe steps preview sample 試す 原文 改行 出力ルール",
+    },
+    Entry {
+        tab: Output,
         key: "settings-profiles",
         label: |s| s.profiles().title,
         aliases: "app profile per app application アプリ別 プロファイル",
+    },
+    Entry {
+        tab: Output,
+        key: "settings-modes",
+        label: |s| s.modes().title,
+        aliases: "custom named mode preset dictation カスタム モード 音声入力",
     },
     entry!(
         Privacy,
@@ -259,6 +283,12 @@ const ENTRIES: &[Entry] = &[
         key: "settings-quick-history",
         label: |s| s.history.quick_history,
         aliases: "paste last quick history 履歴",
+    },
+    Entry {
+        tab: Privacy,
+        key: "settings-history-reformat",
+        label: |s| s.history_reformat().enabled,
+        aliases: "history rewrite style preview 履歴 書き直し 再整形",
     },
     entry!(
         Privacy,
@@ -383,7 +413,7 @@ fn destination(main: &Main, entry: Entry) -> &'static str {
 fn jump(main: &mut Main, tx: &mut Tx, entry: Entry) {
     let key = destination(main, entry);
     main.settings_ui.search.close();
-    main.settings_ui.tab = entry.tab;
+    main.settings_ui.select_tab(entry.tab);
     tx.scroll_into_view_in("settings-tab-panel", key);
     tx.focus(
         if key == "settings-meetings-export-folder" {
@@ -396,8 +426,10 @@ fn jump(main: &mut Main, tx: &mut Tx, entry: Entry) {
 }
 
 fn open(main: &mut Main, tx: &mut Tx) {
+    main.settings_ui.agent_setup.close();
     main.settings_ui.open = None;
     main.settings_ui.listening = None;
+    main.settings_ui.clear_retention_preview();
     main.settings_ui.search.open = true;
     tx.focus("settings-search-input", true);
 }
@@ -409,7 +441,7 @@ fn close(main: &mut Main, tx: &mut Tx) {
 
 pub(crate) fn shortcut(main: &mut Main, event: &KeyEvent, tx: &mut Tx) -> bool {
     if main.tab() != Tab::Settings
-        || main.quick_history.open
+        || main.private_editor_open()
         || !main.settings().onboarding_completed
         || main.confirm().is_some()
         || main.settings_ui.listening.is_some()

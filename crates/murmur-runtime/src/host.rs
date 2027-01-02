@@ -26,7 +26,10 @@ pub type Host = Arc<dyn RuntimeHost>;
 /// What the pill shows after every step. The shell turns this into its own pill event.
 #[derive(Debug, Clone)]
 pub struct PillSnapshot {
+    pub using_backup: bool,
+    pub mic_interrupted: bool,
     pub view: PillView,
+    pub waiting_for_meeting_mic: bool,
     pub language: Language,
     /// Present while the session has a model step (the pill shows "JA -> EN" for a translation).
     pub refine: Option<RefineKind>,
@@ -63,6 +66,35 @@ pub struct InkPoint {
     pub y: f32,
 }
 
+/// Immutable, in-memory review input; never print picture or transcript contents.
+pub struct AnnotationReview {
+    pub session: u64,
+    pub cards: Vec<AnnotationCard>,
+}
+
+pub struct AnnotationCard {
+    pub number: usize,
+    pub caption: String,
+    pub picture: Option<AnnotationPicture>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct AnnotationPicture {
+    pub png: Arc<[u8]>,
+    pub thumb_width: u32,
+    pub thumb_height: u32,
+    pub rgba: Arc<[u8]>,
+}
+
+impl std::fmt::Debug for AnnotationPicture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnnotationPicture")
+            .field("bytes", &self.png.len())
+            .field("thumbnail", &(self.thumb_width, self.thumb_height))
+            .finish()
+    }
+}
+
 /// Everything the runtime needs from the app shell. Send + Sync because the controller, the
 /// inference callbacks and the history writer all hold it.
 pub trait RuntimeHost: Send + Sync + 'static {
@@ -90,6 +122,14 @@ pub trait RuntimeHost: Send + Sync + 'static {
     fn show_main(&self);
     /// Opens the opt-in, copy-only dictation history; headless hosts have no window.
     fn show_quick_history(&self) {}
+    fn show_annotation_review(&self, _review: AnnotationReview, _settings: Arc<Settings>) -> bool {
+        false
+    }
+    /// Offers the exact transcription to a local, copy-only editor. Never writes to the clipboard.
+    /// False means no editor accepted the draft (for example, secure input or a headless host).
+    fn show_development_prompt(&self, _original: String, _language: Language) -> bool {
+        false
+    }
     /// Creates the annotations drawing layer (the feature just went on).
     fn create_overlay(&self) -> Result<(), String>;
     /// Destroys the annotations drawing layer (the feature was turned off).

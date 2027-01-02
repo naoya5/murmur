@@ -63,12 +63,22 @@ pub struct FrameInput<'a> {
 pub struct Rendered {
     /// `frames/1.png` .. in picture order.
     pub frames: Vec<PathBuf>,
+    pub previews: Vec<crate::host::AnnotationPicture>,
     pub draw_ms: u64,
     pub encode_ms: u64,
 }
 
 /// Draws the pictures into `out_dir/frames/` (created with mode 0700).
+#[cfg(test)]
 pub fn render(frames: &[FrameInput<'_>], out_dir: &Path) -> Result<Rendered, DrawError> {
+    render_for_delivery(frames, out_dir, false)
+}
+
+pub fn render_for_delivery(
+    frames: &[FrameInput<'_>],
+    out_dir: &Path,
+    review: bool,
+) -> Result<Rendered, DrawError> {
     if frames.is_empty() {
         return Err(DrawError::Empty);
     }
@@ -76,12 +86,22 @@ pub fn render(frames: &[FrameInput<'_>], out_dir: &Path) -> Result<Rendered, Dra
         return Err(DrawError::TooMany(frames.len()));
     }
     let frames_dir = out_dir.join("frames");
-    ensure_folder(out_dir)?;
-    ensure_folder(&frames_dir)?;
+    if review {
+        // Parent belongs to this live worker and must already exist. A discard may
+        // remove it at any point; never recreate it from a late worker.
+        std::fs::DirBuilder::new()
+            .mode(FOLDER_MODE)
+            .create(&frames_dir)
+            .map_err(|e| DrawError::Folder(e.to_string()))?;
+    } else {
+        ensure_folder(out_dir)?;
+        ensure_folder(&frames_dir)?;
+    }
     let fonts = Fonts::load();
     let mut draw_ms = 0u64;
     let mut encode_ms = 0u64;
     let mut frame_paths = Vec::with_capacity(frames.len());
+    let mut previews = Vec::new();
     for frame in frames {
         let t = Instant::now();
         let canvas = Canvas::new(frame.picture.clone())?;
@@ -99,12 +119,28 @@ pub fn render(frames: &[FrameInput<'_>], out_dir: &Path) -> Result<Rendered, Dra
         draw_ms += t.elapsed().as_millis() as u64;
         let t = Instant::now();
         let path = frames_dir.join(format!("{}.png", frame.n));
-        canvas.write_png(&path)?;
+        if review {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let picture = canvas.review_picture()?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(super::image::FILE_MODE)
+                .open(&path)
+                .map_err(|e| ImageError::Write(e.to_string()))?;
+            file.write_all(&picture.png)
+                .map_err(|e| ImageError::Write(e.to_string()))?;
+            previews.push(picture);
+        } else {
+            canvas.write_png(&path)?;
+        }
         encode_ms += t.elapsed().as_millis() as u64;
         frame_paths.push(path);
     }
     Ok(Rendered {
         frames: frame_paths,
+        previews,
         draw_ms,
         encode_ms,
     })
@@ -403,5 +439,65 @@ mod tests {
             Err(DrawError::TooMany(n)) if n == MAX_KEYFRAMES + 1
         ));
         std::fs::remove_dir_all(out).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::super::image;
+    use super::*;
+    #[test]
+    fn compact_review_preserves_identical_full_size_ink_and_exact_clipboard_bytes() {
+        let fixture = std::env::temp_dir().join(format!("murmur-review-{}", uuid::Uuid::new_v4()));
+        let mut sizes = Vec::new();
+        for style in 0..3 {
+            let mut bmp = Bitmap::new(1200, 745).unwrap();
+            for (i, px) in bmp.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = i % 1200;
+                let y = i / 1200;
+                let level = match style {
+                    0 => {
+                        if x > 63 && x % 8 < 5 && (x / 8 + y / 14) % 11 < 7 && y % 14 < 7 {
+                            39
+                        } else {
+                            245
+                        }
+                    }
+                    1 => ((x / 9 + y / 7) % 256) as u8,
+                    _ => ((x * 73939133) ^ (y * 73472237)) as u8,
+                };
+                px[..3].fill(level);
+            }
+            let marks = [Mark {
+                keyframe: 1,
+                label: 1,
+                t0_ms: 1100,
+                t1_ms: 1101,
+                strokes: vec![vec![(0.06, 0.21)], vec![(0.15, 0.60), (0.75, 0.60)]],
+            }];
+            let frames = [FrameInput {
+                n: 1,
+                picture: &bmp,
+                marks: &marks,
+            }];
+            let base = render(&frames, &fixture.join(format!("original-{style}"))).unwrap();
+            std::fs::create_dir(fixture.join(format!("review-{style}"))).unwrap();
+            let reviewed =
+                render_for_delivery(&frames, &fixture.join(format!("review-{style}")), true)
+                    .unwrap();
+            let original = std::fs::read(&base.frames[0]).unwrap();
+            let candidate = std::fs::read(&reviewed.frames[0]).unwrap();
+            assert!(candidate.len() <= original.len());
+            assert_eq!(candidate.as_slice(), reviewed.previews[0].png.as_ref());
+            assert_eq!(
+                image::read_png(&base.frames[0]).unwrap(),
+                image::read_png(&reviewed.frames[0]).unwrap()
+            );
+            assert_eq!(reviewed.previews[0].thumb_width, 800);
+            assert!(base.previews.is_empty());
+            sizes.push((original.len(), candidate.len()));
+        }
+        eprintln!("synthetic original/review PNG bytes (flat, gradient, patterned): {sizes:?}");
+        std::fs::remove_dir_all(&fixture).unwrap();
     }
 }

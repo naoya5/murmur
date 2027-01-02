@@ -7,13 +7,16 @@
 //! Where: the file lives at `<app data dir>/murmur.db`; the controller calls `Store` after the paste (G9);
 //!        `crates/murmur-app`'s History view reads it through the shell's snapshot.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use murmur_core::Language;
-use murmur_core::meetings::{ErrorCode, RecordState, Source, Warning};
+use murmur_core::meetings::{
+    ErrorCode, MAX_CAPTURE_MS, MarkerId, RecordState, Source, TurnId, Warning, marker_label,
+};
 use murmur_core::metrics::{Counts, DayTotals};
 use murmur_core::refine::{RefineKind, RefineStatus};
 use rusqlite::types::ValueRef;
@@ -22,7 +25,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::meeting_scratch::MAX_MARKERS;
 
+mod capture_retention;
+pub use capture_retention::RetentionPreview;
+mod imported_meetings;
 mod meeting_notes;
+pub use imported_meetings::{ImportDetail, ImportId, ImportSummary, ImportTurn};
+pub(crate) use imported_meetings::{MAX_IMPORT_TURNS, import_title};
 
 /// Append-only. Index N holds the SQL that takes `user_version` N to N + 1. Never edit a shipped entry.
 const MIGRATIONS: &[&str] = &[
@@ -119,6 +127,48 @@ const MIGRATIONS: &[&str] = &[
         at_ms INTEGER NOT NULL CHECK (at_ms >= 0),
         PRIMARY KEY (meeting_id, ordinal)
     );",
+    // Migration 7: optional names for saved user bookmarks, never exported or used by AI.
+    "ALTER TABLE meeting_markers ADD COLUMN label TEXT;",
+    // Migration 8: transcript mutations advance a monotonic revision, never renumber turns.
+    "ALTER TABLE meetings ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 0
+        CHECK(content_revision BETWEEN 0 AND 4294967295);",
+    // Migration 9: imported audio is a different origin, never a third capture source.
+    // Do NOT add these tables to the CLI/MCP read allowlist.
+    "CREATE TABLE imported_meetings (
+        id TEXT PRIMARY KEY,
+        created_at_ms INTEGER NOT NULL,
+        duration_frames INTEGER NOT NULL CHECK(duration_frames BETWEEN 1 AND 57600000),
+        title TEXT,
+        language TEXT NOT NULL
+    );
+    CREATE INDEX idx_imported_meetings_created ON imported_meetings(created_at_ms DESC);
+    CREATE TABLE imported_turns (
+        import_id TEXT NOT NULL REFERENCES imported_meetings(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 0 AND 4294967295),
+        start_frame INTEGER NOT NULL CHECK(start_frame >= 0),
+        end_frame INTEGER NOT NULL CHECK(end_frame > start_frame),
+        text TEXT NOT NULL,
+        PRIMARY KEY(import_id,ordinal)
+    );",
+    // Migration 10: private project labels belong to retained captured meetings only.
+    // No independent tag catalog: removing its last meeting removes the label, too.
+    "CREATE TABLE meeting_tags (
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        label TEXT NOT NULL COLLATE NOCASE CHECK(length(label) BETWEEN 1 AND 32),
+        PRIMARY KEY(meeting_id,label)
+    ) WITHOUT ROWID;
+    CREATE INDEX idx_meeting_tags_label ON meeting_tags(label,meeting_id);",
+    // Keep policy and captured rows in the same transaction. CLI readers can never see a half-applied change.
+    "CREATE TABLE capture_retention (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+      days INTEGER NOT NULL CHECK(days IN (1,3,7,30)),
+      generation INTEGER NOT NULL CHECK(generation>=0));
+     INSERT INTO capture_retention VALUES(1,7,0);
+     CREATE TABLE retired_capture_scratch (id TEXT PRIMARY KEY) WITHOUT ROWID;
+     UPDATE meetings SET schema_version=2 WHERE schema_version=1;
+     CREATE TRIGGER migrate_legacy_capture_insert AFTER INSERT ON meetings
+       WHEN NEW.schema_version=1 BEGIN
+       UPDATE meetings SET schema_version=2 WHERE id=NEW.id;
+     END;",
 ];
 
 macro_rules! annotation_columns {
@@ -198,9 +248,13 @@ macro_rules! meeting_select_columns {
     () => {
         "id, schema_version, started_at_ms, ended_at_ms, duration_ms, title, state, \
          language, model_id, warnings, error, \
-         (SELECT COUNT(*) FROM meeting_turns t WHERE t.meeting_id = meetings.id)"
+         (SELECT COUNT(*) FROM meeting_turns t WHERE t.meeting_id = meetings.id), content_revision"
     };
 }
+
+mod meeting_search;
+mod meeting_tags;
+pub use meeting_search::MatchLocation;
 
 /// One stored meeting. No transcript text: the list never needs it, and a `Debug` line never
 /// carries words (G7).
@@ -220,6 +274,7 @@ pub struct MeetingRow {
     pub error: Option<ErrorCode>,
     /// How many turns the record has (read from the subselect; 0 after an insert).
     pub turns: u32,
+    pub content_revision: u32,
 }
 
 impl std::fmt::Debug for MeetingRow {
@@ -240,19 +295,48 @@ impl std::fmt::Debug for MeetingRow {
 /// One stored utterance. Its `Debug` redacts the words (G7).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRow {
+    /// Identity within the meeting; the capture assigns it once, after final ordering.
+    pub ordinal: TurnId,
     pub source: Source,
     pub start_frame: u64,
     pub end_frame: u64,
     pub text: String,
 }
 
+impl TurnRow {
+    /// Stored rows are sorted by ordinal, including when a particular id is absent.
+    pub fn by_id(rows: &[Self], id: TurnId) -> Option<&Self> {
+        rows.binary_search_by_key(&id, |row| row.ordinal)
+            .ok()
+            .and_then(|index| rows.get(index))
+    }
+}
+
 impl std::fmt::Debug for TurnRow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TurnRow")
+            .field("ordinal", &self.ordinal)
             .field("source", &self.source)
             .field("start_frame", &self.start_frame)
             .field("end_frame", &self.end_frame)
             .field("chars", &self.text.chars().count())
+            .finish()
+    }
+}
+
+/// A saved moment. The user label is private, including in Debug output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MarkerRow {
+    pub ordinal: MarkerId,
+    pub at_ms: u64,
+    pub label: Option<String>,
+}
+
+impl std::fmt::Debug for MarkerRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarkerRow")
+            .field("ordinal", &self.ordinal)
+            .field("at_ms", &self.at_ms)
             .finish()
     }
 }
@@ -346,6 +430,8 @@ pub enum StoreError {
     Db(String),
     #[error("file error: {0}")]
     Io(String),
+    #[error("history is in use; try again")]
+    DictationBusy,
     #[error("no such history item")]
     NotFound,
     #[error("database schema version {0} is newer than this app supports")]
@@ -362,8 +448,28 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+/// A quick-history page holds excerpts only, not whole dictations or audio metadata.
+pub struct QuickPreview {
+    pub id: String,
+    pub created_at_ms: i64,
+    pub processed: String,
+    pub original: Option<String>,
+}
+
+pub const QUICK_PAGE_SIZE: usize = 8;
+
+// SQLite trim() defaults to ASCII space. Rust str::trim uses Unicode White_Space.
+const WHITE_SPACE: &str = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+
 pub struct Store {
+    dictation_removal: AtomicU64,
+    dictation_clipboard: RwLock<()>,
+    retention_days: std::sync::atomic::AtomicU8,
+    retention_gate: std::sync::RwLock<()>,
     conn: Mutex<Connection>,
+    // Only in-process publication and explicit deletion of the same meeting contend.
+    // Weak entries are swept so retention or long-running use cannot grow this map forever.
+    meeting_gates: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
 
 impl Store {
@@ -385,8 +491,18 @@ impl Store {
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         migrate(&mut conn, migrations)?;
+        let retention = if migrations.len() >= 11 {
+            capture_retention::policy(&conn)?.0
+        } else {
+            Default::default()
+        };
         Ok(Store {
+            dictation_removal: AtomicU64::new(0),
+            dictation_clipboard: RwLock::new(()),
+            retention_days: std::sync::atomic::AtomicU8::new(retention as u8),
+            retention_gate: Default::default(),
             conn: Mutex::new(conn),
+            meeting_gates: Mutex::new(HashMap::new()),
         })
     }
 
@@ -524,25 +640,63 @@ impl Store {
         row.transpose()
     }
 
-    /// Most recent completed dictations eligible for the copy-only history picker.
-    pub fn recent_successes(
+    /// Do not allow deletion or a second publish to finish inside an admitted clipboard
+    /// write. Never hold the global SQLite connection across clipboard I/O or wait on the OS
+    /// pasteboard from a deletion thread: a conflicting operation explicitly asks for a retry.
+    pub fn try_quick_publish<R>(&self, publish: impl FnOnce() -> R) -> Result<R, StoreError> {
+        let _guard = self
+            .dictation_clipboard
+            .try_write()
+            .map_err(|_| StoreError::DictationBusy)?;
+        Ok(publish())
+    }
+
+    /// Cheap visibility fence for in-process dictation deletions; not a persisted identifier.
+    pub fn dictation_removal(&self) -> u64 {
+        self.dictation_removal.load(Ordering::Acquire)
+    }
+
+    /// One page of retained, successful dictations. The timestamp/id cursor remains stable when
+    /// another dictation arrives. The ninth row only indicates that there is another page.
+    pub fn quick_history_page(
         &self,
         cutoff_ms: i64,
-        limit: u32,
-    ) -> Result<Vec<TranscriptRow>, StoreError> {
+        query: &str,
+        before: Option<&(i64, String)>,
+    ) -> Result<(u64, Vec<QuickPreview>), StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare_cached(concat!(
-            "SELECT ",
-            columns!(),
-            " FROM transcripts WHERE status = 'ok' AND text IS NOT NULL AND text != ''
-              AND created_at >= ?1 ORDER BY created_at DESC, id DESC LIMIT ?2"
-        ))?;
-        let rows = stmt.query_map(params![cutoff_ms, limit], read_row)?;
-        let mut result = Vec::new();
-        for row in rows {
-            result.push(row??);
-        }
-        Ok(result)
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, created_at, substr(trim(text, ?5), 1, 221),
+                 substr(trim(original, ?5), 1, 221)
+             FROM (SELECT id, created_at, text, status,
+                 CASE WHEN trim(raw_text, ?5) != '' THEN raw_text ELSE pre_refine_text END AS original
+                 FROM transcripts)
+             WHERE status = 'ok' AND trim(text, ?5) != ''
+             AND created_at >= ?1 AND created_at <= ?2
+             AND (?3 IS NULL OR (created_at, id) < (?2, ?3))
+             AND (?4 IS NULL OR text LIKE ?4 ESCAPE '\\' OR original LIKE ?4 ESCAPE '\\')
+             ORDER BY created_at DESC, id DESC LIMIT ?6"
+        )?;
+        let rows = stmt.query_map(
+            params![
+                cutoff_ms,
+                before.map_or(i64::MAX, |(ms, _)| *ms),
+                before.map(|(_, id)| id.as_str()),
+                like_pattern(query),
+                WHITE_SPACE,
+                (QUICK_PAGE_SIZE + 1) as i64,
+            ],
+            |r| {
+                Ok(QuickPreview {
+                    id: r.get(0)?,
+                    created_at_ms: r.get(1)?,
+                    processed: r.get(2)?,
+                    original: r.get::<_, Option<String>>(3)?.filter(|s| !s.is_empty()),
+                })
+            },
+        )?;
+        let result = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok((self.dictation_removal(), result))
     }
 
     /// Newest first. `query` is a plain substring (empty = everything); `%` and `_` are literal.
@@ -622,6 +776,10 @@ impl Store {
 
     /// Returns the audio path to delete (if the item had one). Totals are untouched.
     pub fn delete(&self, id: &str) -> Result<Option<String>, StoreError> {
+        let _guard = self
+            .dictation_clipboard
+            .try_read()
+            .map_err(|_| StoreError::DictationBusy)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let path: Option<String> = tx
@@ -632,32 +790,52 @@ impl Store {
             )
             .optional()?
             .flatten();
-        tx.execute("DELETE FROM transcripts WHERE id = ?1", [id])?;
+        let changed = tx.execute("DELETE FROM transcripts WHERE id = ?1", [id])?;
         tx.commit()?;
+        if changed != 0 {
+            self.dictation_removal.fetch_add(1, Ordering::Release);
+        }
         Ok(path)
     }
 
     /// Deletes all history; returns the audio paths to delete. Totals are untouched.
     pub fn delete_all(&self) -> Result<Vec<String>, StoreError> {
+        let _guard = self
+            .dictation_clipboard
+            .try_read()
+            .map_err(|_| StoreError::DictationBusy)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let paths = audio_paths_where(&tx, "1 = 1", [])?;
-        tx.execute("DELETE FROM transcripts", [])?;
+        let changed = tx.execute("DELETE FROM transcripts", [])?;
         tx.commit()?;
+        if changed != 0 {
+            self.dictation_removal.fetch_add(1, Ordering::Release);
+        }
         Ok(paths)
     }
 
     /// Retention: deletes `ok` items created before `cutoff_ms`; returns their audio paths (normally none).
     /// Failed and recovered items keep their audio until the user retries or deletes them.
     pub fn purge_before(&self, cutoff_ms: i64) -> Result<Vec<String>, StoreError> {
+        // Unlike an explicit delete, scheduled retention has nobody to click Retry. Queue the
+        // background purge behind an admitted copy, without holding the SQLite connection;
+        // normal reads/writes stay available while the pasteboard completes.
+        let _guard = self
+            .dictation_clipboard
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let paths = audio_paths_where(&tx, "status = 'ok' AND created_at < ?1", [cutoff_ms])?;
-        tx.execute(
+        let changed = tx.execute(
             "DELETE FROM transcripts WHERE status = 'ok' AND created_at < ?1",
             [cutoff_ms],
         )?;
         tx.commit()?;
+        if changed != 0 {
+            self.dictation_removal.fetch_add(1, Ordering::Release);
+        }
         Ok(paths)
     }
 
@@ -734,7 +912,17 @@ impl Store {
     /// Commits a finished meeting and its turns in one transaction. Fails if the id exists: a
     /// retry uses [`Store::complete_meeting`].
     pub fn insert_meeting(&self, row: &MeetingRow, turns: &[TurnRow]) -> Result<(), StoreError> {
-        self.write_meeting(row, turns, &[], false)
+        self.insert_meeting_with_markers(row, turns, &[])
+    }
+
+    /// Commits a new record from a capture with its exact bookmark offsets.
+    pub fn insert_meeting_with_markers(
+        &self,
+        row: &MeetingRow,
+        turns: &[TurnRow],
+        markers: &[u64],
+    ) -> Result<(), StoreError> {
+        self.write_meeting(row, turns, markers, false)
     }
 
     /// Replaces a draft with its finished form, in one transaction.
@@ -751,17 +939,36 @@ impl Store {
         markers: &[u64],
         replace: bool,
     ) -> Result<(), StoreError> {
+        if markers.len() > MAX_MARKERS || markers.iter().any(|&time| time > MAX_CAPTURE_MS) {
+            return Err(StoreError::BadValue("meeting_markers"));
+        }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         if replace {
-            tx.execute("DELETE FROM meetings WHERE id = ?1", [&row.id])?;
+            // Retry may replace only an interrupted draft, never a final record. A first
+            // interrupted capture can create its draft; a final retry requires that draft
+            // still exist (no resurrection after deletion or retention).
+            let current: Option<(String, u32)> = tx
+                .query_row(
+                    "SELECT state, content_revision FROM meetings WHERE id = ?1",
+                    [&row.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match current {
+                Some((state, 0)) if state == RecordState::Interrupted.code() => {
+                    tx.execute("DELETE FROM meetings WHERE id = ?1", [&row.id])?;
+                }
+                None if row.state == RecordState::Interrupted => {}
+                _ => return Err(StoreError::BadValue("meetings.retry_target")),
+            }
         }
         Self::insert_meeting_on(&tx, row, turns)?;
         {
             let mut insert = tx.prepare_cached(
                 "INSERT INTO meeting_markers (meeting_id, ordinal, at_ms) VALUES (?1,?2,?3)",
             )?;
-            for (ordinal, at_ms) in markers.iter().take(MAX_MARKERS).enumerate() {
+            for (ordinal, at_ms) in markers.iter().enumerate() {
                 insert.execute(params![row.id, ordinal as i64, to_i64(*at_ms)])?;
             }
         }
@@ -769,13 +976,66 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn meeting_markers(&self, id: &str) -> Result<Vec<u64>, StoreError> {
+    pub(crate) fn meeting_markers(&self, id: &str) -> Result<Vec<MarkerRow>, StoreError> {
         let conn = self.conn();
         let mut read = conn.prepare_cached(
-            "SELECT at_ms FROM meeting_markers WHERE meeting_id = ?1 ORDER BY ordinal LIMIT ?2",
+            "SELECT ordinal, at_ms, label FROM meeting_markers WHERE meeting_id = ?1 ORDER BY at_ms, ordinal LIMIT ?2",
         )?;
-        let rows = read.query_map(params![id, MAX_MARKERS as i64], |r| Ok(to_u64(r.get(0)?)))?;
-        rows.collect::<Result<_, _>>().map_err(Into::into)
+        let mut rows = read.query(params![id, (MAX_MARKERS + 1) as i64])?;
+        let mut markers = Vec::new();
+        while let Some(r) = rows.next()? {
+            let ordinal = MarkerId(r.get::<_, u32>(0)?);
+            let at_ms = u64::try_from(r.get::<_, i64>(1)?)
+                .map_err(|_| StoreError::BadValue("meeting_markers.at_ms"))?;
+            let label = r.get::<_, Option<String>>(2)?;
+            if markers.len() >= MAX_MARKERS
+                || ordinal.0 >= MAX_MARKERS as u32
+                || at_ms > MAX_CAPTURE_MS
+                || label
+                    .as_deref()
+                    .is_some_and(|name| marker_label(name) != Some(Some(name)))
+            {
+                return Err(StoreError::BadValue("meeting_markers"));
+            }
+            markers.push(MarkerRow {
+                ordinal,
+                at_ms,
+                label,
+            });
+        }
+        Ok(markers)
+    }
+
+    /// Only a finalized, retained record can be named. Match the expected moment and
+    /// previous value; a stale command cannot edit another row or overwrite a newer name.
+    pub(crate) fn name_meeting_marker(
+        &self,
+        id: &str,
+        marker: &MarkerRow,
+        name: Option<&str>,
+        cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        if marker.ordinal.0 >= MAX_MARKERS as u32
+            || marker.at_ms > MAX_CAPTURE_MS
+            || name.is_some_and(|label| marker_label(label) != Some(Some(label)))
+        {
+            return Err(StoreError::BadValue("meeting_markers.label"));
+        }
+        let changed = self.conn().execute(
+            "UPDATE meeting_markers SET label = ?1
+             WHERE meeting_id = ?2 AND ordinal = ?3 AND at_ms = ?4 AND label IS ?5
+             AND EXISTS (SELECT 1 FROM meetings WHERE id = ?2 AND state IN ('ready','partial')
+                 AND started_at_ms >= ?6)",
+            params![
+                name,
+                id,
+                marker.ordinal.0,
+                to_i64(marker.at_ms),
+                marker.label,
+                cutoff_ms
+            ],
+        )?;
+        Ok(changed == 1)
     }
 
     fn insert_meeting_on(
@@ -807,10 +1067,10 @@ impl Store {
             "INSERT INTO meeting_turns (meeting_id, ordinal, source, start_frame, end_frame, text)
              VALUES (?1,?2,?3,?4,?5,?6)",
         )?;
-        for (ordinal, turn) in turns.iter().enumerate() {
+        for turn in turns {
             stmt.execute(params![
                 row.id,
-                i64::try_from(ordinal).unwrap_or(i64::MAX),
+                turn.ordinal.0,
                 turn.source.code(),
                 to_i64(turn.start_frame),
                 to_i64(turn.end_frame),
@@ -829,45 +1089,6 @@ impl Store {
             " FROM meetings ORDER BY started_at_ms DESC, id DESC LIMIT ?1"
         ))?;
         let rows = stmt.query_map([limit], meeting_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row??);
-        }
-        Ok(out)
-    }
-
-    /// Search all retained meetings, not just the recent list. The only transcript data that
-    /// leaves SQLite is the first matching frame. SQLite lower() folds ASCII; other scripts,
-    /// including Japanese, match literally. No LIKE wildcards, FTS copy or search history.
-    pub fn search_meetings(
-        &self,
-        query: &str,
-        cutoff_ms: i64,
-    ) -> Result<Vec<(MeetingRow, Option<u64>)>, StoreError> {
-        let query = query.trim();
-        if query.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn();
-        let mut stmt = conn.prepare_cached(concat!(
-            "WITH hits AS (
-                SELECT meeting_id, MIN(start_frame) AS first_frame
-                FROM meeting_turns WHERE instr(lower(text), lower(?1)) > 0
-                GROUP BY meeting_id
-             )
-             SELECT ",
-            meeting_select_columns!(),
-            ", hits.first_frame FROM meetings LEFT JOIN hits ON hits.meeting_id = meetings.id
-             WHERE started_at_ms >= ?2 AND (hits.first_frame IS NOT NULL
-                OR instr(lower(title), lower(?1)) > 0
-                OR instr(strftime('%Y-%m-%d %H:%M', started_at_ms/1000, 'unixepoch', 'localtime'),
-                         replace(?1, '/', '-')) > 0)
-             ORDER BY started_at_ms DESC, id DESC"
-        ))?;
-        let rows = stmt.query_map(rusqlite::params![query, cutoff_ms], |row| {
-            let frame = row.get::<_, Option<i64>>("first_frame")?.map(to_u64);
-            Ok(meeting_row(row)?.map(|meeting| (meeting, frame)))
-        })?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row??);
@@ -896,35 +1117,160 @@ impl Store {
 
     fn meeting_turns_on(conn: &Connection, id: &str) -> Result<Vec<TurnRow>, StoreError> {
         let mut stmt = conn.prepare_cached(
-            "SELECT source, start_frame, end_frame, text FROM meeting_turns
+            "SELECT ordinal, source, start_frame, end_frame, text FROM meeting_turns
              WHERE meeting_id = ?1 ORDER BY ordinal ASC",
         )?;
         let rows = stmt.query_map([id], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
+                TurnId(row.get::<_, u32>(0)?),
+                row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (source, start, end, text) = row?;
-            let Some(source) = Source::from_code(&source) else {
-                continue;
-            };
+            let (ordinal, source, start_frame, end_frame, text) = row?;
+            let source =
+                Source::from_code(&source).ok_or(StoreError::BadValue("meeting_turns.source"))?;
             out.push(TurnRow {
+                ordinal,
                 source,
-                start_frame: to_u64(start),
-                end_frame: to_u64(end),
+                start_frame: u64::try_from(start_frame)
+                    .map_err(|_| StoreError::BadValue("meeting_turns.start_frame"))?,
+                end_frame: u64::try_from(end_frame)
+                    .map_err(|_| StoreError::BadValue("meeting_turns.end_frame"))?,
                 text,
             });
         }
         Ok(out)
     }
 
+    /// A busy output is not allowed to block recording, settings or unrelated DB
+    /// operations. Try the per-meeting gate and report busy instead of waiting.
+    pub(crate) fn try_meeting_gate<T>(
+        &self,
+        id: &str,
+        job: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let Ok(_retention) = self.retention_gate.try_read() else {
+            return Ok(None);
+        };
+        let gate = {
+            let mut gates = self
+                .meeting_gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            gates.retain(|_, gate| gate.strong_count() != 0);
+            if let Some(existing) = gates.get(id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let gate = Arc::new(Mutex::new(()));
+                gates.insert(id.to_owned(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        let Ok(guard) = gate.try_lock() else {
+            return Ok(None);
+        };
+        let result = job();
+        drop(guard);
+        result.map(Some)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_meeting_turns(
+        &self,
+        id: &str,
+        revision: u32,
+        ordinals: &[TurnId],
+        cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        self.try_meeting_gate(id, || {
+            self.remove_meeting_turns_under_gate(id, revision, ordinals, cutoff_ms)
+        })
+        .map(|value| value.unwrap_or(false))
+    }
+
+    /// One atomic mutation: expected revision, exact stable IDs, retained final record.
+    /// No compaction of ordinals, no shadow transcript, no stale quote set.
+    pub(crate) fn remove_meeting_turns_under_gate(
+        &self,
+        id: &str,
+        revision: u32,
+        ordinals: &[TurnId],
+        cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let Some(next) = revision.checked_add(1) else {
+            return Ok(false);
+        };
+        if ordinals.is_empty() || ordinals.iter().collect::<HashSet<_>>().len() != ordinals.len() {
+            return Ok(false);
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE meetings SET content_revision=?1 WHERE id=?2 AND content_revision=?3
+              AND started_at_ms >= ?4 AND state IN ('ready','partial')",
+            params![next, id, revision, cutoff_ms],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        for ordinal in ordinals {
+            if tx.execute(
+                "DELETE FROM meeting_turns WHERE meeting_id=?1 AND ordinal=?2",
+                params![id, ordinal.0],
+            )? != 1
+            {
+                return Ok(false);
+            }
+        }
+        tx.execute("DELETE FROM meeting_notes WHERE meeting_id=?1", [id])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Final revision/expiry check; keep the meeting gate, not a global DB lock,
+    /// during external IO. The gate is acquired before the runtime lock.
+    pub(crate) fn can_publish_meeting(
+        &self,
+        id: &str,
+        revision: u32,
+        cutoff_ms: i64,
+    ) -> Result<bool, StoreError> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM meetings WHERE id=?1 AND content_revision=?2
+              AND started_at_ms>=?3 AND state IN ('ready','partial'))",
+            params![id, revision, cutoff_ms],
+            |row| row.get(0),
+        )?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_meeting<T>(
+        &self,
+        id: &str,
+        revision: u32,
+        cutoff_ms: i64,
+        output: impl FnOnce() -> T,
+    ) -> Result<Option<T>, StoreError> {
+        self.try_meeting_gate(id, || {
+            Ok(self
+                .can_publish_meeting(id, revision, cutoff_ms)?
+                .then(output))
+        })
+        .map(Option::flatten)
+    }
+
     /// Deletes a record and its turns in one transaction. Returns whether a row existed.
     pub fn delete_meeting(&self, id: &str) -> Result<bool, StoreError> {
+        self.try_meeting_gate(id, || self.delete_meeting_under_gate(id))?
+            .ok_or(StoreError::BadValue("meetings.output_busy"))
+    }
+
+    fn delete_meeting_under_gate(&self, id: &str) -> Result<bool, StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM meeting_turns WHERE meeting_id = ?1", [id])?;
@@ -935,7 +1281,8 @@ impl Store {
 
     /// Retention: deletes the records that started before `cutoff_ms` and returns their ids, so
     /// the caller can remove their scratch folders.
-    pub fn purge_meetings_before(&self, cutoff_ms: i64) -> Result<Vec<String>, StoreError> {
+    #[cfg(test)]
+    pub(crate) fn purge_meetings_before(&self, cutoff_ms: i64) -> Result<Vec<String>, StoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let ids = {
@@ -960,7 +1307,8 @@ impl Store {
     /// Every meeting id the database still knows (orphan scratch cleanup).
     pub fn meeting_ids(&self) -> Result<HashSet<String>, StoreError> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id FROM meetings")?;
+        let mut stmt =
+            conn.prepare("SELECT id FROM meetings UNION SELECT id FROM retired_capture_scratch")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = HashSet::new();
         for row in rows {
@@ -1174,6 +1522,7 @@ fn meeting_row(r: &Row<'_>) -> rusqlite::Result<Result<MeetingRow, StoreError>> 
         warnings,
         error,
         turns: u32::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
+        content_revision: r.get(12)?,
     }))
 }
 
@@ -1336,6 +1685,65 @@ mod tests {
             error: Some("boom".into()),
             ..row(id, created, "")
         }
+    }
+
+    #[test]
+    fn quick_search_only_matches_the_original_that_can_actually_be_copied() {
+        let db = Store::open_in_memory().unwrap();
+        let mut available = row("available", 2, "final");
+        available.raw_text = Some("raw literal".into());
+        available.pre_refine_text = Some("hidden version".into());
+        db.insert(&available).unwrap();
+        let mut fallback = row("fallback", 1, &"表".repeat(5000));
+        fallback.raw_text = Some("\t\u{3000}".into());
+        fallback.pre_refine_text = Some("visible fallback".into());
+        db.insert(&fallback).unwrap();
+        assert!(
+            db.quick_history_page(0, "hidden", None)
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        let matched = db.quick_history_page(0, "visible", None).unwrap().1;
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, "fallback");
+        assert_eq!(matched[0].original.as_deref(), Some("visible fallback"));
+        assert_eq!(matched[0].processed.chars().count(), 221);
+        let matched = db.quick_history_page(0, "raw literal", None).unwrap().1;
+        assert_eq!(matched[0].original.as_deref(), Some("raw literal"));
+    }
+
+    #[test]
+    fn quick_picker_cursor_literal_search_and_retention_do_not_mix_records() {
+        let store = Store::open_in_memory().unwrap();
+        for i in 0..14 {
+            let mut record = row(&format!("id-{i:02}"), 500, "processed");
+            record.raw_text = Some(if i == 2 {
+                "試験%_".into()
+            } else {
+                "pQr".into()
+            });
+            store.insert(&record).unwrap();
+        }
+        store.insert(&failed("failed", 500, "spool")).unwrap();
+        store.insert(&row("expired", 100, "試験%_")).unwrap();
+        let (epoch, first) = store.quick_history_page(200, "", None).unwrap();
+        assert_eq!(first.len(), 9);
+        assert_eq!(first[0].id, "id-13");
+        let cursor = (first[7].created_at_ms, first[7].id.clone());
+        store.insert(&row("future", 600, "new")).unwrap();
+        let (_, second) = store.quick_history_page(200, "", Some(&cursor)).unwrap();
+        assert_eq!(second.len(), 6);
+        assert_eq!(second[0].id, "id-05");
+        let (_, literal) = store.quick_history_page(200, "試験%_", None).unwrap();
+        assert_eq!(literal.len(), 1);
+        assert_eq!(literal[0].id, "id-02");
+        assert_eq!(
+            store.quick_history_page(200, "PQR", None).unwrap().1.len(),
+            9
+        );
+        store.purge_before(200).unwrap();
+        assert_ne!(store.dictation_removal(), epoch);
     }
 
     #[test]
@@ -1736,7 +2144,7 @@ mod tests {
 
     #[test]
     fn local_day_matches_calendar() {
-        use chrono::{Datelike, TimeZone};
+        use chrono::TimeZone;
         // Local noon on 2024-03-05 is day 19787 in every time zone.
         let noon = chrono::Local
             .with_ymd_and_hms(2024, 3, 5, 12, 0, 0)
@@ -1744,7 +2152,6 @@ mod tests {
         assert_eq!(local_day(noon.timestamp_millis()), 19_787);
         let next = chrono::Local.with_ymd_and_hms(2024, 3, 6, 0, 0, 1).unwrap();
         assert_eq!(local_day(next.timestamp_millis()), 19_788);
-        assert_eq!(noon.date_naive().year(), 2024);
         assert!(local_day(0).abs() <= 1);
     }
 
@@ -1872,7 +2279,7 @@ mod tests {
         assert_eq!(store.count("").unwrap(), 1);
         store.delete_all().unwrap();
         assert_eq!(store.list_annotations_oldest_first().unwrap().len(), 0);
-        // The database opened fresh has every migration applied.
+        // Erasing user data must not reset the schema version.
         let v: i64 = store
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))

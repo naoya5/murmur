@@ -113,9 +113,11 @@ fn an_uncooperative_result_cannot_outlive_its_preview_and_rows_are_bounded() {
     assert!(result.is_none());
     let mut snapshot = PreviewSnapshot::default();
     for start_frame in 0..80 {
-        snapshot.push(Caption {
+        snapshot.publish(Caption {
             source: Source::Microphone,
+            anchor_frame: start_frame,
             start_frame,
+            updating: false,
             raw: Arc::new(fake().raw),
         });
     }
@@ -124,6 +126,104 @@ fn an_uncooperative_result_cannot_outlive_its_preview_and_rows_are_bounded() {
     let display = Mutex::new(snapshot);
     unavailable(&display);
     assert!(display.lock().unwrap().rows.is_empty());
+}
+
+fn words(text: &str, end: usize) -> Option<MeetingWindowText> {
+    Some(MeetingWindowText {
+        raw: RawTranscript {
+            text: text.into(),
+            languages: vec![],
+        },
+        span: 0..end,
+    })
+}
+
+#[test]
+fn live_reader_revises_the_same_passage_and_preserves_repeats_both_sources_and_boundaries() {
+    let root = temp_root("preview-passages");
+    let scratch = Scratch::new(root.join("meetings"));
+    let id = uuid::Uuid::new_v4().to_string();
+    draft(&scratch, &id, 1_000, 0);
+    let preview = Preview::default();
+    let reader = reader(&id, &preview);
+    let mut tail = Tail::default();
+    let pipeline = pipeline(&root);
+    let hop = WINDOW as usize;
+    let mut tick = |n: usize, expected: [usize; 2], texts: [Option<(&str, usize)>; 2]| {
+        for source in Source::ALL {
+            write_track(&scratch, &id, source, &vec![16_384; n * hop]);
+        }
+        let mut i = 0;
+        reader
+            .poll(
+                &mut tail,
+                &scratch,
+                [reader.activated; 2],
+                &pipeline,
+                |req| {
+                    let len = req.pcm.len();
+                    assert_eq!(len, expected[i] * hop);
+                    let out = texts[i].and_then(|(text, gap)| words(text, len - gap));
+                    i += 1;
+                    Ok(out)
+                },
+            )
+            .unwrap();
+        assert_eq!(i, 2);
+        preview.display.lock().unwrap().rows.clone()
+    };
+
+    let first = tick(
+        1,
+        [1, 1],
+        [Some(("来週の打ち合。", 0)), Some(("the API", 0))],
+    );
+    assert!(first.iter().all(|r| r.updating)); // punctuation at the cut is not a pause
+    let next = tick(
+        2,
+        [2, 2],
+        [
+            Some(("来週の打ち合わせは、はい、はい。", SENTENCE_PAUSE as usize)),
+            Some(("the API API v2 endpoint", 0)),
+        ],
+    );
+    assert_eq!(next.len(), 2);
+    assert_eq!(next[0].raw.text, "来週の打ち合わせは、はい、はい。");
+    assert_eq!(next[1].raw.text, "the API API v2 endpoint");
+    assert!(!next[0].updating && next[1].updating);
+    let third = tick(3, [1, 3], [Some(("四時です", PAUSE as usize)), None]);
+    assert_eq!(third.len(), 3);
+    assert!(third.iter().all(|r| !r.updating)); // empty result keeps the previous Mac passage
+    let _ = tick(4, [1, 2], [Some(("保留", 0)), None]);
+    // A slow reader skips stale hops, does not bridge the gap and keeps the prior words.
+    let delayed = tick(7, [1, 1], [Some(("別の発言", 0)), None]);
+    assert!(delayed.iter().any(|r| r.raw.text == "保留" && !r.updating));
+    assert_eq!(delayed[0].anchor_frame, 6 * WINDOW);
+    // No endless growth on uninterrupted speech, even if it never emits punctuation.
+    let _ = tick(8, [2, 2], [Some(("long", 0)), None]);
+    let _ = tick(9, [3, 2], [Some(("longer", 0)), None]);
+    let capped = tick(10, [4, 2], [Some(("unpunctuated phrase", 0)), None]);
+    assert!(!capped[0].updating);
+    let fresh = tick(11, [1, 2], [Some(("new passage", 0)), None]);
+    assert_eq!(fresh[0].anchor_frame, 10 * WINDOW);
+    // The first clipped Mac syllable returned None. Its unpublished audio is available
+    // to recover the complete next word; silence does not erase or duplicate earlier text.
+    let recovered = tick(12, [2, 2], [None, Some(("スケジュール", PAUSE as usize))]);
+    assert!(recovered.iter().any(|r| r.source == Source::MacAudio
+        && r.anchor_frame == 10 * WINDOW
+        && r.raw.text == "スケジュール"));
+    assert_eq!(
+        Window {
+            source: Source::Microphone,
+            start: 0,
+            pcm: vec![0.0; hop]
+        }
+        .recovery_anchor(),
+        None
+    );
+    assert!(sentence_end("「もういい？」  "));
+    assert!(!sentence_end("途中、"));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -257,3 +357,5 @@ fn preview_with_models_then_reconcile_from_the_original_tracks() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+mod replay;

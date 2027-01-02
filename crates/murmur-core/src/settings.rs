@@ -9,6 +9,9 @@
 //!        in `crates/murmur-runtime/src/settings_apply.rs`; the UI edits them in
 //!        `crates/murmur-app/src/views/settings.rs`.
 
+mod dictation_modes;
+pub use dictation_modes::{DictationModes, ModeError, NamedDictationMode};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -248,6 +251,42 @@ pub fn valid_profile_bundle_id(value: &str) -> bool {
         })
 }
 
+/// The two physical inputs explicitly authorized for dictation. Labels are for display;
+/// only stable device IDs authorize capture, never a name or the current system default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupMicrophone {
+    pub primary_name: String,
+    pub primary_id: String,
+    pub backup_name: String,
+    pub backup_id: String,
+}
+
+impl BackupMicrophone {
+    pub fn valid_for(&self, primary: Option<&str>) -> bool {
+        let field =
+            |s: &str| !s.trim().is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control);
+        primary == Some(&self.primary_name)
+            && field(&self.primary_name)
+            && field(&self.backup_name)
+            && field(&self.primary_id)
+            && field(&self.backup_id)
+            && self.primary_id != self.backup_id
+    }
+}
+
+// A damaged optional route must not reset the user's unrelated settings or silently
+// switch a named primary back to the system default at the next start.
+fn read_backup_microphone<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<BackupMicrophone>, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(if value.is_object() {
+        serde_json::from_value(value).ok()
+    } else {
+        None
+    })
+}
+
 /// All user settings. Stored in `settings.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -258,6 +297,8 @@ pub struct Settings {
     pub record_mode: RecordMode,
     /// Input device name. `None` follows the system default.
     pub microphone: Option<String>,
+    #[serde(default, deserialize_with = "read_backup_microphone")]
+    pub backup_microphone: Option<BackupMicrophone>,
     pub language: Language,
     pub models: ModelChoice,
     pub haas_v15: HaasV15Settings,
@@ -268,11 +309,16 @@ pub struct Settings {
     pub dictionary: Vec<DictionaryEntry>,
     pub dictation_profiles_enabled: bool,
     pub dictation_profiles: Vec<AppDictationProfile>,
+    pub dictation_modes: DictationModes,
+    #[serde(default, deserialize_with = "crate::output_rules::decode")]
+    pub output_rules: crate::output_rules::Assignments,
     pub typing_wpm_en: u32,
     pub typing_cpm_ja: u32,
     pub history_retention: HistoryRetention,
     /// Opt-in shortcut for the local, copy-only history picker.
     pub quick_history_enabled: bool,
+    /// Opt-in, local-only text previews in the History screen.
+    pub history_reformat_enabled: bool,
     pub launch_at_login: bool,
     pub auto_check_updates: bool,
     pub ui_language: UiLanguage,
@@ -286,6 +332,8 @@ pub struct Settings {
     /// Experimental: screen annotations (pictures of the screen plus the spoken words). Off by
     /// default; while off, nothing of the feature runs.
     pub annotations_enabled: bool,
+    /// Open a private, copy-only preview instead of delivering a recording automatically.
+    pub annotations_review: bool,
     /// Hotkey that starts and stops an annotation recording (accelerator string).
     pub annotations_hotkey: String,
     /// How many days an annotation bundle is kept on disk.
@@ -328,6 +376,7 @@ impl Default for Settings {
             hotkey: "Alt+Space".to_owned(),
             record_mode: RecordMode::Toggle,
             microphone: None,
+            backup_microphone: None,
             language: Language::Ja,
             models: ModelChoice {
                 ja: crate::catalog::DEFAULT_JA_MODEL.to_owned(),
@@ -341,10 +390,13 @@ impl Default for Settings {
             dictionary: Vec::new(),
             dictation_profiles_enabled: false,
             dictation_profiles: Vec::new(),
+            dictation_modes: DictationModes::default(),
+            output_rules: Default::default(),
             typing_wpm_en: 40,
             typing_cpm_ja: 80,
             history_retention: HistoryRetention::Forever,
             quick_history_enabled: false,
+            history_reformat_enabled: false,
             launch_at_login: false,
             auto_check_updates: true,
             ui_language: UiLanguage::System,
@@ -353,6 +405,7 @@ impl Default for Settings {
             alternate_language_hotkey: None,
             onboarding_completed: false,
             annotations_enabled: false,
+            annotations_review: false,
             annotations_hotkey: DEFAULT_ANNOTATIONS_HOTKEY.to_owned(),
             annotations_retention_days: DEFAULT_ANNOTATIONS_RETENTION_DAYS,
             translate_enabled: false,
@@ -374,6 +427,7 @@ pub enum SettingKey {
     Hotkey,
     RecordMode,
     Microphone,
+    BackupMicrophone,
     Language,
     Models,
     HaasV15,
@@ -384,10 +438,13 @@ pub enum SettingKey {
     Dictionary,
     DictationProfilesEnabled,
     DictationProfiles,
+    DictationModes,
+    OutputRules,
     TypingWpmEn,
     TypingCpmJa,
     HistoryRetention,
     QuickHistoryEnabled,
+    HistoryReformatEnabled,
     LaunchAtLogin,
     AutoCheckUpdates,
     UiLanguage,
@@ -396,6 +453,7 @@ pub enum SettingKey {
     AlternateLanguageHotkey,
     OnboardingCompleted,
     AnnotationsEnabled,
+    AnnotationsReview,
     AnnotationsHotkey,
     AnnotationsRetentionDays,
     TranslateEnabled,
@@ -466,6 +524,7 @@ impl Settings {
             hotkey,
             record_mode,
             microphone,
+            backup_microphone,
             language,
             models,
             haas_v15,
@@ -476,10 +535,13 @@ impl Settings {
             dictionary,
             dictation_profiles_enabled,
             dictation_profiles,
+            dictation_modes,
+            output_rules,
             typing_wpm_en,
             typing_cpm_ja,
             history_retention,
             quick_history_enabled,
+            history_reformat_enabled,
             launch_at_login,
             auto_check_updates,
             ui_language,
@@ -488,6 +550,7 @@ impl Settings {
             alternate_language_hotkey,
             onboarding_completed,
             annotations_enabled,
+            annotations_review,
             annotations_hotkey,
             annotations_retention_days,
             translate_enabled,
@@ -508,6 +571,10 @@ impl Settings {
         check(*hotkey != new.hotkey, SettingKey::Hotkey);
         check(*record_mode != new.record_mode, SettingKey::RecordMode);
         check(*microphone != new.microphone, SettingKey::Microphone);
+        check(
+            *backup_microphone != new.backup_microphone,
+            SettingKey::BackupMicrophone,
+        );
         check(*language != new.language, SettingKey::Language);
         check(*models != new.models, SettingKey::Models);
         check(*haas_v15 != new.haas_v15, SettingKey::HaasV15);
@@ -533,6 +600,11 @@ impl Settings {
             *dictation_profiles != new.dictation_profiles,
             SettingKey::DictationProfiles,
         );
+        check(
+            *dictation_modes != new.dictation_modes,
+            SettingKey::DictationModes,
+        );
+        check(*output_rules != new.output_rules, SettingKey::OutputRules);
         check(*typing_wpm_en != new.typing_wpm_en, SettingKey::TypingWpmEn);
         check(*typing_cpm_ja != new.typing_cpm_ja, SettingKey::TypingCpmJa);
         check(
@@ -542,6 +614,10 @@ impl Settings {
         check(
             *quick_history_enabled != new.quick_history_enabled,
             SettingKey::QuickHistoryEnabled,
+        );
+        check(
+            *history_reformat_enabled != new.history_reformat_enabled,
+            SettingKey::HistoryReformatEnabled,
         );
         check(
             *launch_at_login != new.launch_at_login,
@@ -568,6 +644,10 @@ impl Settings {
         check(
             *annotations_enabled != new.annotations_enabled,
             SettingKey::AnnotationsEnabled,
+        );
+        check(
+            *annotations_review != new.annotations_review,
+            SettingKey::AnnotationsReview,
         );
         check(
             *annotations_hotkey != new.annotations_hotkey,
@@ -619,6 +699,16 @@ impl Settings {
             })
         };
         if self
+            .backup_microphone
+            .as_ref()
+            .is_some_and(|pair| !pair.valid_for(self.microphone.as_deref()))
+        {
+            return invalid(
+                SettingKey::BackupMicrophone,
+                "select two distinct inputs for the configured microphone",
+            );
+        }
+        if self
             .haas_v15
             .vocabulary_boost_quarters
             .is_some_and(|v| !(1..=20).contains(&v))
@@ -669,6 +759,44 @@ impl Settings {
             if entry.written.trim().is_empty() {
                 return invalid(SettingKey::Dictionary, "written form is empty");
             }
+        }
+        for (i, mode) in self.dictation_modes.entries.iter().enumerate() {
+            let Some(key) = mode.shortcut.as_deref() else {
+                continue;
+            };
+            let reserved = [
+                Some(self.hotkey.as_str()),
+                self.alternate_language_hotkey.as_deref(),
+                self.annotations_enabled
+                    .then_some(self.annotations_hotkey.as_str()),
+                self.translate_enabled
+                    .then_some(self.translate_hotkey.as_str()),
+                self.quick_history_enabled.then_some(QUICK_HISTORY_HOTKEY),
+                Some("Escape"),
+            ];
+            if key.is_empty()
+                || key.len() > 80
+                || reserved
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        self.dictation_modes.entries[..i]
+                            .iter()
+                            .filter_map(|m| m.shortcut.as_deref()),
+                    )
+                    .any(|other| same_accelerator(key, other))
+            {
+                return invalid(
+                    SettingKey::DictationModes,
+                    "mode shortcut is empty, too long or already in use",
+                );
+            }
+        }
+        if !self.valid_output_rules() {
+            return invalid(SettingKey::OutputRules, "unknown output rule target");
+        }
+        if !self.dictation_modes.valid() {
+            return invalid(SettingKey::DictationModes, "invalid mode list or selection");
         }
         if self.dictation_profiles.len() > MAX_DICTATION_PROFILES {
             return invalid(SettingKey::DictationProfiles, "too many profiles");
@@ -948,6 +1076,7 @@ mod tests {
         assert_eq!(s.ui_language, UiLanguage::System);
         assert!(!s.onboarding_completed);
         assert!(!s.annotations_enabled);
+        assert!(!s.annotations_review);
         assert_eq!(s.annotations_hotkey, "Option+Shift+KeyS");
         assert_eq!(s.annotations_retention_days, 7);
         assert!(!s.translate_enabled);
@@ -1269,6 +1398,10 @@ mod tests {
                 SettingKey::HistoryRetention,
             ),
             (
+                Box::new(|s| s.history_reformat_enabled = true),
+                SettingKey::HistoryReformatEnabled,
+            ),
+            (
                 Box::new(|s| s.launch_at_login = true),
                 SettingKey::LaunchAtLogin,
             ),
@@ -1334,7 +1467,7 @@ mod tests {
         // Every key is exercised exactly once (keep this list in step with `SettingKey`).
         seen.sort_by_key(|k| format!("{k:?}"));
         seen.dedup();
-        assert_eq!(seen.len(), 27);
+        assert_eq!(seen.len(), 28);
     }
 
     #[test]
@@ -1419,6 +1552,42 @@ mod tests {
                 Err(SettingsError::Parse(_)) => {}
                 other => panic!("{bad:?}: expected Parse, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn backup_is_opt_in_and_bound_to_two_distinct_devices_and_the_named_primary() {
+        let old = Settings::migrate(r#"{"microphone":"USB","sounds":true}"#).unwrap();
+        assert!(old.backup_microphone.is_none());
+        let pair = BackupMicrophone {
+            primary_name: "USB".into(),
+            primary_id: "coreaudio:usb".into(),
+            backup_name: "Built-in".into(),
+            backup_id: "coreaudio:internal".into(),
+        };
+        let mut next = old.clone();
+        next.backup_microphone = Some(pair.clone());
+        assert_eq!(old.diff(&next), vec![SettingKey::BackupMicrophone]);
+        assert!(next.validate().is_ok());
+        assert_eq!(
+            Settings::migrate(&serde_json::to_string(&next).unwrap()).unwrap(),
+            next
+        );
+        next.microphone = None;
+        assert!(next.validate().is_err());
+        for bad in [
+            String::new(),
+            pair.primary_id.clone(),
+            "x".repeat(1025),
+            "a\nb".into(),
+        ] {
+            assert!(
+                !BackupMicrophone {
+                    backup_id: bad,
+                    ..pair.clone()
+                }
+                .valid_for(Some("USB"))
+            );
         }
     }
 

@@ -200,6 +200,10 @@ pub enum CopyReason {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DeliveryOutcome {
     Pasted,
+    /// Original transcription offered in the local editor. Clipboard unchanged.
+    Previewed,
+    /// The local editor could not be opened. Clipboard unchanged.
+    PreviewUnavailable,
     Copied {
         reason: CopyReason,
     },
@@ -300,10 +304,10 @@ impl Notice {
     pub fn duration_ms(self) -> Millis {
         match self {
             Notice::Delivered {
-                outcome: DeliveryOutcome::Pasted,
+                outcome: DeliveryOutcome::Pasted | DeliveryOutcome::Previewed,
             }
             | Notice::AnnotationDelivered {
-                outcome: DeliveryOutcome::Pasted,
+                outcome: DeliveryOutcome::Pasted | DeliveryOutcome::Previewed,
                 ..
             } => NOTICE_OK_MS,
             Notice::Delivered {
@@ -314,10 +318,10 @@ impl Notice {
                 ..
             } => NOTICE_ERROR_MS,
             Notice::Delivered {
-                outcome: DeliveryOutcome::Unconfirmed,
+                outcome: DeliveryOutcome::Unconfirmed | DeliveryOutcome::PreviewUnavailable,
             }
             | Notice::AnnotationDelivered {
-                outcome: DeliveryOutcome::Unconfirmed,
+                outcome: DeliveryOutcome::Unconfirmed | DeliveryOutcome::PreviewUnavailable,
                 ..
             } => NOTICE_ERROR_MS,
             Notice::CleanupSkipped { .. } => NOTICE_OK_MS,
@@ -1219,7 +1223,12 @@ impl Machine {
             }
             Delivery::Words => {
                 fx.push(Effect::SaveAnnotation { session, outcome });
-                self.idle_with(Some(Notice::Delivered { outcome }), fx)
+                let notice = if outcome == DeliveryOutcome::Previewed {
+                    Notice::AnnotationDelivered { outcome, images: 0 }
+                } else {
+                    Notice::Delivered { outcome }
+                };
+                self.idle_with(Some(notice), fx)
             }
             Delivery::Bundle { images } => {
                 fx.push(Effect::SaveAnnotation { session, outcome });

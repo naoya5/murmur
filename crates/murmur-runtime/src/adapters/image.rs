@@ -151,11 +151,67 @@ impl Canvas {
         CGBitmapContextCreateImage(Some(&self.ctx)).ok_or(ImageError::Context)
     }
 
+    /// Keep the existing ImageIO color metadata and dimensions. A single fixed Sub-filter
+    /// trial can shrink gradients; flat text often prefers ImageIO's adaptive default.
+    /// Compare actual bytes, not a quality estimate, and never enlarge the saved PNG.
+    pub fn review_picture(&self) -> Result<crate::host::AnnotationPicture, ImageError> {
+        let image = self.image()?;
+        let standard = png_bytes(&image, false)?;
+        let png = png_bytes(&image, true)
+            .ok()
+            .filter(|candidate| candidate.len() < standard.len())
+            .unwrap_or(standard);
+        let bmp = &self.bitmap;
+        let longest = bmp.width.max(bmp.height);
+        let w = (bmp.width * longest.min(800) / longest).max(1);
+        let h = (bmp.height * longest.min(800) / longest).max(1);
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let src = 4 * ((y * bmp.height / h) * bmp.width + x * bmp.width / w);
+                let p = &bmp.bgra[src..src + 4];
+                rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+            }
+        }
+        Ok(crate::host::AnnotationPicture {
+            png: png.into(),
+            thumb_width: w as u32,
+            thumb_height: h as u32,
+            rgba: rgba.into(),
+        })
+    }
+
     /// Writes the drawn canvas directly as PNG with mode 0600, avoiding an extra bitmap clone.
     pub fn write_png(&self, path: &Path) -> Result<(), ImageError> {
         let image = self.image()?;
         write_cg_image(&image, path)
     }
+}
+
+fn png_bytes(image: &CGImage, sub: bool) -> Result<Vec<u8>, ImageError> {
+    use objc2_core_foundation::{CFDictionary, CFMutableData, CFNumber};
+    use objc2_image_io::{kCGImagePropertyPNGCompressionFilter, kCGImagePropertyPNGDictionary};
+    let data = CFMutableData::new(None, 0).ok_or(ImageError::Context)?;
+    let kind = CFString::from_static_str("public.png");
+    // SAFETY: the keys are immutable ImageIO constants; the filter mask is a CFNumber
+    // inside the PNG properties dictionary. The memory destination lives through finalize.
+    unsafe {
+        let dest =
+            CGImageDestination::with_data(&data, &kind, 1, None).ok_or(ImageError::Context)?;
+        if sub {
+            let filter = CFNumber::new_i32(16); // PNG_FILTER_SUB
+            let png =
+                CFDictionary::from_slices(&[kCGImagePropertyPNGCompressionFilter], &[&*filter]);
+            let options = CFDictionary::from_slices(&[kCGImagePropertyPNGDictionary], &[&*png]);
+            CGImageDestination::add_image(&dest, image, Some(options.as_opaque()));
+        } else {
+            CGImageDestination::add_image(&dest, image, None);
+        }
+        if !CGImageDestination::finalize(&dest) {
+            return Err(ImageError::Context);
+        }
+    }
+    Ok(data.to_vec())
 }
 
 /// A CoreGraphics image of the bitmap, owned via CoreFoundation data without creating a canvas.

@@ -217,6 +217,40 @@ pub fn replace_dictionary(text: &str, lang: Language, dictionary: &[DictionaryEn
 }
 
 fn apply_dictionary(chars: &[char], lang: Language, dictionary: &[DictionaryEntry]) -> Vec<char> {
+    write_dictionary::<false>(chars, lang, dictionary, usize::MAX).unwrap_or_default()
+}
+
+/// Limit recipe output before allocating expansions, not after building an unbounded string.
+pub(crate) fn replace_dictionary_bounded(
+    s: &str,
+    lang: Language,
+    dictionary: &[DictionaryEntry],
+    limit: usize,
+) -> Option<String> {
+    let mut patterns = 0usize;
+    let mut bytes = 0usize;
+    if dictionary.len() > 1024 {
+        return None;
+    }
+    for entry in dictionary.iter().filter(|e| e.scope.includes(lang)) {
+        for word in std::iter::once(&entry.written).chain(&entry.readings) {
+            patterns += 1;
+            bytes = bytes.saturating_add(word.len());
+            if patterns > 2048 || bytes > 96 * 1024 || word.len() > 512 {
+                return None;
+            }
+        }
+    }
+    write_dictionary::<true>(&s.chars().collect::<Vec<_>>(), lang, dictionary, limit)
+        .map(|chars| chars.into_iter().collect())
+}
+
+fn write_dictionary<const BOUNDED: bool>(
+    chars: &[char],
+    lang: Language,
+    dictionary: &[DictionaryEntry],
+    limit: usize,
+) -> Option<Vec<char>> {
     // (what the model wrote, what to write instead), longest first.
     let mut patterns: Vec<(Vec<char>, &str)> = Vec::new();
     for entry in dictionary.iter().filter(|e| e.scope.includes(lang)) {
@@ -235,7 +269,7 @@ fn apply_dictionary(chars: &[char], lang: Language, dictionary: &[DictionaryEntr
         }
     }
     if patterns.is_empty() {
-        return chars.to_vec();
+        return Some(chars.to_vec());
     }
     patterns.sort_by_key(|(pattern, _)| std::cmp::Reverse(pattern.len()));
 
@@ -251,6 +285,7 @@ fn apply_dictionary(chars: &[char], lang: Language, dictionary: &[DictionaryEntr
     }
 
     let mut out = Vec::with_capacity(chars.len());
+    let mut bytes = 0usize;
     let mut i = 0;
     while i < chars.len() {
         let hit = by_first.get(&fold_ascii(chars[i])).and_then(|indices| {
@@ -261,16 +296,28 @@ fn apply_dictionary(chars: &[char], lang: Language, dictionary: &[DictionaryEntr
         });
         match hit {
             Some((len, written)) => {
+                if BOUNDED {
+                    bytes = bytes.checked_add(written.len())?;
+                    if bytes > limit {
+                        return None;
+                    }
+                }
                 out.extend(written.chars());
                 i += len;
             }
             None => {
+                if BOUNDED {
+                    bytes = bytes.checked_add(chars[i].len_utf8())?;
+                    if bytes > limit {
+                        return None;
+                    }
+                }
                 out.push(chars[i]);
                 i += 1;
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// The case the dictionary match ignores: ASCII letters fold to lower case, everything else is
@@ -603,8 +650,6 @@ mod tests {
         }
     }
 
-    // --- is_cjk_char / is_cjk_punct ---
-
     #[test]
     fn cjk_classes() {
         for c in ['あ', 'ア', '漢', '々', 'ｱ', 'ー'] {
@@ -622,6 +667,13 @@ mod tests {
     }
 
     // --- is_hallucination ---
+
+    #[test]
+    fn hallucination_constants_are_normalized() {
+        for &phrase in HALLUCINATIONS {
+            assert_eq!(phrase_core(phrase), phrase);
+        }
+    }
 
     #[test]
     fn hallucination_phrases_match_after_normalization() {
@@ -662,8 +714,6 @@ mod tests {
         }
     }
 
-    // --- English fillers ---
-
     #[test]
     fn english_fillers_with_commas() {
         assert_eq!(en("Um, hello there."), "Hello there.");
@@ -695,8 +745,6 @@ mod tests {
         };
         assert_eq!(format("um, hello", Language::En, &opts, &[]), "Um, hello.");
     }
-
-    // --- Japanese fillers ---
 
     #[test]
     fn japanese_fillers_between_punctuation() {
@@ -791,8 +839,6 @@ mod tests {
         );
     }
 
-    // --- final punctuation ---
-
     #[test]
     fn final_punctuation_on() {
         assert_eq!(en("hello"), "Hello.");
@@ -878,7 +924,6 @@ mod tests {
 
     #[test]
     fn dictionary_longest_reading_first() {
-        // "cloud code" (10 chars) wins over "cloud" (5 chars).
         assert_eq!(
             format("cloud code and cloud", Language::En, &ALL, &dict()),
             "Claude Code and Claude."
@@ -944,8 +989,6 @@ mod tests {
         assert_eq!(format("x marks", Language::En, &ALL, &blank), "X marks.");
     }
 
-    // --- realistic samples ---
-
     #[test]
     fn realistic_japanese_haas_output() {
         let raw = "えーと、今日 は Claude Code で 新しい 機能 を 実装しました 。 うーん、テスト も 全部 通りました";
@@ -966,20 +1009,16 @@ mod tests {
 
     // --- performance ---
 
-    /// Run with `cargo test -p murmur-core --release -- --ignored`.
-    #[test]
-    #[ignore = "timing; run in release"]
-    fn format_2000_chars_under_2ms() {
+    fn assert_format_budget(dictionary: &[DictionaryEntry]) {
         let unit = "えーと、今日 は Claude Code で 新しい 機能 を 実装しました 。 um, the the tests pass, uh. ";
         let mut raw = String::new();
         while raw.chars().count() < 2_000 {
             raw.push_str(unit);
         }
-        let dictionary = dict();
         let mut times = Vec::new();
         for _ in 0..21 {
             let start = std::time::Instant::now();
-            let out = format(&raw, Language::Ja, &ALL, &dictionary);
+            let out = format(&raw, Language::Ja, &ALL, dictionary);
             times.push(start.elapsed());
             assert!(!out.is_empty());
         }
@@ -988,24 +1027,16 @@ mod tests {
         assert!(median.as_micros() < 2_000, "median {median:?}");
     }
 
-    /// A large user dictionary must not push the rules over their budget. The first-character
-    /// index keeps the scan linear in the text, so 500 entries cost about the same as 4.
     /// Run with `cargo test -p murmur-core --release -- --ignored`.
     #[test]
-    fn hallucination_constants_are_normalized() {
-        for &phrase in HALLUCINATIONS {
-            assert_eq!(phrase_core(phrase), phrase);
-        }
+    #[ignore = "timing; run in release"]
+    fn format_2000_chars_under_2ms() {
+        assert_format_budget(&dict());
     }
 
     #[test]
     #[ignore = "timing; run in release"]
     fn format_2000_chars_with_500_entries_under_2ms() {
-        let unit = "えーと、今日 は Claude Code で 新しい 機能 を 実装しました 。 um, the the tests pass, uh. ";
-        let mut raw = String::new();
-        while raw.chars().count() < 2_000 {
-            raw.push_str(unit);
-        }
         let mut dictionary = Vec::new();
         for i in 0..500 {
             dictionary.push(entry(
@@ -1014,15 +1045,6 @@ mod tests {
                 DictionaryScope::Both,
             ));
         }
-        let mut times = Vec::new();
-        for _ in 0..21 {
-            let start = std::time::Instant::now();
-            let out = format(&raw, Language::Ja, &ALL, &dictionary);
-            times.push(start.elapsed());
-            assert!(!out.is_empty());
-        }
-        times.sort();
-        let median = times[times.len() / 2];
-        assert!(median.as_micros() < 2_000, "median {median:?}");
+        assert_format_budget(&dictionary);
     }
 }

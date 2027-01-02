@@ -279,7 +279,12 @@ fn wait_modifiers_released(limit: Duration) {
 /// Puts a PNG file on the general pasteboard as the only item.
 fn set_clipboard_png(path: &Path) -> Result<(), OutputError> {
     let bytes = std::fs::read(path).map_err(|e| OutputError::Clipboard(e.to_string()))?;
-    let data = NSData::with_bytes(&bytes);
+    copy_png(&bytes)
+}
+
+/// Write the exact encoded pixels displayed in a review, never a path reopened later.
+pub fn copy_png(bytes: &[u8]) -> Result<(), OutputError> {
+    let data = NSData::with_bytes(bytes);
     let pasteboard = NSPasteboard::generalPasteboard();
     pasteboard.clearContents();
     // SAFETY: `NSPasteboardTypePNG` is an immortal AppKit constant; the data lives for the call.

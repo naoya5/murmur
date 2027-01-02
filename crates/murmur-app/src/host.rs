@@ -53,6 +53,37 @@ pub struct RuneHost {
     /// The pill's UI language, which the tray labels follow. Read from the settings on every push.
     ui_ja: Mutex<bool>,
     suggestions: Suggestions,
+    pub(crate) update_inbox: Arc<UpdateInbox>,
+}
+
+/// Background checks can finish before Rune attaches its window. Both the warm and early
+/// notification paths deliver the same complete release through this inbox.
+#[derive(Default)]
+pub(crate) struct UpdateInbox(Mutex<Option<crate::updater::Release>>);
+
+impl UpdateInbox {
+    fn put(&self, release: crate::updater::Release) {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().is_none_or(|old| {
+            crate::updater::is_newer(&old.info.version, &release.info.version) == Ok(true)
+        }) {
+            *slot = Some(release);
+        }
+    }
+
+    pub(crate) fn deliver(&self, main: &mut Main) {
+        let offer = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(release) = offer {
+            main.offer_update(release);
+        }
+    }
 }
 
 impl RuneHost {
@@ -69,6 +100,7 @@ impl RuneHost {
             tray_updates: Arc::default(),
             ui_ja: Mutex::new(ui_ja),
             suggestions: Suggestions::default(),
+            update_inbox: Arc::default(),
         }
     }
 
@@ -87,6 +119,7 @@ impl RuneHost {
             self.suggestions.sync(&self.services, &main);
             *slot = Some(main);
         }
+        self.deliver_update_offer();
         if self.overlay_wanted.load(Ordering::SeqCst)
             && let Err(error) = self.build_overlay()
         {
@@ -99,7 +132,10 @@ impl RuneHost {
     fn reload_main(&self) {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
-            main.update(|main: &mut Main, _tx| main.refresh());
+            main.update(|main: &mut Main, tx| {
+                main.reconcile_quick_history_tx(tx);
+                main.refresh();
+            });
         }
     }
 
@@ -114,7 +150,7 @@ impl RuneHost {
     pub fn open_meetings(&self) {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
-            main.update(|main: &mut Main, _tx| main.open_private_meetings());
+            main.update(|main: &mut Main, tx| main.open_private_meetings(tx));
         }
     }
 
@@ -129,10 +165,18 @@ impl RuneHost {
     }
 
     /// Quits the app: the event loop ends and [`crate::shutdown`] unloads the models.
-    pub fn quit(&self) {
+    pub fn quit(&self) -> bool {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
+            if !self.services.settings_exit.try_quit() {
+                main.update(|main, _| main.notify_quit_deferred());
+                return false;
+            }
+            crate::updater::request_explicit_quit();
             main.quit();
+            true
+        } else {
+            false
         }
     }
 
@@ -146,20 +190,24 @@ impl RuneHost {
         main.open();
         main.update(|main: &mut Main, _tx| {
             // The About tab first, so the check's answer shows where the button was pressed.
-            main.settings_ui.tab = crate::views::settings::SettingsTab::About;
+            main.settings_ui
+                .select_tab(crate::views::settings::SettingsTab::About);
             main.set_tab(crate::main_window::Tab::Settings);
             main.check_updates();
         });
     }
 
     /// A background check found a release: the window's banner offers it the next time it draws.
-    pub fn offer_update(&self, info: crate::updater::UpdateInfo) {
-        let main = self.main.lock().ok().and_then(|slot| slot.clone());
-        let Some(main) = main else {
-            tracing::info!(version = %info.version, "an update is available");
-            return;
-        };
-        main.update(move |main: &mut Main, _tx| main.updates.offer(info));
+    pub fn offer_update(&self, release: crate::updater::Release) {
+        self.update_inbox.put(release);
+        self.deliver_update_offer();
+    }
+
+    fn deliver_update_offer(&self) {
+        if let Some(handle) = self.main.lock().ok().and_then(|slot| slot.clone()) {
+            let inbox = Arc::clone(&self.update_inbox);
+            handle.update(move |main: &mut Main, _tx| inbox.deliver(main));
+        }
     }
 
     /// The tray's model as it is now.
@@ -308,12 +356,13 @@ impl RuntimeHost for RuneHost {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
             self.suggestions.sync(&self.services, &main);
-            let settings = settings.clone();
             // The window takes the new settings (its strings move with the UI language) and
             // re-reads what they change: the dictionary hint, the model choice, the refiner's
             // status. The read runs on the blocking pool.
-            main.update(move |main: &mut Main, _tx| {
-                main.settings_changed(&settings);
+            main.update(move |main: &mut Main, tx| {
+                main.reconcile_annotation_review(tx);
+                main.reconcile_quick_history_tx(tx);
+                main.settings_changed();
                 main.refresh();
             });
         }
@@ -352,8 +401,47 @@ impl RuntimeHost for RuneHost {
     fn show_quick_history(&self) {
         let main = self.main.lock().ok().and_then(|slot| slot.clone());
         if let Some(main) = main {
-            main.update(|state, _tx| state.open_quick_history());
+            main.update(Main::open_quick_history);
         }
+    }
+
+    fn show_annotation_review(
+        &self,
+        review: murmur_runtime::host::AnnotationReview,
+        settings: Arc<Settings>,
+    ) -> bool {
+        let Some(main) = self.main.lock().ok().and_then(|slot| slot.clone()) else {
+            return false;
+        };
+        let admission = Arc::new(crate::views::annotation_review::Admission::new(
+            std::time::Instant::now() + Duration::from_secs(1),
+        ));
+        let decision = admission.clone();
+        main.update(move |state, transaction| {
+            if !state.open_annotation_review(review, settings, transaction, &decision) {
+                decision.reject();
+            }
+        });
+        admission.wait()
+    }
+
+    fn show_development_prompt(&self, original: String, language: murmur_core::Language) -> bool {
+        if murmur_runtime::platform::macos::secure_input_enabled() {
+            return false;
+        }
+        let Some(main) = self.main.lock().ok().and_then(|slot| slot.clone()) else {
+            return false;
+        };
+        let budget = Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + budget;
+        let (tx, rx) = mpsc::channel();
+        main.update(move |state, transaction| {
+            // A delayed shell update must not unexpectedly open a private transcript.
+            let accepted = std::time::Instant::now() < deadline
+                && state.open_development_prompt(original, language, transaction);
+            let _ = tx.send(accepted);
+        });
+        rx.recv_timeout(budget).unwrap_or(false)
     }
 
     fn create_overlay(&self) -> Result<(), String> {

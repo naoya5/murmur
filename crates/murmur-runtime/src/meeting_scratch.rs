@@ -402,6 +402,18 @@ impl Manifest {
         Some([mic, mac])
     }
 
+    /// A cancelled handoff has no admitted samples. Leave independent playback metadata alone.
+    pub(crate) fn discard_unused_mic(&mut self, index: u16) -> Result<(), meetings::ErrorCode> {
+        if self.reserved_mic_index != Some(index) {
+            return Err(meetings::ErrorCode::Storage);
+        }
+        self.reserved_mic_index = None;
+        if self.reserved_mac_index.is_none() && self.later_segments.is_empty() {
+            self.schema_version = SCRATCH_SINGLE_SCHEMA_VERSION;
+        }
+        Ok(())
+    }
+
     pub(crate) fn clear_mic_reservation(&mut self) {
         self.reserved_mic_index = None;
         self.reserved_mac_index = None;
@@ -642,6 +654,28 @@ impl Scratch {
         check_dir(&self.root)?;
         fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))?;
         Ok(())
+    }
+
+    /// A private anonymous PCM sink for one explicitly authorized file import.
+    /// It is unlinked before any audio is written; crash, cancel and normal drop
+    /// all release the bytes. The coordinator reserves the scratch budget and
+    /// excludes overlapping capture/import before admission.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn import_file(&self) -> Result<fs::File, ScratchError> {
+        self.ensure_root()?;
+        let path = self
+            .root
+            .join(format!("import-{}.pcm", uuid::Uuid::new_v4()));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(&path)?;
+        // On unlink failure drop the empty file, never write named audio.
+        fs::remove_file(&path)?;
+        Ok(file)
     }
 
     /// Creates one draft's folder and writes its first manifest.

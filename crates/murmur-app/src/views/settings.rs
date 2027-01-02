@@ -31,11 +31,13 @@ use crate::theme::{Tokens, space, text as type_};
 use crate::ui::{self, Confirm, Recorded};
 use crate::updater;
 
+pub(crate) mod agent_setup;
+mod completed_retention;
+mod microphone;
+mod modes;
 mod profiles;
+pub(crate) mod rules;
 pub(crate) mod search;
-
-/// The value the microphone dropdown uses for "follow the system".
-const SYSTEM_DEFAULT: &str = "__system_default__";
 
 /// The idle minutes the "unload the model" dropdown offers.
 const UNLOAD_MINUTES: [u32; 4] = [5, 15, 30, 60];
@@ -94,7 +96,7 @@ pub enum Recorder {
 /// The settings screen's own state: which tab, which dropdown, which recorder, the microphone list.
 pub struct State {
     /// The tab being shown.
-    pub tab: SettingsTab,
+    tab: SettingsTab,
     /// The key of the dropdown that is open, if one is.
     pub open: Option<&'static str>,
     /// The key recorder that is listening, if one is.
@@ -102,10 +104,17 @@ pub struct State {
     /// The days the retention field shows before the setting is switched to "days".
     pub retention_days: u32,
     profile_bundle: rune::TextEdit,
+    profile_pick_generation: u64,
     pub(crate) search: search::Search,
     profile_style: murmur_core::settings::DictationStyle,
     /// The input devices, read on the first look at the Recording tab.
     devices: OnceLock<Vec<InputDevice>>,
+    #[cfg(test)]
+    pub(crate) device_fixture: Option<Vec<InputDevice>>,
+    modes: modes::Editor,
+    pub(crate) agent_setup: agent_setup::Setup,
+    completed_retention: completed_retention::Editor,
+    pub(crate) rules: rules::Editor,
 }
 
 impl Default for State {
@@ -116,16 +125,52 @@ impl Default for State {
             listening: None,
             retention_days: 30,
             profile_bundle: rune::TextEdit::default(),
+            profile_pick_generation: 0,
             search: search::Search::default(),
             profile_style: Default::default(),
             devices: OnceLock::new(),
+            #[cfg(test)]
+            device_fixture: None,
+            modes: Default::default(),
+            agent_setup: Default::default(),
+            completed_retention: Default::default(),
+            rules: Default::default(),
         }
     }
 }
 
 impl State {
+    pub(crate) fn clear_retention_preview(&mut self) {
+        self.completed_retention.clear()
+    }
+    /// A delayed native choice must never replace a newer draft, or one abandoned on navigation.
+    pub(crate) fn invalidate_profile_pick(&mut self) {
+        self.profile_pick_generation = self.profile_pick_generation.wrapping_add(1);
+    }
+
+    pub(crate) fn tab(&self) -> SettingsTab {
+        self.tab
+    }
+
+    pub(crate) fn select_tab(&mut self, tab: SettingsTab) {
+        if self.tab != tab {
+            self.invalidate_profile_pick();
+            self.clear_retention_preview();
+            self.rules.close();
+            self.agent_setup.close();
+            self.tab = tab;
+            if tab == SettingsTab::Recording {
+                self.devices.take();
+            }
+        }
+    }
+
     /// The input devices, enumerated once.
     pub fn devices(&self) -> &[InputDevice] {
+        #[cfg(test)]
+        if let Some(devices) = &self.device_fixture {
+            return devices;
+        }
         self.devices.get_or_init(audio::input_devices)
     }
 }
@@ -146,6 +191,7 @@ pub fn view(main: &Main, t: Tokens) -> El {
     }
     let body = match state.tab {
         SettingsTab::General => general(main, t),
+        SettingsTab::Recording if state.agent_setup.open => agent_setup::view(main, t),
         SettingsTab::Recording => recording(main, t),
         SettingsTab::Output => output(main, t),
         SettingsTab::Privacy => privacy(main, t),
@@ -167,8 +213,10 @@ pub fn view(main: &Main, t: Tokens) -> El {
             "settings-tabs",
             s.settings.title,
             &labels,
-            state.tab.index(),
-            |main: &mut Main, index: usize| main.settings_ui.tab = SettingsTab::from_index(index),
+            state.tab().index(),
+            |main: &mut Main, index: usize| {
+                main.settings_ui.select_tab(SettingsTab::from_index(index))
+            },
         ))
         .child(body)
 }
@@ -480,52 +528,7 @@ fn recording(main: &Main, t: Tokens) -> El {
             },
         ),
     ));
-    let mut microphone = vec![(
-        SYSTEM_DEFAULT.to_owned(),
-        s.settings.system_default.to_owned(),
-    )];
-    for device in main.settings_ui.devices() {
-        microphone.push((device.name.clone(), device.name.clone()));
-    }
-    let values: Vec<String> = microphone.iter().map(|(value, _)| value.clone()).collect();
-    let selected = match &settings.microphone {
-        Some(name) => microphone
-            .iter()
-            .position(|(value, _)| value == name)
-            .unwrap_or(0),
-        None => 0,
-    };
-    rows.push(row_plain(
-        t,
-        Some(ui::Icon::Mic),
-        "settings-microphone",
-        s.settings.microphone,
-        None,
-        ui::select(
-            t,
-            "settings-microphone-dropdown".to_owned(),
-            s.settings.microphone,
-            &microphone,
-            selected,
-            main.settings_ui.open == Some("settings-microphone"),
-            false,
-            |main: &mut Main| {
-                main.settings_ui.open = if main.settings_ui.open == Some("settings-microphone") {
-                    None
-                } else {
-                    Some("settings-microphone")
-                };
-            },
-            move |main: &mut Main, index: usize| {
-                main.settings_ui.open = None;
-                let chosen = match values.get(index) {
-                    Some(value) if value != SYSTEM_DEFAULT => Some(value.clone()),
-                    _ => None,
-                };
-                main.save(move |settings| settings.microphone = chosen);
-            },
-        ),
-    ));
+    rows.extend(microphone::rows(main, t));
     let language_labels = [s.common.japanese, s.common.english];
     let language_index = match settings.language {
         Language::Ja => 0,
@@ -678,6 +681,15 @@ fn experimental_groups(main: &Main, t: Tokens) -> Vec<El> {
             },
         ));
         ann_rows.push(annotations_permission_row(main, t));
+        ann_rows.push(switch_row(
+            t,
+            None,
+            "settings-annotations-review",
+            s.settings.annotations_review,
+            Some(s.settings.annotations_review_hint),
+            settings.annotations_review,
+            |settings, on| settings.annotations_review = on,
+        ));
         ann_rows.push(row_plain(
             t,
             Some(ui::Icon::Clock),
@@ -888,12 +900,13 @@ fn meetings_group(main: &Main, t: Tokens) -> El {
             None,
             Some(suggest),
             ui::toggle(t, suggest),
-            Some(|main: &mut Main| {
-                main.save(|settings| {
-                    settings.meeting_app_suggestions = !settings.meeting_app_suggestions;
+            Some(move |main: &mut Main| {
+                main.save(move |settings| {
+                    settings.meeting_app_suggestions = !suggest;
                 })
             }),
         ));
+        rows.push(completed_retention::view(main, t));
         rows.push(meetings_export_folder_row(main, t));
     }
     rows.push(ui::note_row(
@@ -912,6 +925,14 @@ fn meetings_group(main: &Main, t: Tokens) -> El {
             |settings, allow| settings.meetings_agent_access = allow,
         ));
     }
+    rows.push(agent_setup::trigger(main, t));
+    if main.meeting_privacy_saving {
+        rows.push(ui::note_row(
+            t,
+            "settings-meetings-saving",
+            s.settings.saving_preferences,
+        ));
+    }
     ui::group_keyed(
         t,
         "group-meetings",
@@ -924,6 +945,7 @@ fn meetings_group(main: &Main, t: Tokens) -> El {
         )),
         rows,
     )
+    .disabled(main.meeting_privacy_saving)
 }
 
 /// Whether the cleanup model is on this Mac, and why its sidecar did not start.
@@ -1112,6 +1134,8 @@ fn output(main: &Main, t: Tokens) -> El {
         .scroll(rune::ScrollSpec::default())
         .child(ui::group(t, Some(s.settings.text), rows))
         .child(profiles::panel(main, t))
+        .child(modes::panel(main, t))
+        .child(rules::panel(main, t))
 }
 
 /// The Privacy tab: how long the history is kept, the permissions, the data folder.
@@ -1184,6 +1208,20 @@ fn privacy(main: &Main, t: Tokens) -> El {
         Some(s.history.quick_history_hint),
         settings.quick_history_enabled,
         |settings, enabled| settings.quick_history_enabled = enabled,
+    ));
+    let reformat = s.history_reformat();
+    let on = settings.history_reformat_enabled;
+    retention.push(ui::setting_row_with_icon(
+        t,
+        Some(ui::Icon::Clock),
+        "settings-history-reformat",
+        reformat.enabled,
+        Some(reformat.hint.to_owned()),
+        None,
+        Some(on),
+        ui::toggle(t, on),
+        (!main.history.reformat_saving)
+            .then_some(move |m: &mut Main| m.write_history_reformat_consent(!on)),
     ));
     let microphone = main
         .snapshot()
@@ -1427,10 +1465,10 @@ fn updates_group(main: &Main, t: Tokens) -> El {
     let status = match &updates.status {
         updater::Status::Idle => None,
         updater::Status::Checking => Some(s.settings.checking.to_owned()),
+        updater::Status::Ready(_) => Some(s.settings.update_quit_hint.to_owned()),
         updater::Status::UpToDate => Some(s.settings.up_to_date.to_owned()),
-        updater::Status::Available(info) | updater::Status::Installing(info) => {
-            Some(s.update_available(&info.version))
-        }
+        updater::Status::Available(release) => Some(s.update_available(&release.info.version)),
+        updater::Status::Installing(_, stage) => Some(s.update_progress(*stage)),
         // The error line already says what went wrong.
         updater::Status::Failed { .. } => None,
     };
@@ -1438,7 +1476,7 @@ fn updates_group(main: &Main, t: Tokens) -> El {
         updater::Status::Failed { error, .. } => Some(s.update_failed(error)),
         _ => None,
     };
-    let installing = matches!(updates.status, updater::Status::Installing(_));
+    let installing = matches!(updates.status, updater::Status::Installing(..));
     let mut control = row().gap(space::S2).child(ui::button(
         t,
         "settings-check-updates",
@@ -1448,17 +1486,33 @@ fn updates_group(main: &Main, t: Tokens) -> El {
         |main: &mut Main| main.check_updates(),
     ));
     if updates.info().is_some() {
+        let rendered = updates.revision();
         control = control.child(ui::button(
             t,
             "settings-install-update",
-            if installing {
+            if matches!(updates.status, updater::Status::Ready(_)) {
+                s.settings.update_ready
+            } else if installing {
                 s.settings.installing
+            } else if error.is_some() {
+                s.common.retry
             } else {
-                s.settings.install_and_restart
+                s.settings.install_update
             },
             true,
             updates.busy(),
-            |main: &mut Main| main.install_update(),
+            move |main: &mut Main| main.install_update(rendered),
+        ));
+    }
+    if matches!(updates.status, updater::Status::Ready(_)) {
+        let rendered = updates.revision();
+        control = control.child(ui::button(
+            t,
+            "settings-cancel-prepared-update",
+            s.settings.cancel_prepared,
+            false,
+            false,
+            move |main: &mut Main| main.dismiss_update(rendered),
         ));
     }
     let mut rows = vec![

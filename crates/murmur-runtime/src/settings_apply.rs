@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use murmur_core::refine::RefineKind;
 use murmur_core::session::Event;
-use murmur_core::settings::{SettingKey, Settings, SettingsError, same_accelerator};
+use murmur_core::settings::{
+    DictionaryEntry, SettingKey, Settings, SettingsError, same_accelerator,
+};
 use serde::Serialize;
 
 use crate::adapters::settings_file;
@@ -16,11 +18,22 @@ use crate::app::App;
 use crate::host::RuntimeHost;
 use crate::task;
 
+mod exit;
+mod modes;
+mod recipes;
+pub use exit::{PendingWrite, SettingsExitGate};
+pub use modes::{ModeChange, ModeSaveError, edit_dictation_modes};
+pub use recipes::save_recipe;
+
 #[derive(Debug, thiserror::Error, Serialize)]
 #[serde(tag = "kind", content = "message", rename_all = "snake_case")]
 pub enum ApplyError {
     #[error("{0}")]
     Invalid(String),
+    #[error("the dictionary changed since it was displayed")]
+    DictionaryChanged,
+    #[error("the output rule or its target changed")]
+    RecipeChanged,
     #[error("hotkey: {0}")]
     Hotkey(String),
     #[error("launch at login: {0}")]
@@ -35,12 +48,73 @@ impl From<SettingsError> for ApplyError {
     }
 }
 
-/// Validates, applies and saves new settings. A key whose side effect fails keeps its old value;
-/// the other keys still apply. Returns the settings now in effect, or the first error.
-pub fn update(
+/// Apply the requested edit to the *committed* settings, under the update lock. Never
+/// accept a window or tray snapshot: an unrelated late write could otherwise restore
+/// consent after the user revoked it. Only a reviewed dictionary edit may change words.
+pub fn edit(
     host: &dyn RuntimeHost,
     services: &Arc<App>,
-    requested: Settings,
+    dictionary_base: Option<&[DictionaryEntry]>,
+    change: impl FnOnce(&mut Settings),
+) -> Result<Settings, ApplyError> {
+    update_with(host, services, |old| {
+        if dictionary_base.is_some_and(|expected| expected != old.dictionary) {
+            return Err(ApplyError::DictionaryChanged);
+        }
+        let mut next = old.clone();
+        change(&mut next);
+        if dictionary_base.is_none() && next.dictionary != old.dictionary {
+            return Err(ApplyError::DictionaryChanged);
+        }
+        Ok(next)
+    })
+}
+
+/// Apply exactly the dictionary reviewed on screen. Other settings may have changed meanwhile.
+pub fn replace_dictionary(
+    host: &dyn RuntimeHost,
+    services: &Arc<App>,
+    expected: &[DictionaryEntry],
+    next: Vec<DictionaryEntry>,
+) -> Result<Settings, ApplyError> {
+    update_with(host, services, move |old| {
+        if old.dictionary != expected {
+            return Err(ApplyError::DictionaryChanged);
+        }
+        let mut edited = old.clone();
+        edited.dictionary = next;
+        Ok(edited)
+    })
+}
+
+/// A Save answer authorizes exactly the displayed vocabulary snapshot. Take it from the
+/// published settings under the same lock as writes, not a window's optimistic/stale cache.
+/// The lock ends before writing the destination (which might be a slow or synced filesystem).
+pub fn export_reviewed_dictionary(
+    services: &Arc<App>,
+    expected: &[DictionaryEntry],
+    path: &std::path::Path,
+) -> Result<(), murmur_core::dictionary_pack::Error> {
+    use murmur_core::dictionary_pack::Error;
+
+    let committed = {
+        let _update = match services.settings_update.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let current = services.settings();
+        if current.dictionary != expected {
+            return Err(Error::Changed);
+        }
+        current
+    };
+    crate::adapters::dictionary_pack::export(path, &committed.dictionary)
+}
+
+fn update_with(
+    host: &dyn RuntimeHost,
+    services: &Arc<App>,
+    build: impl FnOnce(&Settings) -> Result<Settings, ApplyError>,
 ) -> Result<Settings, ApplyError> {
     // Updates run one at a time; a second one (a quick double toggle in the UI) waits for the
     // first instead of failing. The section is short: validation, side effects, one file write.
@@ -49,6 +123,12 @@ pub fn update(
         Err(poisoned) => poisoned.into_inner(),
     };
     let old = services.settings();
+    let mut requested = build(&old)?;
+    // Only the field-specific editors change modes and recipes. Deleting their target
+    // also drops an assignment in the same durable transaction.
+    requested.dictation_modes.clone_from(&old.dictation_modes);
+    requested.output_rules.clone_from(&old.output_rules);
+    requested.prune_output_rules();
     if let Some(error) = hotkey_clash(&old, &requested) {
         return Err(error);
     }
@@ -59,6 +139,9 @@ pub fn update(
         next.meeting_app_suggestions = false;
         next.meetings_export_folder = None;
     }
+    // Only an explicit Privacy toggle can change this consent. A delayed tray/UI save
+    // (even one prepared before the opt-out) must retain the latest committed value.
+    next.history_reformat_enabled = old.history_reformat_enabled;
     next.schema_version = old.schema_version;
     // Re-enabling Meetings must never silently restore agent access.
     next.meetings_agent_access &= old.meetings_enabled && next.meetings_enabled;
@@ -201,6 +284,28 @@ fn save_and_publish(
     Ok(())
 }
 
+/// Change only History reformat consent, serialized with all settings writers. The editor
+/// submits one explicit toggle at a time and never hands in an entire settings snapshot.
+pub fn set_history_reformat_enabled(services: &App, enabled: bool) -> Result<(), ApplyError> {
+    let _update = services
+        .settings_update
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let old = services.settings();
+    if old.history_reformat_enabled == enabled {
+        return Ok(());
+    }
+    let mut next = (*old).clone();
+    next.history_reformat_enabled = enabled;
+    next.validate()?;
+    save_and_publish(
+        &services.paths().settings,
+        &next,
+        || services.replace_settings(next.clone()),
+        || {},
+    )
+}
+
 /// A clash between a feature hotkey (annotations, translation; each while its feature is on) and
 /// another hotkey, worded for the field the user changed. `validate` reports the same clash under
 /// the feature's own key, which fits only when that field changed.
@@ -299,6 +404,7 @@ pub fn apply_at_start(host: &dyn RuntimeHost, services: &Arc<App>) {
         {
             tracing::warn!(%error, "could not register the translation hotkey at start");
         }
+        hotkeys.restore_modes(&settings.dictation_modes);
     }
     // Off: no window, no hotkey, no permission check, no folder (spec rule for experiments).
     if settings.annotations_enabled {
@@ -395,7 +501,7 @@ fn apply(
         // Read when the hotkey is pressed (controller translate / hotkeys callback).
         SettingKey::RecordMode => Ok(()),
         // Read when the next recording opens the microphone (controller::start_capture).
-        SettingKey::Microphone => Ok(()),
+        SettingKey::Microphone | SettingKey::BackupMicrophone => Ok(()),
         // Read at delivery (controller::deliver).
         SettingKey::AutoPaste | SettingKey::RestoreClipboard => Ok(()),
         // Read when the text is formatted (controller::on_inferred, history::retry).
@@ -453,13 +559,17 @@ fn apply(
                 })
         }
         // The cleanup runs after the settings commit in `update`.
-        SettingKey::AnnotationsRetentionDays => Ok(()),
+        SettingKey::AnnotationsRetentionDays | SettingKey::AnnotationsReview => Ok(()),
         // Cleanup starts no process on enable. The UI guides to Models if its model is missing;
         // disable is applied after save, keeping a shared cleanup sidecar while translation is on.
         SettingKey::RefineEnabled => Ok(()),
         // Carried by the core RefinePlan from the next hotkey press, including warm-up.
         SettingKey::RefineLists => Ok(()),
-        SettingKey::DictationProfilesEnabled | SettingKey::DictationProfiles => Ok(()),
+        SettingKey::DictationProfilesEnabled
+        | SettingKey::DictationProfiles
+        | SettingKey::OutputRules
+        | SettingKey::DictationModes
+        | SettingKey::HistoryReformatEnabled => Ok(()),
         // The shell starts or drops its focus sampler after the settings are durable.
         SettingKey::MeetingAppSuggestions => Ok(()),
         // Only the next manually opened Save panel uses this preference.

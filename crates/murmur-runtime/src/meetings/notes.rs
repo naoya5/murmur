@@ -38,7 +38,14 @@ impl From<RefineError> for Failure {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Notes,
+    Chapters,
+}
+
 pub(super) struct Attempt {
+    purpose: Purpose,
     id: String,
     cancel: CancelToken,
     error: Option<Failure>,
@@ -60,6 +67,7 @@ impl Meetings {
     pub(super) fn notes_status(&self, id: &str, turns: &[TurnRow]) -> Status {
         if let Some(attempt) = &self.lock().notes
             && attempt.id == id
+            && attempt.purpose == Purpose::Notes
         {
             return attempt.error.map_or(Status::Running, Status::Failed);
         }
@@ -73,29 +81,36 @@ impl Meetings {
     /// Reserve on the event thread before dispatching the blocking job. A double click
     /// can never start two classifiers; selecting another meeting cancels the first one.
     pub fn begin_notes(self: &Arc<Self>, id: &str) -> Option<Job> {
+        let cancel = self.reserve_model(id, Purpose::Notes)?;
+        Some(Job {
+            meetings: self.clone(),
+            id: id.to_owned(),
+            cancel,
+        })
+    }
+
+    pub(super) fn reserve_model(&self, id: &str, purpose: Purpose) -> Option<CancelToken> {
         let mut inner = self.lock();
         if !inner.enabled
+            || (purpose == Purpose::Chapters && (inner.imports.busy() || inner.scanning))
             || !inner.supported
             || inner.selected.as_deref() != Some(id)
             || !matches!(inner.machine.state(), State::Idle | State::Interrupted)
             || inner
                 .notes
                 .as_ref()
-                .is_some_and(|attempt| attempt.error.is_none())
+                .is_some_and(|attempt| attempt.error.is_none() && !attempt.cancel.is_cancelled())
         {
             return None;
         }
         let cancel = CancelToken::new();
         inner.notes = Some(Attempt {
+            purpose,
             id: id.to_owned(),
             cancel: cancel.clone(),
             error: None,
         });
-        Some(Job {
-            meetings: self.clone(),
-            id: id.to_owned(),
-            cancel,
-        })
+        Some(cancel)
     }
 }
 
@@ -139,7 +154,7 @@ impl Job {
             .map_err(|_| Failure::Storage)?
             .ok_or(Failure::Storage)?;
         if row.state == RecordState::Interrupted
-            || row.started_at_ms < super::library::cutoff(super::wall_now_ms())
+            || row.started_at_ms < store.completed_retention().cutoff(super::wall_now_ms())
             || self.cancel.is_cancelled()
         {
             return Err(Failure::Unavailable);
@@ -147,15 +162,15 @@ impl Job {
         let turns = store
             .meeting_turns(&self.id)
             .map_err(|_| Failure::Storage)?;
-        if store
-            .meeting_notes(&self.id, &turns)
-            .map_err(|_| Failure::Storage)?
-            .is_some()
-        {
-            return Ok(());
+        match store.meeting_notes(&self.id, &turns) {
+            Ok(Some(_)) => return Ok(()),
+            // Invalid or incompatible references are never shown. A deliberate regeneration
+            // can replace them, but a database failure still aborts.
+            Ok(None) | Err(super::StoreError::BadValue(_)) => {}
+            Err(_) => return Err(Failure::Storage),
         }
         let mut citations = Vec::new();
-        for batch in batches(turns.iter().map(|turn| turn.text.as_str())) {
+        for batch in batches(turns.iter().map(|turn| (turn.ordinal, turn.text.as_str()))) {
             if self.cancel.is_cancelled() || started.elapsed() > Duration::from_secs(180) {
                 return Err(Failure::TimedOut);
             }
@@ -163,17 +178,23 @@ impl Job {
             citations.extend(batch.validate(result).ok_or(Failure::Unverified)?);
         }
         if citations.iter().any(|cite| {
-            turns.get(cite.turn).is_none_or(|turn| {
+            TurnRow::by_id(&turns, cite.turn).is_none_or(|turn| {
                 murmur_core::meetings::ms_at_frame(turn.start_frame) > row.duration_ms
             })
         }) {
             return Err(Failure::Unverified);
         }
-        if row.started_at_ms < super::library::cutoff(super::wall_now_ms()) {
+        if row.started_at_ms < store.completed_retention().cutoff(super::wall_now_ms()) {
             return Err(Failure::Unavailable);
         }
         store
-            .save_notes(&self.id, &turns, &citations, &self.cancel)
+            .save_notes(
+                &self.id,
+                row.content_revision,
+                &turns,
+                &citations,
+                &self.cancel,
+            )
             .map_err(|_| Failure::Storage)
     }
 }

@@ -96,6 +96,17 @@ the per-track frame counts, trim, first and last host timestamps, measured drift
 the transport recorded. Only a meeting ID names a folder, and the folder is removed when its record
 commits, is deleted or its audio expires.
 
+### Private recording tags
+
+From a saved meeting, open **Recording tags**, enter a project name, and choose **Add**.
+Use **Filter by tag** in Past recordings to select an existing label, or **Clear filter**
+to return to recent recordings. Removing a tag only removes it from this recording.
+Each ready or partial capture can have eight single-line tags of up to 32 characters.
+Tag comparisons fold ASCII case; other characters match literally. Tags belong to the
+parent capture and expire or are deleted with it. They are not bookmarks, transcript
+search terms, agent-access fields, notes, exported text, or labels on imported files.
+The recording suggestion/tray shield hides the picker and drops open tag forms.
+
 ### Meeting app suggestions (experimental, separate opt-in)
 
 Under **Settings → Recording**, enable Meetings, then **Suggest recording in meeting apps**.
@@ -147,6 +158,14 @@ cleaned by Qwen3.5-2B, then LFM2-350M-ENJP-MT translates it. A failed cleanup is
 translated instead. A failed translation pastes nothing: the Japanese goes to the clipboard and the pill says so.
 The history keeps the Japanese.
 
+History > Reformat is a separate, explicitly opened, in-memory comparison, off by default.
+Settings > Privacy opts in without starting any work. The source is the
+first nonblank recognizer output, pre-refine text, or delivered result, in that order. Only
+the existing deterministic text rules run (no ASR, model, dictionary mutation, paste or DB
+write). A delivered-only translation uses its output language. A named mode is resolved by
+stable ID; the selection does not set the live input mode. Copy rechecks the stored source,
+retention, selected style and Secure Input, then writes the complete preview on explicit action.
+
 New parts:
 
 | Where | Role |
@@ -181,6 +200,8 @@ with the lines on it, and the words are pasted with a mark such as `[画像 1 �
 was drawn (estimated from the spoken time inside the segment, then moved to a sentence or word boundary; the
 engine gives no per-word times with a dictionary). Nothing drawn: the words alone, as a dictation. The bundle goes to the app that was in front when
 the hotkey was pressed, not to whatever is in front at the stop.
+
+**Optional review** (Settings → Recording, defaults off) replaces that last delivery with an ephemeral, copy-only window. Grouping is by the actual sample immediately preceding each stroke, in chronological order, not a grid similarity estimate. Up to six sampled scenes are supported. If an exact sample is missing or a group exceeds the limit, save words only (the review record has no image references), rather than exporting a substitute frame. A copied image uses the exact saved full-resolution PNG; only the in-window thumbnail is reduced to 800 px. Review never activates a paste destination. Clipboard writes require a fresh explicit selection while settings, capture epoch, screen permission and privacy state are still current. Closing the window clears the preview, not the existing locally retained recording.
 
 New parts:
 
@@ -276,9 +297,14 @@ Quit or disable -> seal what was captured, keep it as an interrupted recording
 ```
 
 During recording, **Show live captions** starts a per-capture preview
-(`murmur-runtime/src/meetings/preview.rs`). It reads only complete two-second windows
-flushed to the existing tracks, from activation onward, and displays at most twelve recent
-utterances tagged by source on the shared clock. One preview request may be queued or running
+(`murmur-runtime/src/meetings/preview.rs`). It checks complete two-second hops
+flushed to the existing tracks, from activation onward. Each source has its own open passage:
+in the absence of a trailing speech pause the next hop re-recognizes the same bounded audio
+prefix and replaces the provisional text in place. A trailing VAD gap, a sentence ending
+with a shorter gap, or the eight-second cap closes the passage. The shell shows at most
+twelve recent passages tagged by source on the shared clock. No inferred punctuation or
+word-level overlap matching is applied. After an empty result, only the most recent
+unpublished, non-silent hop can be retried with the next contiguous hop. One preview request may be queued or running
 across activations. Slow readers skip older windows; silence, clipped words and incomplete tails
 can leave gaps. Hiding captions cancels the reader, not the recording. Stop, quit and disable
 also discard the preview. No captions go to storage, export or the final pass: the sealed
@@ -323,7 +349,7 @@ alignment. Recovery never transcribes by itself; a retry owns the processing lan
 recording and uses the recovered language, not the last recording's model.
 
 Rows live in their own tables (`meetings`, `meeting_turns`), never in the dictation history or its
-totals. Completed transcripts age out after 7 days and interrupted audio after 24 hours; both
+totals. Completed captures age out at their chosen 1/3/7/30-day window (default 7 days, inclusive start-time boundary). Interrupted audio independently expires after 24 hours; both
 are pruned by the scan
 that runs when the experiment is enabled, never while it is off. Deleting a record deletes its audio
 with it. The Markdown the copy button puts on the clipboard is built in the core from the stored
@@ -384,3 +410,39 @@ and on request the DMG and the updater tarball. No Tauri CLI and no Node are inv
   (`SOT: design-tokens`, `crates/murmur-app/src/theme.rs`) and the UI strings (`SOT: ui-strings`,
   `crates/murmur-app/src/i18n.rs`) are now the only copies; they were ported value for value from
   `src/styles.css` and `src/i18n.ts`.
+
+Schema 11 stores the completed-capture policy and generation alongside its data. Shrinking compares identities and revisions at confirmation, then removes newly expired captured rows and cascades their local children atomically. Extension first removes already-expired captures. Imports, unfinished audio, settings-file consent, and exports are independent. Captured rows migrate from format 1 to 2, so even a running, previously authorized legacy CLI/MCP cannot apply the old seven-day visibility rule to this database. Scratch manifest formats do not change. The bundled CLI/MCP reads the same policy inside its short read-only snapshots and revalidates before publication.
+
+### Topic outline (saved Meetings UI only)
+
+**Create outline** explicitly runs the existing local cleanup model on a finished or partial
+captured meeting, never on a live session or imported file. It reads short opening excerpts
+from up to 512 turns, six per call with one preceding turn for context. The response must
+classify every numbered row as continuing or starting a topic. All-or-nothing validation
+rejects truncated, missing, or unexpected output. The UI uses a literal excerpt of the first
+turn as each heading, its stable ID for the jump, and real turn offsets for the chapter span.
+Topic boundaries are suggestions, not a summary of everything said.
+
+The outline is kept as references in the current view only. Leaving the library, switching
+meetings, hiding recordings, editing utterances or starting another recording invalidates the
+preview or cancels its job. Publication rechecks selection, content revision and retention.
+No database migration, CLI/MCP access, clipboard, export, model download or live processing
+is added; existing decision/action/question notes are independent.
+
+### Dictating during a meeting (per-recording opt-in)
+
+In an active meeting, turn on **Allow mic switching for this meeting**. Press the ordinary
+dictation hotkey and wait for the recording pill, not the switching indicator, before speaking.
+The Mac playback track stays live. This excludes the microphone track, not a copy of your voice
+that a conferencing app may play through the Mac. The option resets for every new meeting.
+Manual mic mute keeps its original semantics: dictation may borrow a manually muted mic but
+never unmutes it.
+
+A switch fences incoming meeting mic frames first. Only the OS owner close acknowledgment plus
+a durable segment checkpoint grants a single loan to that gesture. Release before admission,
+cancel, source failure, withdrawing consent, a stopped meeting or a lost session never grants an
+automatic return. Normal dictation stop must release the physical owner and flush healthy audio.
+The return uses the still-live meeting and its original input device ID, current permission and
+a fresh disarmed segment. No shared preferences, clipboard state, agent access or transcript
+metadata are added. A failed automatic device open cannot retry or lend an uncertain device:
+the Mac track continues alone. Use the meeting's controls to see which sources remain active.
