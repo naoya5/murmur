@@ -6,6 +6,7 @@
 #   2. cargo clippy --workspace --all-targets -- -D warnings
 #   3. cargo test --workspace
 #   4. bash scripts/guardrails.sh
+#   5. On Apple silicon macOS, the synthetic focused OCR fixture (no screen access).
 #
 # By default it does not build llama.cpp. The sidecar is its own Cargo workspace
 # (`crates/murmur-llm/Cargo.toml`), and its checks are the slow ones, so they run only when asked.
@@ -59,6 +60,11 @@ cargo test --workspace
 
 step 'scripts/guardrails.sh'
 bash scripts/guardrails.sh
+
+if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
+  step 'synthetic focused OCR fixture (no screen capture)'
+  experiments/focused-ocr/run.sh
+fi
 
 if [ "$WANT_SIDECAR" -eq 1 ]; then
   llm=(--manifest-path crates/murmur-llm/Cargo.toml)
