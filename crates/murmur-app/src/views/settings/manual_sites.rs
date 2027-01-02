@@ -15,7 +15,7 @@ pub(crate) struct Editor {
 }
 
 fn add(main: &mut Main) {
-    if !main.settings().history_reformat_enabled {
+    if !main.settings().history_reformat_enabled || main.history.reformat_saving {
         return;
     }
     let host = main
@@ -43,7 +43,7 @@ pub(super) fn panel(main: &Main, t: Tokens) -> El {
     let words = main.t().manual_site();
     let profiles = main.t().profiles();
     let mut rows = vec![ui::hint(t, words.hint)];
-    if main.settings().history_reformat_enabled {
+    if main.settings().history_reformat_enabled && !main.history.reformat_saving {
         let editor = &main.settings_ui.site_editor;
         rows.push(
             col()

@@ -9,6 +9,11 @@ use murmur_runtime::app::App;
 
 impl Main {
     pub(crate) fn write_manual_site(&mut self, action: murmur_runtime::settings_apply::SiteEdit) {
+        if matches!(action, murmur_runtime::settings_apply::SiteEdit::Add(..))
+            && (self.history.reformat_saving || !self.settings.history_reformat_enabled)
+        {
+            return;
+        }
         let Some(app) = self.services.clone() else {
             return;
         };

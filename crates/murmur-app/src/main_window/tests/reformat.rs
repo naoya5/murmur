@@ -380,6 +380,17 @@ fn site_preset_registers_only_after_add_and_copies_only_the_manually_selected_ro
         screen.press(&format!("tab-{}", screen.rt.state.t().settings.privacy_tab));
         assert!(!screen.has("site-host-input"));
         screen.press("settings-history-reformat");
+        // OFF is being saved: an old Add callback cannot win the race to the settings lock.
+        screen.rt.state.history.reformat_saving = true;
+        screen.settle();
+        assert!(!screen.has("site-host-input"));
+        screen
+            .rt
+            .state
+            .write_manual_site(SiteEdit::Add("late.example".into(), Style::Plain));
+        assert!(screen.services.settings().manual_sites.entries().is_empty());
+        screen.rt.state.history.reformat_saving = false;
+        screen.settle();
         screen.press("site-host-input");
         screen.rt.ime(Ime::Commit("DOCS.Example".into()));
         assert!(screen.services.settings().manual_sites.entries().is_empty());

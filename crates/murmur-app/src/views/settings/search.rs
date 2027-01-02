@@ -286,6 +286,12 @@ const ENTRIES: &[Entry] = &[
     },
     Entry {
         tab: Privacy,
+        key: "manual-site-settings",
+        label: |s| s.manual_site().title,
+        aliases: "manual site host hostname website サイト別 ホスト名 手動",
+    },
+    Entry {
+        tab: Privacy,
         key: "settings-history-reformat",
         label: |s| s.history_reformat().enabled,
         aliases: "history rewrite style preview 履歴 書き直し 再整形",
@@ -617,6 +623,9 @@ mod tests {
         }
         for query in ["アプリ別", "app profile"] {
             assert_eq!(matches(query)[0].key, "settings-profiles");
+        }
+        for query in ["ホスト名", "hostname"] {
+            assert_eq!(matches(query)[0].key, "manual-site-settings");
         }
         assert!(matches("not-a-setting-zxq").is_empty());
     }
