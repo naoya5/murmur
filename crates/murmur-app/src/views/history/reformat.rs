@@ -22,6 +22,7 @@ use crate::{ui, views};
 pub(crate) enum Choice {
     Builtin(DictationStyle),
     Named(u64),
+    ManualSite(u64),
 }
 
 impl Default for Choice {
@@ -34,6 +35,7 @@ impl Choice {
     pub(crate) fn resolve(self, settings: &Settings) -> Option<DictationStyle> {
         match self {
             Self::Builtin(style) => Some(style),
+            Self::ManualSite(id) => settings.manual_sites.style(id),
             Self::Named(id) => settings
                 .dictation_modes
                 .entries
@@ -282,6 +284,18 @@ pub(super) fn view(main: &Main, t: Tokens, entry: &TranscriptRow) -> El {
             format!("{} · {}", mode.name, labels[mode.style as usize]),
         ));
     }
+    for site in main.settings().manual_sites.entries() {
+        choices.push(Choice::ManualSite(site.id));
+        options.push((
+            format!("history-site-{}", site.id),
+            format!(
+                "{}: {} · {}",
+                strings.manual_site().prefix,
+                site.host,
+                labels[site.style as usize]
+            ),
+        ));
+    }
     let selected = choices
         .iter()
         .position(|choice| draft.selected.as_ref().is_some_and(|s| s.1 == *choice))
@@ -307,6 +321,9 @@ pub(super) fn view(main: &Main, t: Tokens, entry: &TranscriptRow) -> El {
     };
     if !p.matches(entry, main.settings()) {
         return card.child(text(words.unavailable).color(t.ink2));
+    }
+    if matches!(p.choice, Choice::ManualSite(_)) {
+        card = card.child(ui::hint(t, strings.manual_site().manual));
     }
     let section = |key: &str, label: &str, body: &str| {
         col()

@@ -802,6 +802,42 @@ impl Strings {
     }
 }
 
+pub struct ManualSiteText {
+    pub title: &'static str,
+    pub host: &'static str,
+    pub hint: &'static str,
+    pub prefix: &'static str,
+    pub manual: &'static str,
+    pub invalid: &'static str,
+    pub failed: &'static str,
+}
+
+impl Strings {
+    pub fn manual_site(&self) -> ManualSiteText {
+        if self.locale.tight() {
+            ManualSiteText {
+                title: "サイト別の整形（手動）",
+                host: "ホスト名",
+                hint: "履歴の整形をオンにして、サイト名とスタイルをこのMacに登録します。履歴で既存の音声入力を開き、整形プレビューでサイトを選んでください。閲覧中のタブを読み取ったり、録音時の貼り付け設定を変更したりする機能ではありません。",
+                prefix: "手動サイト",
+                manual: "このサイト名は手動で選んだラベルです。ブラウザや入力先は確認していません。結果を確認してコピーし、貼り付け先はご自身で確認してください。",
+                invalid: "docs.example.com のようにホスト名のみを入力してください。URL、ポート、パスは登録できません。",
+                failed: "登録または削除できませんでした。重複・16件の上限・履歴の整形設定を確認してください。",
+            }
+        } else {
+            ManualSiteText {
+                title: "Manual site styles",
+                host: "Hostname",
+                hint: "Turn on History reformatting to save a site label and style on this Mac. Open a saved dictation in History and choose the site in its reformat preview. This never reads browser tabs or changes delivery while recording.",
+                prefix: "Manual site",
+                manual: "You chose this site label; Murmur has not verified a browser or field. Check the result, copy it explicitly, and choose where to paste it yourself.",
+                invalid: "Enter only a hostname such as docs.example.com, not a URL, port or path.",
+                failed: "Could not change this preset. Check for duplicates, the 16-preset limit and the History reformat setting.",
+            }
+        }
+    }
+}
+
 pub struct ProfileText {
     pub title: &'static str,
     pub enabled: &'static str,

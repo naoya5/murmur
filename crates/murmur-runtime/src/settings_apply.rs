@@ -128,6 +128,7 @@ fn update_with(
     // also drops an assignment in the same durable transaction.
     requested.dictation_modes.clone_from(&old.dictation_modes);
     requested.output_rules.clone_from(&old.output_rules);
+    requested.manual_sites.clone_from(&old.manual_sites);
     requested.prune_output_rules();
     if let Some(error) = hotkey_clash(&old, &requested) {
         return Err(error);
@@ -304,6 +305,36 @@ pub fn set_history_reformat_enabled(services: &App, enabled: bool) -> Result<(),
         || services.replace_settings(next.clone()),
         || {},
     )
+}
+
+/// Only explicit Privacy actions can register a host. No general settings or tray snapshot
+/// can bring a removed host back. History opt-out does not prevent forgetting saved hosts.
+pub fn edit_manual_site(services: &App, change: SiteEdit) -> Result<(), ApplyError> {
+    let _update = services
+        .settings_update
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut next = (*services.settings()).clone();
+    let applied = match change {
+        SiteEdit::Add(host, style) => {
+            next.history_reformat_enabled && next.manual_sites.add(&host, style).is_some()
+        }
+        SiteEdit::Remove(id) => next.manual_sites.remove(id),
+    };
+    if !applied {
+        return Err(ApplyError::Invalid("site preset unavailable".to_owned()));
+    }
+    save_and_publish(
+        &services.paths().settings,
+        &next,
+        || services.replace_settings(next.clone()),
+        || {},
+    )
+}
+
+pub enum SiteEdit {
+    Add(String, murmur_core::settings::DictationStyle),
+    Remove(u64),
 }
 
 /// A clash between a feature hotkey (annotations, translation; each while its feature is on) and
@@ -567,6 +598,7 @@ fn apply(
         SettingKey::RefineLists => Ok(()),
         SettingKey::DictationProfilesEnabled
         | SettingKey::DictationProfiles
+        | SettingKey::ManualSites
         | SettingKey::OutputRules
         | SettingKey::DictationModes
         | SettingKey::HistoryReformatEnabled => Ok(()),

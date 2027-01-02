@@ -33,6 +33,7 @@ use crate::updater;
 
 pub(crate) mod agent_setup;
 mod completed_retention;
+mod manual_sites;
 mod microphone;
 mod modes;
 mod profiles;
@@ -103,6 +104,7 @@ pub struct State {
     pub listening: Option<Recorder>,
     /// The days the retention field shows before the setting is switched to "days".
     pub retention_days: u32,
+    pub(crate) site_editor: manual_sites::Editor,
     profile_bundle: rune::TextEdit,
     profile_pick_generation: u64,
     pub(crate) search: search::Search,
@@ -124,6 +126,7 @@ impl Default for State {
             open: None,
             listening: None,
             retention_days: 30,
+            site_editor: Default::default(),
             profile_bundle: rune::TextEdit::default(),
             profile_pick_generation: 0,
             search: search::Search::default(),
@@ -157,6 +160,7 @@ impl State {
             self.invalidate_profile_pick();
             self.clear_retention_preview();
             self.rules.close();
+            self.site_editor = Default::default();
             self.agent_setup.close();
             self.tab = tab;
             if tab == SettingsTab::Recording {
@@ -1276,6 +1280,7 @@ fn privacy(main: &Main, t: Tokens) -> El {
         .gap(space::S4)
         .scroll(rune::ScrollSpec::default())
         .child(ui::group(t, Some(s.settings.privacy), retention))
+        .child(manual_sites::panel(main, t))
         .child(ui::group(t, Some(s.settings.permissions), permissions))
         .child(ui::group(t, Some(s.settings.data_dir), data))
         .child(ui::note_row(

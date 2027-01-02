@@ -8,6 +8,21 @@ use crate::views::history::reformat::{Choice, CopyPermit, Preview};
 use murmur_runtime::app::App;
 
 impl Main {
+    pub(crate) fn write_manual_site(&mut self, action: murmur_runtime::settings_apply::SiteEdit) {
+        let Some(app) = self.services.clone() else {
+            return;
+        };
+        self.run_settings(
+            move || murmur_runtime::settings_apply::edit_manual_site(&app, action),
+            |m, result| {
+                m.settings_changed();
+                if result.is_err() {
+                    m.toast(m.t().manual_site().failed);
+                }
+            },
+        );
+    }
+
     /// Commit only the consent the user clicked. General settings saves cannot change it.
     pub(crate) fn write_history_reformat_consent(&mut self, enabled: bool) {
         if self.history.reformat_saving {
@@ -20,6 +35,7 @@ impl Main {
         if !enabled {
             // Don't keep an existing comparison while its explicit opt-out is saving.
             self.history.reformat.close();
+            self.settings_ui.site_editor = Default::default();
         }
         self.run_settings(
             move || {

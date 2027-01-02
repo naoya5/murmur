@@ -106,6 +106,7 @@ Murmur asks only for the permissions it uses, right before it uses them:
 | Switch language | Menu bar icon > Language, or Settings. You can also set a second hotkey that records in the other language. |
 | Copy a past result | Menu bar icon > Recent, or the History window |
 | Reformat a saved dictation | Enable Settings > Privacy > History reformat previews, then History > Reformat… > choose a style or named mode, compare and copy; the history entry does not change |
+| Site-specific writing styles (manual) | Register only the desired host labels under Settings > Privacy. In History > Reformat, select a site, review, and copy if desired. No browser monitoring or automatic site-specific paste. [Details and walkthrough](docs/MANUAL_SITE_STYLES.md) |
 
 If a text field does not accept the paste (password fields and other secure input), Murmur copies
 the text and tells you to press `Cmd + V`.
