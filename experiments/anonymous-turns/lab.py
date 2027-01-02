@@ -20,8 +20,8 @@ def active(frame):
     return sum(x * x for x in frame) >= GATE * GATE * FRAME
 
 
-def band(frame):
-    # One fixed frequency cutoff, not a speaker embedding or enrolled voice.
+def pitch(frame):
+    # Meeting-local periodicity estimate, not a speaker embedding or enrolled voice.
     raw = [sum(frame[i:i + 4]) / 4 for i in range(0, FRAME, 4)]
     mean = sum(raw) / len(raw)
     y = [s - mean for s in raw]
@@ -36,8 +36,13 @@ def band(frame):
     threshold = max(.68, .9 * max(scores))
     for k in range(1, len(scores) - 1):
         if scores[k] >= threshold and scores[k - 1] < scores[k] >= scores[k + 1]:
-            return int(4000 / (k + 11) >= 170)
+            return 4000 / (k + 11)
     return None
+
+
+def band(frame):
+    hz = pitch(frame)
+    return int(hz >= 170) if hz is not None else None
 
 
 class Stream:

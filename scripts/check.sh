@@ -61,7 +61,7 @@ step 'scripts/guardrails.sh'
 bash scripts/guardrails.sh
 
 step 'anonymous-turns synthetic lab'
-python3 -B experiments/anonymous-turns/test_lab.py
+python3 -B -m unittest discover -s experiments/anonymous-turns
 
 if [ "$WANT_SIDECAR" -eq 1 ]; then
   llm=(--manifest-path crates/murmur-llm/Cargo.toml)

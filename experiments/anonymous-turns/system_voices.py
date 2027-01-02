@@ -11,7 +11,7 @@ import wave
 from lab import FRAME, RATE, ZERO, active
 
 
-def generated_meeting():
+def fixed_clips(review=False):
     if sys.platform != "darwin":
         raise ValueError("the optional system-speech fixture needs macOS")
     with tempfile.TemporaryDirectory(prefix="murmur-synthetic-turns-") as tmp:
@@ -29,6 +29,9 @@ def generated_meeting():
             raise ValueError("two installed Japanese voices including Kyoko are required")
         if "Otoya" not in names:
             phrases[1] = (next(n for n in names if n != "Kyoko"), phrases[1][1])
+        if review:
+            a, b = phrases
+            phrases = [a, (a[0], b[1]), (b[0], a[1]), b]
         clips = []
         for n, (voice, text) in enumerate(phrases):
             dest = directory / f"synthetic-{n}.wav"
@@ -46,13 +49,18 @@ def generated_meeting():
                     pcm.byteswap()
                 pcm.extend([0] * (-len(pcm) % FRAME))
                 clips.append([pcm[i:i + FRAME] for i in range(0, len(pcm), FRAME)])
-        # Known isolated stems, with one same-source overlap. No listening or
-        # ASR. Energy-gated clean stems are a proxy, NOT human turn annotation.
-        starts = [2, 2 + len(clips[0]) - min(8, len(clips[0]), len(clips[1]))]
-        rows = []
-        for tick in range(max(s + len(c) for s, c in zip(starts, clips)) + 2):
-            stems = [c[tick-s] if 0 <= tick-s < len(c) else ZERO for s, c in zip(starts, clips)]
-            ref = sum(1 << n for n, f in enumerate(stems) if active(f))
-            mix = array.array("h", (max(-32768, min(32767, a + b)) for a, b in zip(*stems)))
-            rows.append(((ZERO, mix), ref))
-        return rows
+        return clips
+
+
+def generated_meeting():
+    clips = fixed_clips()
+    # Known isolated stems, with one same-source overlap. No listening or
+    # ASR. Energy-gated clean stems are a proxy, NOT human turn annotation.
+    starts = [2, 2 + len(clips[0]) - min(8, len(clips[0]), len(clips[1]))]
+    rows = []
+    for tick in range(max(s + len(c) for s, c in zip(starts, clips)) + 2):
+        stems = [c[tick-s] if 0 <= tick-s < len(c) else ZERO for s, c in zip(starts, clips)]
+        ref = sum(1 << n for n, f in enumerate(stems) if active(f))
+        mix = array.array("h", (max(-32768, min(32767, a + b)) for a, b in zip(*stems)))
+        rows.append(((ZERO, mix), ref))
+    return rows

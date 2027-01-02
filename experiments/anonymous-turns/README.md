@@ -7,6 +7,13 @@ source labels.** Nothing here is imported by the app, accepts an audio file
 argument, requests a permission, downloads models, stores identities or joins
 a call. This is not source separation (it does not produce isolated audio).
 
+## Follow-up: review-only switch cues
+
+A second falsification pass adds an [offline Japanese listening/QA screen](REVIEW.md),
+with conservative acoustic-change markers rather than speaker numbers. It
+reduces false cues but misses more switches: **not fit for automatic diarization**.
+No change to the shipping app. See the [per-condition results and QA steps](REVIEW.md).
+
 ## Run
 
 From the repository root, use Python 3.8+ with its standard library:
