@@ -60,6 +60,9 @@ cargo test --workspace
 step 'scripts/guardrails.sh'
 bash scripts/guardrails.sh
 
+step 'anonymous-turns synthetic lab'
+python3 -B experiments/anonymous-turns/test_lab.py
+
 if [ "$WANT_SIDECAR" -eq 1 ]; then
   llm=(--manifest-path crates/murmur-llm/Cargo.toml)
   step 'cargo fmt --check (crates/murmur-llm)'
