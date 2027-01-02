@@ -178,3 +178,85 @@ fn review_admission_rechecks_timeout_epoch_permissions_and_settings_after_prepar
         assert!(!screen.has("annotation-review") && !screen.text().contains(WORDS[0]));
     }
 }
+
+#[test]
+fn spelling_review_never_rewrites_and_fences_every_manual_copy() {
+    use crate::views::annotation_review::spelling::Action;
+    use murmur_core::settings::{DictionaryEntry, DictionaryScope};
+    let mut screen = screen();
+    let mut settings = (*screen.services.settings()).clone();
+    settings.dictionary.push(DictionaryEntry {
+        id: "fixture".into(),
+        written: "Rust".into(),
+        readings: vec!["ラスト".into()],
+        scope: DictionaryScope::Ja,
+    });
+    screen.services.replace_settings(settings);
+    let settings = screen.services.settings();
+    let mut review = fixture(&screen);
+    review.cards[0].caption = "これでラストです。".into();
+    let admission = Admission::new(Instant::now() + Duration::from_secs(2));
+    screen.rt.update(|m, tx| {
+        assert!(m.load_annotation_review(review, settings, tx, &admission, || true))
+    });
+    screen.settle();
+    assert!(!screen.text().contains("Rust"));
+    let mut copied = vec![];
+    for (gen_id, action) in [(0, Action::Open), (0, Action::Copy(0))] {
+        screen.rt.update(|m, tx| {
+            m.spelling_with(
+                (7, 0, gen_id),
+                action,
+                tx,
+                || true,
+                |_| panic!("unexpected copy"),
+            )
+        });
+    }
+    screen.settle();
+    assert!(screen.has("annotation-spelling-copy-0"));
+    assert!(screen.text().contains("Rust") && screen.text().contains("これでラストです。"));
+    screen.rt.update(|m, tx| {
+        m.spelling_with(
+            (7, 0, 1),
+            Action::Copy(0),
+            tx,
+            || true,
+            |s| {
+                copied.push(s.to_owned());
+                true
+            },
+        )
+    });
+    assert_eq!(copied, ["Rust"]);
+    screen
+        .rt
+        .update(|m, tx| m.spelling_with((7, 0, 1), Action::Dismiss, tx, || true, |_| panic!()));
+    screen.settle();
+    assert!(!screen.text().contains("Rust") && screen.text().contains("これでラストです。"));
+    screen.rt.update(|m, tx| {
+        m.spelling_with((7, 0, 2), Action::Open, tx, || true, |_| panic!());
+        m.select_review_with(7, 1, tx, || true);
+        m.select_review_with(7, 0, tx, || true);
+        m.spelling_with(
+            (7, 0, 3),
+            Action::Copy(0),
+            tx,
+            || true,
+            |_| panic!("stale card"),
+        );
+        let n = std::cell::Cell::new(0);
+        m.spelling_with(
+            (7, 0, 5),
+            Action::Open,
+            tx,
+            || {
+                n.set(n.get() + 1);
+                n.get() == 1
+            },
+            |_| panic!("revoked"),
+        );
+    });
+    screen.settle();
+    assert!(!screen.has("annotation-review"));
+}

@@ -64,6 +64,7 @@ bash scripts/guardrails.sh
 if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   step 'synthetic focused OCR fixture (no screen capture)'
   experiments/focused-ocr/run.sh
+  experiments/focused-ocr/review.sh --self-test
 fi
 
 if [ "$WANT_SIDECAR" -eq 1 ]; then

@@ -1043,8 +1043,53 @@ impl Main {
             && index < draft.cards.len()
         {
             tx.settle();
+            draft.spelling.clear();
             draft.selected = index;
             draft.feedback = None;
+        }
+    }
+
+    pub(crate) fn annotation_spelling(
+        &mut self,
+        session: u64,
+        index: usize,
+        generation: u64,
+        action: views::annotation_review::spelling::Action,
+        tx: &mut rune::Tx,
+    ) {
+        self.spelling_with(
+            (session, index, generation),
+            action,
+            tx,
+            Self::annotation_review_permitted,
+            |value| murmur_runtime::adapters::output::copy_text(value).is_ok(),
+        );
+    }
+
+    fn spelling_with(
+        &mut self,
+        (session, index, generation): (u64, usize, u64),
+        action: views::annotation_review::spelling::Action,
+        tx: &mut rune::Tx,
+        permitted: impl Fn() -> bool,
+        copy: impl FnOnce(&str) -> bool,
+    ) {
+        if self.reconcile_review_with(tx, &permitted) {
+            return;
+        }
+        if let (Some(services), Some(draft)) = (&self.services, self.annotation_review.as_mut()) {
+            let expected = draft.settings.clone();
+            let mut valid = false;
+            services.with_annotation_review(&expected, session, || {
+                if permitted() && draft.opened.elapsed() < Duration::from_secs(180) {
+                    valid = true;
+                    draft.spelling_action(session, index, generation, action, copy);
+                }
+            });
+            if !valid && draft.session == session {
+                self.close_annotation_review();
+            }
+            tx.settle();
         }
     }
 

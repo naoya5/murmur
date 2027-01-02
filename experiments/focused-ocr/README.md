@@ -1,4 +1,4 @@
-# Focused OCR: a fixture-only feasibility check
+# Focused spelling review: synthetic benchmark and optional PNG lab
 
 **Decision: do not enable live capture or automatic rewriting.** The lab in
 [Hex v3.9.1](https://github.com/anomalyco/hex/releases/tag/v3.9.1) uses local OCR
@@ -7,13 +7,33 @@ can Apple Vision, without another speech/language model, suggest a spelling that
 is already in a local dictionary? A screen with a plausible but unrelated term
 still produced a false suggestion.
 
-This directory builds a standalone, synthetic benchmark. Nothing is linked into
-Murmur, installed, or enabled. It has no command-line inputs, screen, AX, clipboard,
-microphone, TCC, network, file-image or database adapter. The experiment does not
+The original `run.sh` is a standalone synthetic benchmark. Neither Swift program is linked into
+Murmur, installed, or enabled. The benchmark has no screen, AX, clipboard,
+microphone, TCC, network, file-image or database adapter. The benchmark does not
 open a window, request permissions or load a user dictionary. CoreText draws
 only the fixed samples in memory. No pixels, recognized lines, or fixture spans
 are written by the probe; only aggregate numbers and test failure locations are
 printed. This is not a secure memory-erasure or OS-level retention guarantee.
+
+## 手元で試す: 表記確認ラボ（Mac、製品には未搭載）
+
+```sh
+experiments/focused-ocr/review.sh
+```
+
+1. 「製品名: SwiftUI」などの例を選ぶと、1枚のテスト画像と変更されない原文が表示されます。まだOCRは動きません。
+2. 「この画像だけOCR」でApple Visionがこの1枚をローカルで照合します。原文に対応する小さな固定辞書の候補1件に絞れる場合だけ候補を表示します。OCRが見つけた自由文は使いません。
+3. 「候補を試す」はこのウィンドウのプレビューに選択結果を出すだけです。発話原文、録音、クリップボード、他のアプリは変更しません。「誤候補」の例では、最後という意味の「ラスト」に `Rust` が提示されても「原文を残す」を選べます。
+4. 任意: 秘密情報を含まない小さなテスト用静止PNGを自分で切り抜いて用意し、**先に例（読みと固定辞書）を選んで**「手元のPNGを選ぶ…」。ローカルファイル、960×144px以内、1MiB以内、1フレームに限定。ファイル選択だけではOCRせず、読取ボタンを押した時の表示画像を使います。
+5. 「画像と結果を消す」、アプリ切り替え、終了でラボのプレビューは消えます。処理中に消したり画像を替えたりしても完了結果は復活しません。実行中のVisionが終了するまで元画像がメモリに残ること、macOSのファイル選択パネルが直前のディレクトリを覚える可能性はあります。
+
+テスト: `experiments/focused-ocr/review.sh --self-test` は画面を表示せず、合成PNGを生成・デコードして実Visionと採否の状態遷移を検証します。ラボには画面取得・外部アプリの入力欄検査・辞書の自動読み込み・共有・録音・クリップボード・永続化機能はありません。
+
+## Product: local dictionary lookup, not OCR
+
+In **Screen annotations → review before sharing**, select the card, then **Check dictionary spellings**. This optional action compares only the displayed spoken caption with the Japanese/both-language dictionary captured for the current review. It does not inspect the frame, an external field, or the clipboard. Select a term to copy **only that word** or dismiss the list. Copying the original caption still yields the original caption. Switching cards, closing, expiry, session invalidation or permission loss clears the review. Nothing changes the saved bundle or inserts text into another app. No global dictation setting was added.
+
+Examples concern exact, complete katakana readings of short technical spellings in the Japanese dictionary. No displayed suggestions for unsuitable text, out-of-bounds input, or an excessive candidate set. A dictionary match is not evidence that the speaker meant a particular word.
 
 ## Run
 
